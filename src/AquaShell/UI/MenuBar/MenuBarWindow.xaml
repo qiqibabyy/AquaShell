@@ -1,0 +1,62 @@
+<Window x:Class="AquaShell.UI.MenuBar.MenuBarWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="AquaShell Menu Bar"
+        WindowStyle="None" ResizeMode="NoResize" ShowInTaskbar="False" ShowActivated="False"
+        Topmost="True" Background="Transparent" UseLayoutRounding="True"
+        FontFamily="{StaticResource UiFont}" FontSize="13" Foreground="{DynamicResource Text}"
+        Width="800" Height="28">
+    <Border x:Name="Root" BorderThickness="0,0,0,1" BorderBrush="{DynamicResource Separator}">
+        <DockPanel Margin="8,0" LastChildFill="True">
+            <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+                <Button x:Name="LogoButton" Style="{StaticResource BarButton}" Padding="9,0" ToolTip="AquaShell"
+                        AutomationProperties.Name="AquaShell 菜单">
+                    <Viewbox Width="15" Height="15">
+                        <Canvas Width="16" Height="16">
+                            <Path Data="{StaticResource LogoGeometry}" Fill="{DynamicResource Text}"/>
+                            <Path Data="{StaticResource LogoWaveGeometry}" Stroke="{DynamicResource BarFallbackBg}" StrokeThickness="1.1"
+                                  StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                        </Canvas>
+                    </Viewbox>
+                </Button>
+                <Button x:Name="AppNameButton" Style="{StaticResource BarButton}" AutomationProperties.Name="当前应用">
+                    <TextBlock x:Name="AppNameText" Text="AquaShell" FontWeight="Bold" MaxWidth="360" TextTrimming="CharacterEllipsis"/>
+                </Button>
+            </StackPanel>
+
+            <StackPanel x:Name="RightItems" DockPanel.Dock="Right" Orientation="Horizontal">
+                <Button x:Name="FocusButton" Style="{StaticResource BarButton}" ToolTip="专注 / 勿扰" AutomationProperties.Name="专注">
+                    <TextBlock Style="{StaticResource IconText}" Text="&#xE708;" FontSize="14"/>
+                </Button>
+                <Button x:Name="VolumeButton" Style="{StaticResource BarButton}" AutomationProperties.Name="音量">
+                    <TextBlock x:Name="VolumeGlyph" Style="{StaticResource IconText}" Text="&#xE995;"/>
+                </Button>
+                <Button x:Name="NetworkButton" Style="{StaticResource BarButton}" AutomationProperties.Name="网络">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock x:Name="NetworkGlyph" Style="{StaticResource IconText}" Text="&#xE701;"/>
+                        <TextBlock x:Name="NetworkLabel" Margin="6,0,0,0" VerticalAlignment="Center" MaxWidth="140" TextTrimming="CharacterEllipsis"/>
+                    </StackPanel>
+                </Button>
+                <Button x:Name="BatteryButton" Style="{StaticResource BarButton}" AutomationProperties.Name="电池">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock x:Name="BatteryText" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                        <TextBlock x:Name="BatteryGlyph" Style="{StaticResource IconText}" Text="&#xEBAA;" FontSize="17"/>
+                    </StackPanel>
+                </Button>
+                <Button x:Name="ControlCenterButton" Style="{StaticResource BarButton}" ToolTip="控制中心" AutomationProperties.Name="控制中心">
+                    <Viewbox Width="15" Height="15">
+                        <Canvas Width="16" Height="18">
+                            <Path Data="{StaticResource ToggleGeometry}" Stroke="{DynamicResource Text}" StrokeThickness="1.4"/>
+                            <Ellipse Canvas.Left="9.5" Canvas.Top="2.5" Width="5" Height="5" Fill="{DynamicResource Text}"/>
+                            <Ellipse Canvas.Left="1.5" Canvas.Top="10.5" Width="5" Height="5" Fill="{DynamicResource Text}"/>
+                        </Canvas>
+                    </Viewbox>
+                </Button>
+                <Button x:Name="ClockButton" Style="{StaticResource BarButton}" AutomationProperties.Name="时钟">
+                    <TextBlock x:Name="ClockText" VerticalAlignment="Center"/>
+                </Button>
+            </StackPanel>
+            <Border/>
+        </DockPanel>
+    </Border>
+</Window>

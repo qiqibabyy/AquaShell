@@ -1,0 +1,28 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- PRD 5.3 light tokens -->
+    <Color x:Key="BarTintColor">#C8F5F5F7</Color>
+    <Color x:Key="PopoverTintColor">#D8F2F2F4</Color>
+    <Color x:Key="LaunchpadTintColor">#55202024</Color>
+    <SolidColorBrush x:Key="BarBg" Color="#C7F5F5F7"/>
+    <SolidColorBrush x:Key="BarFallbackBg" Color="#FFEDEDEF"/>
+    <SolidColorBrush x:Key="PopoverBg" Color="#20FFFFFF"/>
+    <SolidColorBrush x:Key="PopoverFallbackBg" Color="#FFF4F4F6"/>
+    <SolidColorBrush x:Key="Border" Color="#1A000000"/>
+    <SolidColorBrush x:Key="Text" Color="#E6000000"/>
+    <SolidColorBrush x:Key="TextSecondary" Color="#8C000000"/>
+    <SolidColorBrush x:Key="Separator" Color="#1F000000"/>
+    <SolidColorBrush x:Key="Highlight" Color="#14000000"/>
+    <SolidColorBrush x:Key="Pressed" Color="#24000000"/>
+    <SolidColorBrush x:Key="Accent" Color="#007AFF"/>
+    <SolidColorBrush x:Key="AccentText" Color="#FFFFFFFF"/>
+    <SolidColorBrush x:Key="TileBg" Color="#14000000"/>
+    <SolidColorBrush x:Key="TileOnBg" Color="#007AFF"/>
+    <SolidColorBrush x:Key="Dot" Color="#B3000000"/>
+    <SolidColorBrush x:Key="TooltipBg" Color="#EBF6F6F8"/>
+    <SolidColorBrush x:Key="InputBg" Color="#0D000000"/>
+    <SolidColorBrush x:Key="Danger" Color="#FF3B30"/>
+    <SolidColorBrush x:Key="WindowBg" Color="#FFF5F5F7"/>
+    <SolidColorBrush x:Key="PanelBg" Color="#FFFFFFFF"/>
+    <Color x:Key="ShadowColor">#000000</Color>
+</ResourceDictionary>
