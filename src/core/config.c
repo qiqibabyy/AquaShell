@@ -181,6 +181,16 @@ static void normalize_appearance(AsAppearanceConfig *a)
     if (ascii_icmp(a->accent_color, "system") != 0 && !as_surface_parse_hex_color(a->accent_color, NULL)) {
         copy_ascii(a->accent_color, sizeof(a->accent_color), "system");
     }
+    if (a->recent_color_count < 0) a->recent_color_count = 0;
+    if (a->recent_color_count > 8) a->recent_color_count = 8;
+    int kept_colors = 0;
+    for (int i = 0; i < a->recent_color_count; i++) {
+        if (!as_surface_parse_hex_color(a->recent_colors[i], NULL)) continue;
+        if (kept_colors != i) memcpy(a->recent_colors[kept_colors], a->recent_colors[i], sizeof(a->recent_colors[i]));
+        kept_colors++;
+    }
+    for (int i = kept_colors; i < 8; i++) memset(a->recent_colors[i], 0, sizeof(a->recent_colors[i]));
+    a->recent_color_count = kept_colors;
 
     if (a->user_preset_count < 0) a->user_preset_count = 0;
     if (a->user_preset_count > AS_MAX_USER_PRESETS) a->user_preset_count = AS_MAX_USER_PRESETS;
@@ -1203,6 +1213,7 @@ static BOOL parse_appearance_field(const char *key, JsonReader *r, void *ctx)
     if (ascii_icmp(key, "preset") == 0) return jr_parse_string_or_null_utf8(r, a->preset, sizeof(a->preset));
     if (ascii_icmp(key, "userPresets") == 0) return parse_user_presets_array(r, a);
     if (ascii_icmp(key, "accentColor") == 0) return jr_parse_string_or_null_utf8(r, a->accent_color, sizeof(a->accent_color));
+    if (ascii_icmp(key, "recentColors") == 0) return parse_ascii_string_array(r, a->recent_colors, 8, &a->recent_color_count);
     return jr_skip_value(r);
 }
 
@@ -1435,7 +1446,13 @@ size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t o
         jw_cstr(&w, "      }");
     }
     jw_cstr(&w, cfg->appearance.user_preset_count > 0 ? "\r\n    ],\r\n" : "],\r\n");
-    jw_cstr(&w, "    \"accentColor\": "); jw_escaped_utf8(&w, cfg->appearance.accent_color); jw_cstr(&w, "\r\n");
+    jw_cstr(&w, "    \"accentColor\": "); jw_escaped_utf8(&w, cfg->appearance.accent_color); jw_cstr(&w, ",\r\n");
+    jw_cstr(&w, "    \"recentColors\": [");
+    for (int i = 0; i < cfg->appearance.recent_color_count; i++) {
+        if (i > 0) jw_cstr(&w, ", ");
+        jw_escaped_utf8(&w, cfg->appearance.recent_colors[i]);
+    }
+    jw_cstr(&w, "]\r\n");
     jw_cstr(&w, "  },\r\n");
 
     jw_cstr(&w, "  \"dock\": {\r\n");

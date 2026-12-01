@@ -183,13 +183,22 @@ BOOL as_visual_render_spotlight_row(AsVisual *visual, int w, int h,
 
 /* Direct2D HWND Canvas (shared D2D/DWrite/WIC framework for normal resizable windows like Settings) */
 AsCanvas *as_canvas_create(HWND hwnd);
+/* transparent: premultiplied target whose cleared pixels show the DWM system backdrop; text uses grayscale AA */
+AsCanvas *as_canvas_create_ex(HWND hwnd, BOOL transparent);
 void      as_canvas_destroy(AsCanvas *canvas);
 void      as_canvas_set_dark_frame(HWND hwnd, BOOL dark_frame);
+/* Mica system backdrop behind the whole window (frame extended into the client); FALSE when unsupported */
+BOOL      as_canvas_set_mica(HWND hwnd, BOOL enable);
 BOOL      as_canvas_resize(AsCanvas *canvas, int width_px, int height_px);
 BOOL      as_canvas_begin(AsCanvas *canvas, AsColor clear_color);
 BOOL      as_canvas_end(AsCanvas *canvas);
 void      as_canvas_push_clip(AsCanvas *canvas, float x, float y, float w, float h);
 void      as_canvas_pop_clip(AsCanvas *canvas);
+void      as_canvas_push_opacity(AsCanvas *canvas, float opacity);
+void      as_canvas_pop_opacity(AsCanvas *canvas);
+/* Linear gradient from (x0,y0) to (x1,y1); stops may be NULL for even spacing; up to 16 colours */
+void      as_canvas_gradient_round_rect(AsCanvas *canvas, float x, float y, float w, float h, float radius,
+              const AsColor *colors, const float *stops, int count, float x0, float y0, float x1, float y1);
 void      as_canvas_fill_rect(AsCanvas *canvas, float x, float y, float w, float h, AsColor fill);
 void      as_canvas_round_rect(AsCanvas *canvas, float x, float y, float w, float h, float radius,
               AsColor fill, AsColor border, float border_px);

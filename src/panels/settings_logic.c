@@ -1,6 +1,7 @@
 #include "settings_panel.h"
 #include "../core/paths.h"
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +27,7 @@ AsSettingsPage as_settings_parse_page(const char *name)
     if (ascii_icmp(name, "launchpad") == 0) return AS_SETTINGS_PAGE_LAUNCHPAD;
     if (ascii_icmp(name, "search") == 0 || ascii_icmp(name, "spotlight") == 0) return AS_SETTINGS_PAGE_SEARCH;
     if (ascii_icmp(name, "about") == 0) return AS_SETTINGS_PAGE_ABOUT;
+    if (ascii_icmp(name, "widgets") == 0) return AS_SETTINGS_PAGE_WIDGETS;
     return AS_SETTINGS_PAGE_GENERAL;
 }
 
@@ -37,6 +39,7 @@ const char *as_settings_page_name(AsSettingsPage page)
     case AS_SETTINGS_PAGE_LAUNCHPAD: return "launchpad";
     case AS_SETTINGS_PAGE_SEARCH:    return "search";
     case AS_SETTINGS_PAGE_ABOUT:     return "about";
+    case AS_SETTINGS_PAGE_WIDGETS:   return "widgets";
     default:                         return "general";
     }
 }
@@ -280,4 +283,146 @@ const wchar_t *as_settings_about_notice_text(void)
            L"\x5B83\x4E0E Apple Inc. \x6CA1\x6709\x4EFB\x4F55\x4ECE\x5C5E\x6216\x5408\x4F5C\x5173\x7CFB\x3002"
            L"macOS\x3001Mac \x548C Apple \x662F Apple Inc. \x7684\x5546\x6807\x3002"
            L"\x672C\x5E94\x7528\x4E0D\x5305\x542B Apple \x7684\x4E13\x6709\x5B57\x4F53\x3001\x56FE\x6807\x6216\x7CFB\x7EDF\x7EC4\x4EF6\x3002";
+}
+
+/* ---------- control math ---------- */
+
+double as_sp_slider_snap(double value, double min, double max, double step)
+{
+    if (max < min) { double t = min; min = max; max = t; }
+    if (value != value) value = min;
+    if (step > 0.0) value = min + floor((value - min) / step + 0.5) * step;
+    if (value < min) value = min;
+    if (value > max) value = max;
+    /* Strip binary noise such as 1.7000000000000002 */
+    return floor(value * 1e6 + 0.5) / 1e6;
+}
+
+float as_sp_slider_fraction(double value, double min, double max)
+{
+    if (max <= min) return 0.0f;
+    double f = (value - min) / (max - min);
+    if (f < 0.0) f = 0.0;
+    if (f > 1.0) f = 1.0;
+    return (float)f;
+}
+
+double as_sp_slider_value_at(double min, double max, double step, float track_x, float track_w, float px)
+{
+    if (track_w <= 0.0f) return as_sp_slider_snap(min, min, max, step);
+    double f = (double)(px - track_x) / (double)track_w;
+    if (f < 0.0) f = 0.0;
+    if (f > 1.0) f = 1.0;
+    return as_sp_slider_snap(min + f * (max - min), min, max, step);
+}
+
+double as_sp_slider_key_step(double value, double min, double max, double step, int dir, BOOL big)
+{
+    double s = step > 0.0 ? step : (max - min) / 100.0;
+    if (big) {
+        double tenth = (max - min) / 10.0;
+        s = s * 10.0 < tenth ? tenth : s * 10.0;
+        if (step > 0.0) s = floor(s / step + 0.5) * step;
+    }
+    return as_sp_slider_snap(value + (dir < 0 ? -s : s), min, max, step);
+}
+
+void as_sp_hsv_to_rgb(float h, float s, float v, uint8_t *r, uint8_t *g, uint8_t *b)
+{
+    if (s < 0.0f) s = 0.0f;
+    if (s > 1.0f) s = 1.0f;
+    if (v < 0.0f) v = 0.0f;
+    if (v > 1.0f) v = 1.0f;
+    h = fmodf(h, 360.0f);
+    if (h < 0.0f) h += 360.0f;
+    float c = v * s;
+    float hp = h / 60.0f;
+    float x = c * (1.0f - fabsf(fmodf(hp, 2.0f) - 1.0f));
+    float rf = 0, gf = 0, bf = 0;
+    switch ((int)hp) {
+    case 0: rf = c; gf = x; break;
+    case 1: rf = x; gf = c; break;
+    case 2: gf = c; bf = x; break;
+    case 3: gf = x; bf = c; break;
+    case 4: rf = x; bf = c; break;
+    default: rf = c; bf = x; break;
+    }
+    float m = v - c;
+    if (r) *r = (uint8_t)floorf((rf + m) * 255.0f + 0.5f);
+    if (g) *g = (uint8_t)floorf((gf + m) * 255.0f + 0.5f);
+    if (b) *b = (uint8_t)floorf((bf + m) * 255.0f + 0.5f);
+}
+
+void as_sp_rgb_to_hsv(uint8_t r, uint8_t g, uint8_t b, float *h, float *s, float *v)
+{
+    float rf = r / 255.0f, gf = g / 255.0f, bf = b / 255.0f;
+    float mx = rf > gf ? (rf > bf ? rf : bf) : (gf > bf ? gf : bf);
+    float mn = rf < gf ? (rf < bf ? rf : bf) : (gf < bf ? gf : bf);
+    float d = mx - mn;
+    float hh = 0.0f;
+    if (d > 0.0f) {
+        if (mx == rf) hh = 60.0f * fmodf((gf - bf) / d, 6.0f);
+        else if (mx == gf) hh = 60.0f * ((bf - rf) / d + 2.0f);
+        else hh = 60.0f * ((rf - gf) / d + 4.0f);
+        if (hh < 0.0f) hh += 360.0f;
+    }
+    if (h) *h = hh;
+    if (s) *s = mx > 0.0f ? d / mx : 0.0f;
+    if (v) *v = mx;
+}
+
+static int hex_nibble(wchar_t c)
+{
+    if (c >= L'0' && c <= L'9') return c - L'0';
+    if (c >= L'a' && c <= L'f') return c - L'a' + 10;
+    if (c >= L'A' && c <= L'F') return c - L'A' + 10;
+    return -1;
+}
+
+BOOL as_sp_parse_hex_w(const wchar_t *text, uint8_t *r, uint8_t *g, uint8_t *b)
+{
+    if (!text) return FALSE;
+    while (*text == L' ') text++;
+    if (*text == L'#') text++;
+    int n[6];
+    for (int i = 0; i < 6; i++) {
+        n[i] = hex_nibble(text[i]);
+        if (n[i] < 0) return FALSE;
+    }
+    const wchar_t *tail = text + 6;
+    while (*tail == L' ') tail++;
+    if (*tail) return FALSE;
+    if (r) *r = (uint8_t)(n[0] * 16 + n[1]);
+    if (g) *g = (uint8_t)(n[2] * 16 + n[3]);
+    if (b) *b = (uint8_t)(n[4] * 16 + n[5]);
+    return TRUE;
+}
+
+int as_sp_recent_colors_push(char (*list)[24], int count, int cap, const char *hex)
+{
+    if (!list || !hex || cap <= 0) return count;
+    if (count > cap) count = cap;
+    if (count < 0) count = 0;
+    char item[24];
+    memset(item, 0, sizeof(item));
+    strncpy(item, hex, sizeof(item) - 1);
+    int found = -1;
+    for (int i = 0; i < count; i++) {
+        if (ascii_icmp(list[i], item) == 0) { found = i; break; }
+    }
+    int last = found >= 0 ? found : (count < cap ? count : cap - 1);
+    for (int i = last; i > 0; i--) memcpy(list[i], list[i - 1], sizeof(item));
+    memcpy(list[0], item, sizeof(item));
+    if (found < 0 && count < cap) count++;
+    return count;
+}
+
+int as_sp_list_drop_index(float list_top, float row_h, float pointer_y, int lo, int hi)
+{
+    if (hi < lo) return lo;
+    if (row_h <= 0.0f) return lo;
+    int idx = (int)floorf((pointer_y - list_top) / row_h);
+    if (idx < lo) idx = lo;
+    if (idx > hi) idx = hi;
+    return idx;
 }

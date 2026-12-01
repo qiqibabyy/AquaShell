@@ -17,7 +17,8 @@ typedef enum {
     AS_SETTINGS_PAGE_LAUNCHPAD = 3,
     AS_SETTINGS_PAGE_SEARCH = 4,
     AS_SETTINGS_PAGE_ABOUT = 5,
-    AS_SETTINGS_PAGE_COUNT = 6
+    AS_SETTINGS_PAGE_COUNT = 6,
+    AS_SETTINGS_PAGE_WIDGETS = 7 /* hidden control gallery, only reachable via --panel-settings widgets */
 } AsSettingsPage;
 
 enum {
@@ -56,6 +57,21 @@ BOOL as_settings_remove_spotlight_path(AsSpotlightConfig *sp, int index);
 
 BOOL as_settings_write_runtime_status(const wchar_t *path_or_null, const AsRuntimeStatus *st);
 BOOL as_settings_read_runtime_status(const wchar_t *path_or_null, AsRuntimeStatus *out_st);
+
+/* Settings control math (pure) */
+double as_sp_slider_snap(double value, double min, double max, double step);
+float  as_sp_slider_fraction(double value, double min, double max);
+double as_sp_slider_value_at(double min, double max, double step, float track_x, float track_w, float px);
+/* dir -1/+1; big = Shift (ten steps, at least a tenth of the range) */
+double as_sp_slider_key_step(double value, double min, double max, double step, int dir, BOOL big);
+void   as_sp_hsv_to_rgb(float h, float s, float v, uint8_t *r, uint8_t *g, uint8_t *b);
+void   as_sp_rgb_to_hsv(uint8_t r, uint8_t g, uint8_t b, float *h, float *s, float *v);
+/* Strict "#RRGGBB" (or "RRGGBB"); anything else is rejected */
+BOOL   as_sp_parse_hex_w(const wchar_t *text, uint8_t *r, uint8_t *g, uint8_t *b);
+/* Moves/inserts hex ("#RRGGBB") at the front, de-duplicated (case-insensitive); returns new count */
+int    as_sp_recent_colors_push(char (*list)[24], int count, int cap, const char *hex);
+/* Row slot under the pointer for a reorder drag, clamped to [lo, hi] */
+int    as_sp_list_drop_index(float list_top, float row_h, float pointer_y, int lo, int hi);
 
 /* Verbatim PRD 8.1 & 15 non-affiliation notice */
 const wchar_t *as_settings_about_notice_text(void);

@@ -27,6 +27,7 @@ const c = @cImport({
     @cInclude("panels/launchpad_panel.h");
     @cInclude("panels/launchpad_store.h");
     @cInclude("panels/settings_panel.h");
+    @cInclude("panels/sp_anim.h");
     @cInclude("status/menu_status.h");
     @cInclude("ui/dock_drop.h");
     @cInclude("ui/dock_metrics.h");
@@ -2382,4 +2383,163 @@ test "A3 dock padding names parse case-insensitively and round-trip through conf
     ;
     try testing.expect(c.as_config_parse_json(bogus.ptr, bogus.len, reparsed) != 0);
     try testing.expectEqual(@as(c_uint, c.AS_DOCK_PADDING_STANDARD), reparsed.dock.padding);
+}
+
+test "A4 slider math snaps to step, clamps and strips float noise" {
+    try testing.expectEqual(@as(f64, 48), c.as_sp_slider_snap(47.2, 32, 96, 2));
+    try testing.expectEqual(@as(f64, 32), c.as_sp_slider_snap(-5, 32, 96, 2));
+    try testing.expectEqual(@as(f64, 96), c.as_sp_slider_snap(1000, 32, 96, 2));
+    try testing.expectEqual(@as(f64, 32), c.as_sp_slider_snap(std.math.nan(f64), 32, 96, 2));
+    try testing.expectEqual(@as(f64, 1.7), c.as_sp_slider_snap(1.0 + 7 * 0.1, 1.0, 2.5, 0.1));
+    try testing.expectEqual(@as(f32, 0.5), c.as_sp_slider_fraction(64, 32, 96));
+    try testing.expectEqual(@as(f32, 0), c.as_sp_slider_fraction(10, 32, 32));
+
+    try testing.expectEqual(@as(f64, 80), c.as_sp_slider_value_at(32, 96, 2, 100, 200, 250));
+    try testing.expectEqual(@as(f64, 32), c.as_sp_slider_value_at(32, 96, 2, 100, 200, 0));
+    try testing.expectEqual(@as(f64, 96), c.as_sp_slider_value_at(32, 96, 2, 100, 200, 999));
+    try testing.expectEqual(@as(f64, 32), c.as_sp_slider_value_at(32, 96, 2, 100, 0, 150));
+
+    try testing.expectEqual(@as(f64, 50), c.as_sp_slider_key_step(48, 32, 96, 2, 1, 0));
+    try testing.expectEqual(@as(f64, 46), c.as_sp_slider_key_step(48, 32, 96, 2, -1, 0));
+    try testing.expectEqual(@as(f64, 68), c.as_sp_slider_key_step(48, 32, 96, 2, 1, 1));
+    try testing.expectEqual(@as(f64, 96), c.as_sp_slider_key_step(94, 32, 96, 2, 1, 1));
+    try testing.expectEqual(@as(f64, 1.9), c.as_sp_slider_key_step(1.8, 1.0, 2.5, 0.1, 1, 0));
+    try testing.expectEqual(@as(f64, 2.0), c.as_sp_slider_key_step(1.0, 1.0, 2.5, 0.1, 1, 1));
+    try testing.expectEqual(@as(f64, 2.5), c.as_sp_slider_key_step(1.8, 1.0, 2.5, 0.1, 1, 1));
+    try testing.expectEqual(@as(f64, 20), c.as_sp_slider_key_step(0, 0, 200, 1, 1, 1));
+}
+
+test "A4 HSV and RGB convert both ways and hex input is strict #RRGGBB" {
+    var r: u8 = 0;
+    var g: u8 = 0;
+    var b: u8 = 0;
+    c.as_sp_hsv_to_rgb(0, 1, 1, &r, &g, &b);
+    try testing.expectEqual([3]u8{ 255, 0, 0 }, [3]u8{ r, g, b });
+    c.as_sp_hsv_to_rgb(120, 1, 1, &r, &g, &b);
+    try testing.expectEqual([3]u8{ 0, 255, 0 }, [3]u8{ r, g, b });
+    c.as_sp_hsv_to_rgb(-120, 1, 1, &r, &g, &b);
+    try testing.expectEqual([3]u8{ 0, 0, 255 }, [3]u8{ r, g, b });
+    c.as_sp_hsv_to_rgb(200, 0, 0.5, &r, &g, &b);
+    try testing.expectEqual([3]u8{ 128, 128, 128 }, [3]u8{ r, g, b });
+
+    const samples = [_][3]u8{ .{ 0x12, 0xAB, 0x34 }, .{ 0x00, 0x7A, 0xFF }, .{ 0xFF, 0x9F, 0x0A }, .{ 0x30, 0xB0, 0xC7 }, .{ 0, 0, 0 }, .{ 255, 255, 255 } };
+    for (samples) |s| {
+        var h: f32 = 0;
+        var sat: f32 = 0;
+        var v: f32 = 0;
+        c.as_sp_rgb_to_hsv(s[0], s[1], s[2], &h, &sat, &v);
+        try testing.expect(h >= 0 and h < 360);
+        c.as_sp_hsv_to_rgb(h, sat, v, &r, &g, &b);
+        try testing.expectEqual(s, [3]u8{ r, g, b });
+    }
+
+    try testing.expect(c.as_sp_parse_hex_w(L("#12ab34"), &r, &g, &b) != 0);
+    try testing.expectEqual([3]u8{ 0x12, 0xAB, 0x34 }, [3]u8{ r, g, b });
+    try testing.expect(c.as_sp_parse_hex_w(L(" 00FF7a "), &r, &g, &b) != 0);
+    try testing.expectEqual([3]u8{ 0x00, 0xFF, 0x7A }, [3]u8{ r, g, b });
+    try testing.expect(c.as_sp_parse_hex_w(L("#12G"), null, null, null) == 0);
+    try testing.expect(c.as_sp_parse_hex_w(L("#12AB3"), null, null, null) == 0);
+    try testing.expect(c.as_sp_parse_hex_w(L("#12AB345"), null, null, null) == 0);
+    try testing.expect(c.as_sp_parse_hex_w(L(""), null, null, null) == 0);
+    try testing.expect(c.as_sp_parse_hex_w(null, null, null, null) == 0);
+}
+
+test "A4 recent colors push to the front, dedupe case-insensitively and cap at 8" {
+    var list = std.mem.zeroes([8][24]u8);
+    var n: c_int = 0;
+    n = c.as_sp_recent_colors_push(&list, n, 8, "#111111");
+    n = c.as_sp_recent_colors_push(&list, n, 8, "#222222");
+    try testing.expectEqual(@as(c_int, 2), n);
+    try testing.expectEqualStrings("#222222", std.mem.sliceTo(&list[0], 0));
+    n = c.as_sp_recent_colors_push(&list, n, 8, "#111111");
+    try testing.expectEqual(@as(c_int, 2), n);
+    try testing.expectEqualStrings("#111111", std.mem.sliceTo(&list[0], 0));
+    try testing.expectEqualStrings("#222222", std.mem.sliceTo(&list[1], 0));
+    n = c.as_sp_recent_colors_push(&list, n, 8, "#aaaaaa");
+    n = c.as_sp_recent_colors_push(&list, n, 8, "#AAAAAA");
+    try testing.expectEqual(@as(c_int, 3), n);
+    try testing.expectEqualStrings("#AAAAAA", std.mem.sliceTo(&list[0], 0));
+
+    const more = [_][*:0]const u8{ "#000001", "#000002", "#000003", "#000004", "#000005", "#000006" };
+    for (more) |hex| n = c.as_sp_recent_colors_push(&list, n, 8, hex);
+    try testing.expectEqual(@as(c_int, 8), n);
+    try testing.expectEqualStrings("#000006", std.mem.sliceTo(&list[0], 0));
+    try testing.expectEqualStrings("#111111", std.mem.sliceTo(&list[7], 0));
+    for (list) |item| try testing.expect(!std.mem.eql(u8, "#222222", std.mem.sliceTo(&item, 0)));
+}
+
+test "A4 list drop index follows the pointer and clamps to the drag zone" {
+    try testing.expectEqual(@as(c_int, 0), c.as_sp_list_drop_index(100, 44, 120, 0, 5));
+    try testing.expectEqual(@as(c_int, 3), c.as_sp_list_drop_index(100, 44, 100 + 44 * 3 + 10, 0, 5));
+    try testing.expectEqual(@as(c_int, 0), c.as_sp_list_drop_index(100, 44, -500, 0, 5));
+    try testing.expectEqual(@as(c_int, 5), c.as_sp_list_drop_index(100, 44, 9999, 0, 5));
+    try testing.expectEqual(@as(c_int, 3), c.as_sp_list_drop_index(100, 44, 9999, 0, 3));
+    try testing.expectEqual(@as(c_int, 4), c.as_sp_list_drop_index(100, 44, 0, 4, 5));
+    try testing.expectEqual(@as(c_int, 2), c.as_sp_list_drop_index(100, 0, 300, 2, 5));
+}
+
+test "A4 tween table snaps first, eases toward new targets and snaps when disabled" {
+    const t = try testing.allocator.create(c.SpAnimTable);
+    defer testing.allocator.destroy(t);
+    c.sp_anim_reset(t);
+
+    c.sp_anim_frame(t, 1.0, 1);
+    try testing.expectEqual(@as(f32, 0), c.sp_anim_track(t, 7, 0, 0.2, c.SP_EASE_OUT));
+    try testing.expect(t.active == 0);
+
+    c.sp_anim_frame(t, 2.0, 1);
+    try testing.expectEqual(@as(f32, 0), c.sp_anim_track(t, 7, 1, 0.2, c.SP_EASE_OUT));
+    try testing.expect(t.active != 0);
+    c.sp_anim_frame(t, 2.1, 1);
+    const mid = c.sp_anim_track(t, 7, 1, 0.2, c.SP_EASE_OUT);
+    try testing.expect(mid > 0.5 and mid < 1.0);
+    c.sp_anim_frame(t, 2.3, 1);
+    try testing.expectEqual(@as(f32, 1), c.sp_anim_track(t, 7, 1, 0.2, c.SP_EASE_OUT));
+    try testing.expect(t.active == 0);
+
+    c.sp_anim_frame(t, 3.0, 0);
+    try testing.expectEqual(@as(f32, 5), c.sp_anim_track(t, 7, 5, 0.2, c.SP_EASE_SPRING));
+    try testing.expect(t.active == 0);
+
+    c.sp_anim_forget(t, 7);
+    c.sp_anim_frame(t, 4.0, 1);
+    try testing.expectEqual(@as(f32, -3), c.sp_anim_track(t, 7, -3, 0.2, c.SP_EASE_OUT));
+
+    try testing.expectEqual(@as(f32, 0), c.sp_anim_ease(c.SP_EASE_OUT, 0));
+    try testing.expectApproxEqAbs(@as(f32, 1), c.sp_anim_ease(c.SP_EASE_OUT, 1), 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 1), c.sp_anim_ease(c.SP_EASE_SPRING, 1), 0.001);
+    var overshoot: f32 = 0;
+    var i: usize = 1;
+    while (i < 20) : (i += 1) overshoot = @max(overshoot, c.sp_anim_ease(c.SP_EASE_SPRING, @as(f32, @floatFromInt(i)) / 20.0));
+    try testing.expect(overshoot > 1.0);
+}
+
+test "A4 settings widgets page routes and recent colors round-trip through config" {
+    try testing.expectEqual(@as(c_int, c.AS_SETTINGS_PAGE_WIDGETS), @as(c_int, @intCast(c.as_settings_parse_page("widgets"))));
+    try testing.expectEqualStrings("widgets", std.mem.sliceTo(c.as_settings_page_name(c.AS_SETTINGS_PAGE_WIDGETS), 0));
+
+    const alloc = testing.allocator;
+    const cfg = try alloc.create(c.AsConfig);
+    defer alloc.destroy(cfg);
+    const reparsed = try alloc.create(c.AsConfig);
+    defer alloc.destroy(reparsed);
+    c.as_config_init_defaults(cfg);
+    try testing.expectEqual(@as(c_int, 0), cfg.appearance.recent_color_count);
+
+    const sample =
+        \\{ "appearance": { "recentColors": ["#12AB34", "nope", "#ffffff", null] } }
+    ;
+    try testing.expect(c.as_config_parse_json(sample.ptr, sample.len, cfg) != 0);
+    try testing.expectEqual(@as(c_int, 2), cfg.appearance.recent_color_count);
+    try testing.expectEqualStrings("#12AB34", std.mem.sliceTo(&cfg.appearance.recent_colors[0], 0));
+    try testing.expectEqualStrings("#ffffff", std.mem.sliceTo(&cfg.appearance.recent_colors[1], 0));
+
+    const needed = c.as_config_serialize_json(cfg, null, 0);
+    const out = try alloc.alloc(u8, needed + 16);
+    defer alloc.free(out);
+    const written = c.as_config_serialize_json(cfg, out.ptr, out.len);
+    try testing.expect(std.mem.indexOf(u8, out[0..written], "\"recentColors\": [\"#12AB34\", \"#ffffff\"]") != null);
+    try testing.expect(c.as_config_parse_json(out.ptr, written, reparsed) != 0);
+    try testing.expectEqual(@as(c_int, 2), reparsed.appearance.recent_color_count);
+    try testing.expectEqualStrings("#ffffff", std.mem.sliceTo(&reparsed.appearance.recent_colors[1], 0));
 }

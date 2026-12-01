@@ -2890,6 +2890,8 @@ struct AsCanvas {
     ID2D1SolidColorBrush *brush;
     int width;
     int height;
+    BOOL transparent;
+    int layer_depth;
 };
 
 static BOOL canvas_ensure_target(AsCanvas *c)
@@ -2906,7 +2908,7 @@ static BOOL canvas_ensure_target(AsCanvas *c)
 
     D2D1_RENDER_TARGET_PROPERTIES rt_props = D2D1::RenderTargetProperties(
         D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, c->transparent ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
         96.0f, 96.0f);
     D2D1_HWND_RENDER_TARGET_PROPERTIES hwnd_props = D2D1::HwndRenderTargetProperties(
         c->hwnd, D2D1::SizeU((UINT32)w, (UINT32)h), D2D1_PRESENT_OPTIONS_NONE);
@@ -2914,7 +2916,8 @@ static BOOL canvas_ensure_target(AsCanvas *c)
     if (FAILED(g_rc.d2d_factory->CreateHwndRenderTarget(&rt_props, &hwnd_props, &c->rt)) || !c->rt) {
         return FALSE;
     }
-    c->rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+    /* ClearType needs an opaque destination; over the DWM backdrop it fringes */
+    c->rt->SetTextAntialiasMode(c->transparent ? D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE : D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
     c->rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     if (FAILED(c->rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &c->brush)) || !c->brush) {
         safe_release(c->rt);
@@ -2927,10 +2930,16 @@ static BOOL canvas_ensure_target(AsCanvas *c)
 
 extern "C" AsCanvas *as_canvas_create(HWND hwnd)
 {
+    return as_canvas_create_ex(hwnd, FALSE);
+}
+
+extern "C" AsCanvas *as_canvas_create_ex(HWND hwnd, BOOL transparent)
+{
     if (!hwnd || !IsWindow(hwnd) || !g_rc.d2d_factory) return nullptr;
     AsCanvas *c = (AsCanvas *)calloc(1, sizeof(AsCanvas));
     if (!c) return nullptr;
     c->hwnd = hwnd;
+    c->transparent = transparent;
     if (!canvas_ensure_target(c)) {
         free(c);
         return nullptr;
@@ -2957,6 +2966,22 @@ extern "C" void as_canvas_set_dark_frame(HWND hwnd, BOOL dark_frame)
     DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
 }
 
+extern "C" BOOL as_canvas_set_mica(HWND hwnd, BOOL enable)
+{
+    if (!hwnd || !IsWindow(hwnd)) return FALSE;
+    const DWORD k_systembackdrop_type = 38; /* DWMWA_SYSTEMBACKDROP_TYPE, Windows 11 22H2+ */
+    const DWORD k_mica_effect = 1029;       /* DWMWA_MICA_EFFECT, Windows 11 21H2 */
+    int type = enable ? 2 : 1;              /* DWMSBT_MAINWINDOW : DWMSBT_NONE */
+    BOOL ok = SUCCEEDED(DwmSetWindowAttribute(hwnd, k_systembackdrop_type, &type, sizeof(type)));
+    if (!ok) {
+        int on = enable ? 1 : 0;
+        ok = SUCCEEDED(DwmSetWindowAttribute(hwnd, k_mica_effect, &on, sizeof(on)));
+    }
+    MARGINS margins = { 0, 0, 0, 0 };
+    if (ok && enable) margins = { -1, -1, -1, -1 };
+    DwmExtendFrameIntoClientArea(hwnd, &margins);
+    return ok && enable;
+}
 extern "C" BOOL as_canvas_resize(AsCanvas *canvas, int width_px, int height_px)
 {
     if (!canvas) return FALSE;
@@ -2986,6 +3011,7 @@ extern "C" BOOL as_canvas_begin(AsCanvas *canvas, AsColor clear_color)
 extern "C" BOOL as_canvas_end(AsCanvas *canvas)
 {
     if (!canvas || !canvas->rt) return FALSE;
+    while (canvas->layer_depth > 0) as_canvas_pop_opacity(canvas);
     HRESULT hr = canvas->rt->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) {
         safe_release(canvas->brush);
@@ -3006,6 +3032,51 @@ extern "C" void as_canvas_pop_clip(AsCanvas *canvas)
 {
     if (!canvas || !canvas->rt) return;
     canvas->rt->PopAxisAlignedClip();
+}
+
+extern "C" void as_canvas_push_opacity(AsCanvas *canvas, float opacity)
+{
+    if (!canvas || !canvas->rt) return;
+    ID2D1Layer *layer = nullptr;
+    if (FAILED(canvas->rt->CreateLayer(nullptr, &layer)) || !layer) return;
+    if (opacity < 0.0f) opacity = 0.0f;
+    if (opacity > 1.0f) opacity = 1.0f;
+    canvas->rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        D2D1::IdentityMatrix(), opacity), layer);
+    layer->Release();
+    canvas->layer_depth++;
+}
+
+extern "C" void as_canvas_pop_opacity(AsCanvas *canvas)
+{
+    if (!canvas || !canvas->rt || canvas->layer_depth <= 0) return;
+    canvas->rt->PopLayer();
+    canvas->layer_depth--;
+}
+
+extern "C" void as_canvas_gradient_round_rect(AsCanvas *canvas, float x, float y, float w, float h, float radius,
+    const AsColor *colors, const float *stops, int count, float x0, float y0, float x1, float y1)
+{
+    if (!canvas || !canvas->rt || !colors || count < 2) return;
+    D2D1_GRADIENT_STOP gs[16];
+    if (count > 16) count = 16;
+    for (int i = 0; i < count; i++) {
+        gs[i].position = stops ? stops[i] : (float)i / (float)(count - 1);
+        gs[i].color = to_d2d_color(colors[i]);
+    }
+    ID2D1GradientStopCollection *coll = nullptr;
+    if (FAILED(canvas->rt->CreateGradientStopCollection(gs, (UINT32)count, &coll)) || !coll) return;
+    ID2D1LinearGradientBrush *lb = nullptr;
+    if (SUCCEEDED(canvas->rt->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties(D2D1::Point2F(x0, y0), D2D1::Point2F(x1, y1)), coll, &lb)) && lb) {
+        if (radius > 0.0f) {
+            canvas->rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), radius, radius), lb);
+        } else {
+            canvas->rt->FillRectangle(D2D1::RectF(x, y, x + w, y + h), lb);
+        }
+        lb->Release();
+    }
+    coll->Release();
 }
 
 extern "C" void as_canvas_fill_rect(AsCanvas *canvas, float x, float y, float w, float h, AsColor fill)

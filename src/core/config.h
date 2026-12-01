@@ -179,6 +179,8 @@ typedef struct {
     AsAppearancePreset user_presets[AS_MAX_USER_PRESETS];
     int user_preset_count;
     char accent_color[16];   /* "system" | "#RRGGBB" */
+    char recent_colors[8][24]; /* colour picker history, "#RRGGBB", newest first */
+    int recent_color_count;
 } AsAppearanceConfig;
 
 typedef struct {
