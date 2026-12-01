@@ -152,32 +152,49 @@ BOOL as_settings_write_runtime_status(const wchar_t *path_or_null, const AsRunti
 
     char tp_utf8[512];
     char bak_utf8[1024];
+    char *tray_utf8 = (char *)calloc(1, 12288);
+    char *buf = (char *)calloc(1, 16384);
+    if (!tray_utf8 || !buf) {
+        free(tray_utf8);
+        free(buf);
+        return FALSE;
+    }
     wide_to_utf8_line(st->taskbar_problem, tp_utf8, sizeof(tp_utf8));
     wide_to_utf8_line(st->corrupt_backup, bak_utf8, sizeof(bak_utf8));
+    wide_to_utf8_line(st->running_tray_keys, tray_utf8, 12288);
 
-    char buf[2400];
-    int n = snprintf(buf, sizeof(buf),
+    int n = snprintf(buf, 16384,
         "activeSpotlightHotkey=%s\n"
         "activeLaunchpadHotkey=%s\n"
         "taskbarProblem=%s\n"
         "corruptBackup=%s\n"
         "catalogCount=%d\n"
         "fileIndexCount=%d\n"
-        "fileIndexTruncated=%d\n",
+        "fileIndexTruncated=%d\n"
+        "runningTrayKeys=%s\n",
         st->active_spotlight_hotkey,
         st->active_launchpad_hotkey,
         tp_utf8,
         bak_utf8,
         st->catalog_count,
         st->file_index_count,
-        st->file_index_truncated ? 1 : 0);
-    if (n <= 0 || (size_t)n >= sizeof(buf)) return FALSE;
+        st->file_index_truncated ? 1 : 0,
+        tray_utf8);
+    free(tray_utf8);
+    if (n <= 0 || n >= 16384) {
+        free(buf);
+        return FALSE;
+    }
 
     HANDLE h = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    if (h == INVALID_HANDLE_VALUE) {
+        free(buf);
+        return FALSE;
+    }
     DWORD written = 0;
     BOOL ok = WriteFile(h, buf, (DWORD)n, &written, NULL) && written == (DWORD)n;
     CloseHandle(h);
+    free(buf);
     if (!ok) {
         DeleteFileW(tmp);
         return FALSE;
@@ -206,11 +223,18 @@ BOOL as_settings_read_runtime_status(const wchar_t *path_or_null, AsRuntimeStatu
         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return FALSE;
 
-    char buf[2400];
+    char *buf = (char *)calloc(1, 16384);
+    if (!buf) {
+        CloseHandle(h);
+        return FALSE;
+    }
     DWORD rd = 0;
-    BOOL ok = ReadFile(h, buf, sizeof(buf) - 1, &rd, NULL);
+    BOOL ok = ReadFile(h, buf, 16383, &rd, NULL);
     CloseHandle(h);
-    if (!ok || rd == 0) return FALSE;
+    if (!ok || rd == 0) {
+        free(buf);
+        return FALSE;
+    }
     buf[rd] = 0;
 
     char *p = buf;
@@ -241,8 +265,11 @@ BOOL as_settings_read_runtime_status(const wchar_t *path_or_null, AsRuntimeStatu
             out_st->file_index_count = (int)strtol(v, NULL, 10);
         } else if (strcmp(k, "fileIndexTruncated") == 0) {
             out_st->file_index_truncated = (strtol(v, NULL, 10) != 0);
+        } else if (strcmp(k, "runningTrayKeys") == 0) {
+            MultiByteToWideChar(CP_UTF8, 0, v, -1, out_st->running_tray_keys, ARRAYSIZE(out_st->running_tray_keys));
         }
     }
+    free(buf);
     return TRUE;
 }
 

@@ -3,6 +3,7 @@
 
 #include "../native/win32_common.h"
 #include "../render/render.h"
+#include "tray_layout.h"
 
 /*
  * System tray (notification area) host.
@@ -18,6 +19,11 @@
 
 enum { AS_TRAY_MAX_ICONS = 64 };
 
+typedef enum {
+    AS_TRAY_ZONE_BAR = 0,
+    AS_TRAY_ZONE_HIDDEN = 1
+} AsTrayZone;
+
 typedef struct {
     DWORD serial;          /* unique, monotonically increasing per added icon */
     HWND owner;
@@ -32,7 +38,8 @@ typedef struct {
     BOOL show_tip;         /* NIF_SHOWTIP (v4) */
     DWORD pid;
     wchar_t tip[128];
-    wchar_t exe[64];
+    wchar_t exe_path[AS_PATH_CAP];
+    wchar_t key[160];      /* stable tray key: lower(exe)|g:{GUID} or |u:uid */
     RECT screen_rect;      /* last on-screen placement (menu bar / overflow) */
     AsBitmap *bmp;
     int bmp_px;
@@ -52,15 +59,28 @@ BOOL as_tray_host_own_broadcast_active(void);
 void as_tray_host_ack_changed(void); /* call when handling notify_msg */
 void as_tray_host_set_bar_rect(RECT physical_rc);
 
-int  as_tray_host_visible_count(void);
-const AsTrayIcon *as_tray_host_visible_icon(int index);
-const AsBitmap *as_tray_host_bitmap(int index, int px);
-void as_tray_host_set_icon_rect(int index, RECT screen_rc);
+/* Apply persisted left-to-right layout and rebuild bar/hidden index tables */
+void as_tray_host_apply_layout(const AsTrayLayoutItem *layout, int count,
+    const char *new_icon_placement);
+
+int  as_tray_host_visible_count(void); /* bar + hidden */
+int  as_tray_host_bar_count(void);
+int  as_tray_host_hidden_count(void);
+int  as_tray_host_zone_count(AsTrayZone zone);
+const AsTrayIcon *as_tray_host_zone_icon(AsTrayZone zone, int index);
+const wchar_t    *as_tray_host_key(AsTrayZone zone, int index);
+const AsBitmap   *as_tray_host_zone_bitmap(AsTrayZone zone, int index, int px);
+void as_tray_host_zone_set_rect(AsTrayZone zone, int index, RECT screen_rc);
 
 /* msg: WM_LBUTTONDOWN/UP, WM_RBUTTONDOWN/UP (double-click detected internally) */
-void as_tray_host_mouse(int index, UINT msg, POINT screen_pt);
+void as_tray_host_zone_mouse(AsTrayZone zone, int index, UINT msg, POINT screen_pt);
 /* index -1 = pointer left the icons */
-void as_tray_host_hover(int index, POINT screen_pt);
+void as_tray_host_zone_hover(AsTrayZone zone, int index, POINT screen_pt);
+
+/* Snapshot of currently visible-eligible icons for layout merge & runtime status */
+int  as_tray_host_collect_running(AsTrayRunningInfo *out, int cap);
+void as_tray_host_format_running_keys(wchar_t *out, size_t cap);
+
 void as_tray_host_log_icons(const char *reason);
 
 #endif

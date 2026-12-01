@@ -101,6 +101,8 @@ void as_config_init_defaults(AsConfig *cfg)
     lstrcpynW(cfg->menu_bar.clock_format, L"ddd M\x6708" L"d\x65E5 HH:mm", ARRAYSIZE(cfg->menu_bar.clock_format));
     cfg->menu_bar.show_seconds = FALSE;
     cfg->menu_bar.tray_icons = TRUE;
+    cfg->menu_bar.tray_layout_count = 0;
+    copy_ascii(cfg->menu_bar.tray_new_icon_placement, sizeof(cfg->menu_bar.tray_new_icon_placement), "visibleLeft");
     cfg->menu_bar.item_count = 5;
     copy_ascii(cfg->menu_bar.items[0], sizeof(cfg->menu_bar.items[0]), "focus");
     copy_ascii(cfg->menu_bar.items[1], sizeof(cfg->menu_bar.items[1]), "volume");
@@ -187,6 +189,35 @@ void as_config_normalize(AsConfig *cfg)
     }
     if (cfg->menu_bar.item_count < 0) cfg->menu_bar.item_count = 0;
     if (cfg->menu_bar.item_count > AS_MAX_MENUBAR_ITEMS) cfg->menu_bar.item_count = AS_MAX_MENUBAR_ITEMS;
+
+    if (ascii_icmp(cfg->menu_bar.tray_new_icon_placement, "hidden") == 0) {
+        copy_ascii(cfg->menu_bar.tray_new_icon_placement, sizeof(cfg->menu_bar.tray_new_icon_placement), "hidden");
+    } else {
+        copy_ascii(cfg->menu_bar.tray_new_icon_placement, sizeof(cfg->menu_bar.tray_new_icon_placement), "visibleLeft");
+    }
+
+    if (cfg->menu_bar.tray_layout_count < 0) cfg->menu_bar.tray_layout_count = 0;
+    if (cfg->menu_bar.tray_layout_count > AS_MAX_TRAY_LAYOUT) cfg->menu_bar.tray_layout_count = AS_MAX_TRAY_LAYOUT;
+    int valid_tray = 0;
+    for (int i = 0; i < cfg->menu_bar.tray_layout_count; i++) {
+        const wchar_t *k = cfg->menu_bar.tray_layout[i].key;
+        while (*k == L' ' || *k == L'\t') k++;
+        if (!*k) continue;
+        BOOL dup = FALSE;
+        for (int j = 0; j < valid_tray; j++) {
+            if (_wcsicmp(cfg->menu_bar.tray_layout[j].key, cfg->menu_bar.tray_layout[i].key) == 0) {
+                dup = TRUE;
+                break;
+            }
+        }
+        if (dup) continue;
+        cfg->menu_bar.tray_layout[i].hidden = cfg->menu_bar.tray_layout[i].hidden ? TRUE : FALSE;
+        if (valid_tray != i) {
+            cfg->menu_bar.tray_layout[valid_tray] = cfg->menu_bar.tray_layout[i];
+        }
+        valid_tray++;
+    }
+    cfg->menu_bar.tray_layout_count = valid_tray;
 
     if (cfg->launchpad.columns < 4) cfg->launchpad.columns = 4;
     if (cfg->launchpad.columns > 10) cfg->launchpad.columns = 10;
@@ -787,6 +818,65 @@ static BOOL parse_wide_string_array(JsonReader *r, wchar_t *items, size_t stride
     return FALSE;
 }
 
+static BOOL parse_tray_layout_item_field(const char *key, JsonReader *r, void *ctx)
+{
+    AsTrayLayoutItem *it = (AsTrayLayoutItem *)ctx;
+    if (ascii_icmp(key, "key") == 0) return jr_parse_string_or_null_wide(r, it->key, ARRAYSIZE(it->key));
+    if (ascii_icmp(key, "name") == 0) return jr_parse_string_or_null_wide(r, it->name, ARRAYSIZE(it->name));
+    if (ascii_icmp(key, "path") == 0) return jr_parse_string_or_null_wide(r, it->path, ARRAYSIZE(it->path));
+    if (ascii_icmp(key, "hidden") == 0) return jr_parse_bool(r, &it->hidden);
+    if (ascii_icmp(key, "lastSeen") == 0) return jr_parse_string_or_null_utf8(r, it->last_seen, sizeof(it->last_seen));
+    return jr_skip_value(r);
+}
+
+static BOOL parse_tray_layout_array(JsonReader *r, AsMenuBarConfig *m)
+{
+    jr_skip_ws_and_comments(r);
+    if (jr_parse_null(r)) {
+        m->tray_layout_count = 0;
+        return TRUE;
+    }
+    if (r->pos >= r->len || r->src[r->pos] != '[') return FALSE;
+    r->pos++;
+    m->tray_layout_count = 0;
+
+    jr_skip_ws_and_comments(r);
+    if (r->pos < r->len && r->src[r->pos] == ']') {
+        r->pos++;
+        return TRUE;
+    }
+
+    while (r->pos < r->len) {
+        jr_skip_ws_and_comments(r);
+        if (r->pos < r->len && r->src[r->pos] == ']') {
+            r->pos++;
+            return TRUE;
+        }
+        if (jr_parse_null(r)) {
+            /* skip null element */
+        } else if (m->tray_layout_count < AS_MAX_TRAY_LAYOUT) {
+            AsTrayLayoutItem item;
+            memset(&item, 0, sizeof(item));
+            if (!jr_parse_object(r, parse_tray_layout_item_field, &item)) return FALSE;
+            m->tray_layout[m->tray_layout_count++] = item;
+        } else {
+            if (!jr_skip_value(r)) return FALSE;
+        }
+
+        jr_skip_ws_and_comments(r);
+        if (r->pos < r->len && r->src[r->pos] == ',') {
+            r->pos++;
+            continue;
+        }
+        if (r->pos < r->len && r->src[r->pos] == ']') {
+            r->pos++;
+            return TRUE;
+        }
+        return FALSE;
+    }
+    return FALSE;
+}
+
 static BOOL parse_menubar_field(const char *key, JsonReader *r, void *ctx)
 {
     AsMenuBarConfig *m = (AsMenuBarConfig *)ctx;
@@ -801,6 +891,10 @@ static BOOL parse_menubar_field(const char *key, JsonReader *r, void *ctx)
     if (ascii_icmp(key, "clockFormat") == 0) return jr_parse_string_or_null_wide(r, m->clock_format, ARRAYSIZE(m->clock_format));
     if (ascii_icmp(key, "showSeconds") == 0) return jr_parse_bool(r, &m->show_seconds);
     if (ascii_icmp(key, "trayIcons") == 0) return jr_parse_bool(r, &m->tray_icons);
+    if (ascii_icmp(key, "trayLayout") == 0) return parse_tray_layout_array(r, m);
+    if (ascii_icmp(key, "trayNewIconPlacement") == 0) {
+        return jr_parse_string_or_null_utf8(r, m->tray_new_icon_placement, sizeof(m->tray_new_icon_placement));
+    }
     if (ascii_icmp(key, "items") == 0) return parse_ascii_string_array(r, m->items, AS_MAX_MENUBAR_ITEMS, &m->item_count);
     return jr_skip_value(r);
 }
@@ -895,19 +989,30 @@ BOOL as_config_parse_json(const char *json_utf8, size_t len, AsConfig *out_cfg)
         len -= 3;
     }
 
-    AsConfig parsed;
-    as_config_init_defaults(&parsed);
+    AsConfig *parsed = (AsConfig *)calloc(1, sizeof(AsConfig));
+    if (!parsed) return FALSE;
+    as_config_init_defaults(parsed);
 
     JsonReader r = { json_utf8, len, 0, 0 };
     jr_skip_ws_and_comments(&r);
-    if (r.pos >= r.len || r.src[r.pos] != '{') return FALSE;
+    if (r.pos >= r.len || r.src[r.pos] != '{') {
+        free(parsed);
+        return FALSE;
+    }
 
-    if (!jr_parse_object(&r, parse_root_field, &parsed)) return FALSE;
+    if (!jr_parse_object(&r, parse_root_field, parsed)) {
+        free(parsed);
+        return FALSE;
+    }
     jr_skip_ws_and_comments(&r);
-    if (r.pos != r.len) return FALSE;
+    if (r.pos != r.len) {
+        free(parsed);
+        return FALSE;
+    }
 
-    as_config_normalize(&parsed);
-    *out_cfg = parsed;
+    as_config_normalize(parsed);
+    *out_cfg = *parsed;
+    free(parsed);
     return TRUE;
 }
 
@@ -1004,40 +1109,42 @@ static const char *monitor_to_str(AsMonitorMode m)
 size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t out_cap)
 {
     if (!in_cfg) return 0;
-    AsConfig cfg = *in_cfg;
-    as_config_normalize(&cfg);
+    AsConfig *cfg = (AsConfig *)calloc(1, sizeof(AsConfig));
+    if (!cfg) return 0;
+    *cfg = *in_cfg;
+    as_config_normalize(cfg);
 
     JsonWriter w = { out_utf8, out_cap, 0 };
     if (out_utf8 && out_cap > 0) out_utf8[0] = 0;
 
     jw_cstr(&w, "{\r\n");
-    jw_fmt(&w, "  \"schemaVersion\": %d,\r\n", cfg.schema_version);
+    jw_fmt(&w, "  \"schemaVersion\": %d,\r\n", cfg->schema_version);
 
     jw_cstr(&w, "  \"general\": {\r\n");
-    jw_cstr(&w, "    \"language\": "); jw_escaped_utf8(&w, cfg.general.language); jw_cstr(&w, ",\r\n");
-    jw_cstr(&w, "    \"theme\": "); jw_escaped_utf8(&w, theme_to_str(cfg.general.theme)); jw_cstr(&w, ",\r\n");
-    jw_fmt(&w, "    \"startOnBoot\": %s,\r\n", cfg.general.start_on_boot ? "true" : "false");
-    jw_fmt(&w, "    \"hideSystemTaskbar\": %s,\r\n", cfg.general.hide_system_taskbar ? "true" : "false");
-    jw_fmt(&w, "    \"restoreTaskbarOnExit\": %s,\r\n", cfg.general.restore_taskbar_on_exit ? "true" : "false");
-    jw_fmt(&w, "    \"disableAnimations\": %s,\r\n", cfg.general.disable_animations ? "true" : "false");
-    jw_fmt(&w, "    \"firstRunCompleted\": %s\r\n", cfg.general.first_run_completed ? "true" : "false");
+    jw_cstr(&w, "    \"language\": "); jw_escaped_utf8(&w, cfg->general.language); jw_cstr(&w, ",\r\n");
+    jw_cstr(&w, "    \"theme\": "); jw_escaped_utf8(&w, theme_to_str(cfg->general.theme)); jw_cstr(&w, ",\r\n");
+    jw_fmt(&w, "    \"startOnBoot\": %s,\r\n", cfg->general.start_on_boot ? "true" : "false");
+    jw_fmt(&w, "    \"hideSystemTaskbar\": %s,\r\n", cfg->general.hide_system_taskbar ? "true" : "false");
+    jw_fmt(&w, "    \"restoreTaskbarOnExit\": %s,\r\n", cfg->general.restore_taskbar_on_exit ? "true" : "false");
+    jw_fmt(&w, "    \"disableAnimations\": %s,\r\n", cfg->general.disable_animations ? "true" : "false");
+    jw_fmt(&w, "    \"firstRunCompleted\": %s\r\n", cfg->general.first_run_completed ? "true" : "false");
     jw_cstr(&w, "  },\r\n");
 
     jw_cstr(&w, "  \"dock\": {\r\n");
-    jw_fmt(&w, "    \"iconSize\": %d,\r\n", cfg.dock.icon_size);
-    jw_fmt(&w, "    \"magnificationEnabled\": %s,\r\n", cfg.dock.magnification_enabled ? "true" : "false");
-    jw_fmt(&w, "    \"magnificationMaxScale\": %.2f,\r\n", cfg.dock.magnification_max_scale);
-    jw_fmt(&w, "    \"magnificationRange\": %d,\r\n", cfg.dock.magnification_range);
-    jw_fmt(&w, "    \"autoHide\": %s,\r\n", cfg.dock.auto_hide ? "true" : "false");
-    jw_cstr(&w, "    \"position\": "); jw_escaped_utf8(&w, cfg.dock.position); jw_cstr(&w, ",\r\n");
-    jw_cstr(&w, "    \"monitor\": "); jw_escaped_utf8(&w, monitor_to_str(cfg.dock.monitor)); jw_cstr(&w, ",\r\n");
-    jw_fmt(&w, "    \"showRunningIndicator\": %s,\r\n", cfg.dock.show_running_indicator ? "true" : "false");
-    jw_fmt(&w, "    \"showRecycleBin\": %s,\r\n", cfg.dock.show_recycle_bin ? "true" : "false");
-    jw_fmt(&w, "    \"showUnpinnedRunningApps\": %s,\r\n", cfg.dock.show_unpinned_running_apps ? "true" : "false");
-    jw_fmt(&w, "    \"clickMinimizesIfFrontmost\": %s,\r\n", cfg.dock.click_minimizes_if_frontmost ? "true" : "false");
+    jw_fmt(&w, "    \"iconSize\": %d,\r\n", cfg->dock.icon_size);
+    jw_fmt(&w, "    \"magnificationEnabled\": %s,\r\n", cfg->dock.magnification_enabled ? "true" : "false");
+    jw_fmt(&w, "    \"magnificationMaxScale\": %.2f,\r\n", cfg->dock.magnification_max_scale);
+    jw_fmt(&w, "    \"magnificationRange\": %d,\r\n", cfg->dock.magnification_range);
+    jw_fmt(&w, "    \"autoHide\": %s,\r\n", cfg->dock.auto_hide ? "true" : "false");
+    jw_cstr(&w, "    \"position\": "); jw_escaped_utf8(&w, cfg->dock.position); jw_cstr(&w, ",\r\n");
+    jw_cstr(&w, "    \"monitor\": "); jw_escaped_utf8(&w, monitor_to_str(cfg->dock.monitor)); jw_cstr(&w, ",\r\n");
+    jw_fmt(&w, "    \"showRunningIndicator\": %s,\r\n", cfg->dock.show_running_indicator ? "true" : "false");
+    jw_fmt(&w, "    \"showRecycleBin\": %s,\r\n", cfg->dock.show_recycle_bin ? "true" : "false");
+    jw_fmt(&w, "    \"showUnpinnedRunningApps\": %s,\r\n", cfg->dock.show_unpinned_running_apps ? "true" : "false");
+    jw_fmt(&w, "    \"clickMinimizesIfFrontmost\": %s,\r\n", cfg->dock.click_minimizes_if_frontmost ? "true" : "false");
     jw_cstr(&w, "    \"pinned\": [");
-    for (int i = 0; i < cfg.dock.pinned_count; i++) {
-        const AsPinnedApp *p = &cfg.dock.pinned[i];
+    for (int i = 0; i < cfg->dock.pinned_count; i++) {
+        const AsPinnedApp *p = &cfg->dock.pinned[i];
         jw_cstr(&w, i == 0 ? "\r\n      {\r\n" : ",\r\n      {\r\n");
         jw_cstr(&w, "        \"id\": "); jw_escaped_wide(&w, p->id); jw_cstr(&w, ",\r\n");
         jw_cstr(&w, "        \"name\": "); jw_escaped_wide(&w, p->name); jw_cstr(&w, ",\r\n");
@@ -1050,62 +1157,76 @@ size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t o
         jw_fmt(&w, "        \"showInLaunchpad\": %s\r\n", p->show_in_launchpad ? "true" : "false");
         jw_cstr(&w, "      }");
     }
-    jw_cstr(&w, cfg.dock.pinned_count > 0 ? "\r\n    ]\r\n" : "]\r\n");
+    jw_cstr(&w, cfg->dock.pinned_count > 0 ? "\r\n    ]\r\n" : "]\r\n");
     jw_cstr(&w, "  },\r\n");
 
     jw_cstr(&w, "  \"menuBar\": {\r\n");
-    jw_fmt(&w, "    \"enabled\": %s,\r\n", cfg.menu_bar.enabled ? "true" : "false");
-    jw_fmt(&w, "    \"height\": %d,\r\n", cfg.menu_bar.height);
-    jw_cstr(&w, "    \"monitor\": "); jw_escaped_utf8(&w, monitor_to_str(cfg.menu_bar.monitor)); jw_cstr(&w, ",\r\n");
-    jw_cstr(&w, "    \"clockFormat\": "); jw_escaped_wide(&w, cfg.menu_bar.clock_format); jw_cstr(&w, ",\r\n");
-    jw_fmt(&w, "    \"showSeconds\": %s,\r\n", cfg.menu_bar.show_seconds ? "true" : "false");
-    jw_fmt(&w, "    \"trayIcons\": %s,\r\n", cfg.menu_bar.tray_icons ? "true" : "false");
+    jw_fmt(&w, "    \"enabled\": %s,\r\n", cfg->menu_bar.enabled ? "true" : "false");
+    jw_fmt(&w, "    \"height\": %d,\r\n", cfg->menu_bar.height);
+    jw_cstr(&w, "    \"monitor\": "); jw_escaped_utf8(&w, monitor_to_str(cfg->menu_bar.monitor)); jw_cstr(&w, ",\r\n");
+    jw_cstr(&w, "    \"clockFormat\": "); jw_escaped_wide(&w, cfg->menu_bar.clock_format); jw_cstr(&w, ",\r\n");
+    jw_fmt(&w, "    \"showSeconds\": %s,\r\n", cfg->menu_bar.show_seconds ? "true" : "false");
+    jw_fmt(&w, "    \"trayIcons\": %s,\r\n", cfg->menu_bar.tray_icons ? "true" : "false");
+    jw_cstr(&w, "    \"trayNewIconPlacement\": "); jw_escaped_utf8(&w, cfg->menu_bar.tray_new_icon_placement); jw_cstr(&w, ",\r\n");
+    jw_cstr(&w, "    \"trayLayout\": [");
+    for (int i = 0; i < cfg->menu_bar.tray_layout_count; i++) {
+        const AsTrayLayoutItem *t = &cfg->menu_bar.tray_layout[i];
+        jw_cstr(&w, i == 0 ? "\r\n      { " : ",\r\n      { ");
+        jw_cstr(&w, "\"key\": "); jw_escaped_wide(&w, t->key);
+        jw_cstr(&w, ", \"name\": "); jw_escaped_wide(&w, t->name);
+        jw_cstr(&w, ", \"path\": "); jw_escaped_wide(&w, t->path);
+        jw_fmt(&w, ", \"hidden\": %s", t->hidden ? "true" : "false");
+        jw_cstr(&w, ", \"lastSeen\": "); jw_escaped_utf8(&w, t->last_seen);
+        jw_cstr(&w, " }");
+    }
+    jw_cstr(&w, cfg->menu_bar.tray_layout_count > 0 ? "\r\n    ],\r\n" : "],\r\n");
     jw_cstr(&w, "    \"items\": [");
-    for (int i = 0; i < cfg.menu_bar.item_count; i++) {
+    for (int i = 0; i < cfg->menu_bar.item_count; i++) {
         if (i > 0) jw_cstr(&w, ", ");
-        jw_escaped_utf8(&w, cfg.menu_bar.items[i]);
+        jw_escaped_utf8(&w, cfg->menu_bar.items[i]);
     }
     jw_cstr(&w, "]\r\n");
     jw_cstr(&w, "  },\r\n");
 
     jw_cstr(&w, "  \"launchpad\": {\r\n");
-    jw_fmt(&w, "    \"columns\": %d,\r\n", cfg.launchpad.columns);
-    jw_fmt(&w, "    \"rows\": %d,\r\n", cfg.launchpad.rows);
-    jw_cstr(&w, "    \"openWith\": "); jw_escaped_utf8(&w, cfg.launchpad.open_with); jw_cstr(&w, ",\r\n");
-    jw_cstr(&w, "    \"hotkey\": "); jw_escaped_utf8(&w, cfg.launchpad.hotkey); jw_cstr(&w, ",\r\n");
-    jw_cstr(&w, "    \"clickToOpen\": "); jw_escaped_utf8(&w, cfg.launchpad.click_to_open); jw_cstr(&w, ",\r\n");
-    jw_fmt(&w, "    \"showAllShortcuts\": %s\r\n", cfg.launchpad.show_all_shortcuts ? "true" : "false");
+    jw_fmt(&w, "    \"columns\": %d,\r\n", cfg->launchpad.columns);
+    jw_fmt(&w, "    \"rows\": %d,\r\n", cfg->launchpad.rows);
+    jw_cstr(&w, "    \"openWith\": "); jw_escaped_utf8(&w, cfg->launchpad.open_with); jw_cstr(&w, ",\r\n");
+    jw_cstr(&w, "    \"hotkey\": "); jw_escaped_utf8(&w, cfg->launchpad.hotkey); jw_cstr(&w, ",\r\n");
+    jw_cstr(&w, "    \"clickToOpen\": "); jw_escaped_utf8(&w, cfg->launchpad.click_to_open); jw_cstr(&w, ",\r\n");
+    jw_fmt(&w, "    \"showAllShortcuts\": %s\r\n", cfg->launchpad.show_all_shortcuts ? "true" : "false");
     jw_cstr(&w, "  },\r\n");
 
     jw_cstr(&w, "  \"spotlight\": {\r\n");
-    jw_cstr(&w, "    \"hotkey\": "); jw_escaped_utf8(&w, cfg.spotlight.hotkey); jw_cstr(&w, ",\r\n");
-    jw_fmt(&w, "    \"searchFiles\": %s,\r\n", cfg.spotlight.search_files ? "true" : "false");
-    jw_fmt(&w, "    \"searchDepth\": %d,\r\n", cfg.spotlight.search_depth);
-    jw_fmt(&w, "    \"maxIndexEntries\": %d,\r\n", cfg.spotlight.max_index_entries);
+    jw_cstr(&w, "    \"hotkey\": "); jw_escaped_utf8(&w, cfg->spotlight.hotkey); jw_cstr(&w, ",\r\n");
+    jw_fmt(&w, "    \"searchFiles\": %s,\r\n", cfg->spotlight.search_files ? "true" : "false");
+    jw_fmt(&w, "    \"searchDepth\": %d,\r\n", cfg->spotlight.search_depth);
+    jw_fmt(&w, "    \"maxIndexEntries\": %d,\r\n", cfg->spotlight.max_index_entries);
     jw_cstr(&w, "    \"paths\": [");
-    for (int i = 0; i < cfg.spotlight.path_count; i++) {
+    for (int i = 0; i < cfg->spotlight.path_count; i++) {
         if (i > 0) jw_cstr(&w, ", ");
-        jw_escaped_wide(&w, cfg.spotlight.paths[i]);
+        jw_escaped_wide(&w, cfg->spotlight.paths[i]);
     }
     jw_cstr(&w, "],\r\n");
-    jw_fmt(&w, "    \"enableCalculator\": %s,\r\n", cfg.spotlight.enable_calculator ? "true" : "false");
-    jw_fmt(&w, "    \"disableInFullscreen\": %s\r\n", cfg.spotlight.disable_in_fullscreen ? "true" : "false");
+    jw_fmt(&w, "    \"enableCalculator\": %s,\r\n", cfg->spotlight.enable_calculator ? "true" : "false");
+    jw_fmt(&w, "    \"disableInFullscreen\": %s\r\n", cfg->spotlight.disable_in_fullscreen ? "true" : "false");
     jw_cstr(&w, "  },\r\n");
 
     jw_cstr(&w, "  \"recent\": {\r\n");
     jw_cstr(&w, "    \"appIds\": [");
-    for (int i = 0; i < cfg.recent.count; i++) {
+    for (int i = 0; i < cfg->recent.count; i++) {
         if (i > 0) jw_cstr(&w, ", ");
-        jw_escaped_wide(&w, cfg.recent.app_ids[i]);
+        jw_escaped_wide(&w, cfg->recent.app_ids[i]);
     }
     jw_cstr(&w, "]\r\n");
     jw_cstr(&w, "  }");
 
-    if (cfg.extra_root_fields[0]) {
-        jw_cstr(&w, cfg.extra_root_fields);
+    if (cfg->extra_root_fields[0]) {
+        jw_cstr(&w, cfg->extra_root_fields);
     }
 
     jw_cstr(&w, "\r\n}\r\n");
+    free(cfg);
     return w.len;
 }
 
@@ -1444,16 +1565,18 @@ BOOL as_config_store_reload_if_changed(void)
     /* Flush any pending recent list only if file vanished; external edit wins on reload */
     g_store_dirty = FALSE;
 
-    AsConfig reloaded;
+    AsConfig *reloaded = (AsConfig *)calloc(1, sizeof(AsConfig));
+    if (!reloaded) return FALSE;
     BOOL fresh = FALSE;
     wchar_t backup[AS_PATH_CAP] = {0};
-    if (as_config_load_from_path(path, &reloaded, &fresh, backup, ARRAYSIZE(backup))) {
-        g_store_cfg = reloaded;
+    BOOL ok = as_config_load_from_path(path, reloaded, &fresh, backup, ARRAYSIZE(backup));
+    if (ok) {
+        g_store_cfg = *reloaded;
         g_last_known_write = query_file_write_time(path);
         as_log_info("Reloaded updated config.json");
-        return TRUE;
     }
-    return FALSE;
+    free(reloaded);
+    return ok;
 }
 
 BOOL as_config_load(const wchar_t *path_or_null, AsConfig *out_cfg)

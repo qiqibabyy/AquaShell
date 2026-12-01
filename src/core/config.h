@@ -7,6 +7,7 @@ enum {
     AS_CONFIG_SCHEMA_VERSION = 1,
     AS_MAX_PINNED_APPS = 48,
     AS_MAX_MENUBAR_ITEMS = 12,
+    AS_MAX_TRAY_LAYOUT = 128,
     AS_MAX_SPOTLIGHT_PATHS = 16,
     AS_MAX_RECENT_APPS = 20,
     AS_CONFIG_EXTRA_JSON_CAP = 8192
@@ -62,12 +63,23 @@ typedef struct {
 } AsDockConfig;
 
 typedef struct {
+    wchar_t key[160];
+    wchar_t name[96];
+    wchar_t path[260];
+    BOOL hidden;
+    char last_seen[12]; /* "YYYY-MM-DD" */
+} AsTrayLayoutItem;
+
+typedef struct {
     BOOL enabled;
     int height;
     AsMonitorMode monitor;
     wchar_t clock_format[64];
     BOOL show_seconds;
     BOOL tray_icons;      /* host Windows notification-area icons in the menu bar */
+    AsTrayLayoutItem tray_layout[AS_MAX_TRAY_LAYOUT];
+    int tray_layout_count;
+    char tray_new_icon_placement[16]; /* "visibleLeft" | "hidden" */
     char items[AS_MAX_MENUBAR_ITEMS][24];
     int item_count;
 } AsMenuBarConfig;

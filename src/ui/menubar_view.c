@@ -16,10 +16,11 @@ static AsBitmap *g_logo_bmp;
 static AsBitmap *g_control_bmp;
 static AsVisual *g_tray_visuals[AS_BAR_TRAY_MAX_SHOWN];
 static RECT g_tray_rects[AS_BAR_TRAY_MAX_SHOWN];
+static int g_tray_slot_bar_idx[AS_BAR_TRAY_MAX_SHOWN];
 static AsVisual *g_chevron_visual;
 static RECT g_chevron_rect;
 static int g_tray_shown;
-static int g_tray_overflow_start;
+static int g_tray_squeezed;
 static BOOL g_tray_has_overflow;
 
 static UINT g_dpi = USER_DEFAULT_SCREEN_DPI;
@@ -211,62 +212,83 @@ static void hide_tray_visuals(void)
         as_visual_set_hit_box(g_chevron_visual, -1, (RECT){0});
     }
     memset(g_tray_rects, 0, sizeof(g_tray_rects));
+    for (int i = 0; i < AS_BAR_TRAY_MAX_SHOWN; i++) g_tray_slot_bar_idx[i] = -1;
     memset(&g_chevron_rect, 0, sizeof(g_chevron_rect));
     g_tray_shown = 0;
-    g_tray_overflow_start = 0;
+    g_tray_squeezed = 0;
     g_tray_has_overflow = FALSE;
 }
 
 static void layout_tray_icons(int *right, int brand_w, AsColor fg, AsTextStyle label_style)
 {
     hide_tray_visuals();
-    int total = as_tray_host_visible_count();
-    if (total <= 0 || !g_win) return;
+    int bar_count = as_tray_host_bar_count();
+    int hidden_count = as_tray_host_hidden_count();
+    if ((bar_count <= 0 && hidden_count <= 0) || !g_win) return;
 
     int slot_w = px(26);
     int icon_px = px(16);
+    int chev_w = px(22);
     int brand_keep = brand_w < px(120) ? brand_w : px(120);
     int min_left = px(49) + brand_keep + px(12);
     int avail = *right - px(4) - min_left;
-    int max_slots = avail > 0 ? avail / slot_w : 0;
-    if (max_slots > AS_BAR_TRAY_MAX_SHOWN) max_slots = AS_BAR_TRAY_MAX_SHOWN;
 
-    int shown;
-    BOOL overflow;
-    if (total <= max_slots) {
-        shown = total;
-        overflow = FALSE;
+    int shown = 0;
+    int squeezed = 0;
+    BOOL overflow = FALSE;
+
+    if (hidden_count == 0) {
+        int max_no_chev = avail > 0 ? avail / slot_w : 0;
+        if (max_no_chev > AS_BAR_TRAY_MAX_SHOWN) max_no_chev = AS_BAR_TRAY_MAX_SHOWN;
+        if (bar_count <= max_no_chev) {
+            shown = bar_count;
+            squeezed = 0;
+            overflow = FALSE;
+        } else {
+            int rem = avail - chev_w;
+            int max_with_chev = rem > 0 ? rem / slot_w : 0;
+            if (max_with_chev > AS_BAR_TRAY_MAX_SHOWN) max_with_chev = AS_BAR_TRAY_MAX_SHOWN;
+            shown = bar_count < max_with_chev ? bar_count : max_with_chev;
+            squeezed = bar_count - shown;
+            overflow = (avail >= chev_w) && (squeezed > 0);
+        }
     } else {
-        shown = max_slots - 1;
-        if (shown < 0) shown = 0;
-        overflow = max_slots >= 1;
+        int rem = avail - chev_w;
+        int max_with_chev = rem > 0 ? rem / slot_w : 0;
+        if (max_with_chev > AS_BAR_TRAY_MAX_SHOWN) max_with_chev = AS_BAR_TRAY_MAX_SHOWN;
+        shown = bar_count < max_with_chev ? bar_count : max_with_chev;
+        squeezed = bar_count - shown;
+        overflow = (avail >= chev_w);
     }
 
     RECT win_rc = {0};
     GetWindowRect(as_window_hwnd(g_win), &win_rc);
 
     *right -= px(4);
-    for (int i = 0; i < shown; i++) {
+    /* Place visual left-to-right order [squeezed .. bar_count-1] by stepping right-to-left:
+       slot 0 (rightmost) = bar_count - 1, ..., slot shown-1 (leftmost) = squeezed. */
+    for (int s = 0; s < shown; s++) {
+        int bar_idx = bar_count - 1 - s;
         RECT hit = { *right - slot_w, 0, *right, g_bar_h };
         *right -= slot_w;
-        g_tray_rects[i] = hit;
-        const AsBitmap *bmp = as_tray_host_bitmap(i, icon_px);
+        g_tray_rects[s] = hit;
+        g_tray_slot_bar_idx[s] = bar_idx;
+        const AsBitmap *bmp = as_tray_host_zone_bitmap(AS_TRAY_ZONE_BAR, bar_idx, icon_px);
         if (bmp) {
-            as_visual_render_bitmap(g_tray_visuals[i], bmp, icon_px, icon_px);
+            as_visual_render_bitmap(g_tray_visuals[s], bmp, icon_px, icon_px);
         } else {
-            as_visual_render_icon_and_text(g_tray_visuals[i], icon_px, g_bar_h,
+            as_visual_render_icon_and_text(g_tray_visuals[s], icon_px, g_bar_h,
                 0xE946, (float)px(14), fg, icon_px, NULL, label_style, 0, FALSE);
         }
         float y = bmp ? (float)((g_bar_h - icon_px) / 2) : 0.0f;
-        as_visual_set_transform(g_tray_visuals[i], (float)(hit.left + (slot_w - icon_px) / 2), y, 1.0f, 1.0f);
-        as_visual_set_hit_box(g_tray_visuals[i], AS_BAR_TRAY_BASE + i, hit);
-        as_visual_set_visible(g_tray_visuals[i], TRUE);
+        as_visual_set_transform(g_tray_visuals[s], (float)(hit.left + (slot_w - icon_px) / 2), y, 1.0f, 1.0f);
+        as_visual_set_hit_box(g_tray_visuals[s], AS_BAR_TRAY_BASE + s, hit);
+        as_visual_set_visible(g_tray_visuals[s], TRUE);
         RECT scr = { win_rc.left + hit.left, win_rc.top + hit.top, win_rc.left + hit.right, win_rc.top + hit.bottom };
-        as_tray_host_set_icon_rect(i, scr);
+        as_tray_host_zone_set_rect(AS_TRAY_ZONE_BAR, bar_idx, scr);
     }
 
     if (overflow) {
-        int chev_w = px(22);
         RECT hit = { *right - chev_w, 0, *right, g_bar_h };
         *right -= chev_w;
         g_chevron_rect = hit;
@@ -276,18 +298,31 @@ static void layout_tray_icons(int *right, int brand_w, AsColor fg, AsTextStyle l
         as_visual_set_hit_box(g_chevron_visual, AS_BAR_TRAY_CHEVRON, hit);
         as_visual_set_visible(g_chevron_visual, TRUE);
         RECT scr = { win_rc.left + hit.left, win_rc.top + hit.top, win_rc.left + hit.right, win_rc.top + hit.bottom };
-        for (int i = shown; i < total; i++) as_tray_host_set_icon_rect(i, scr);
+        for (int i = 0; i < squeezed; i++) {
+            as_tray_host_zone_set_rect(AS_TRAY_ZONE_BAR, i, scr);
+        }
+        for (int i = 0; i < hidden_count; i++) {
+            as_tray_host_zone_set_rect(AS_TRAY_ZONE_HIDDEN, i, scr);
+        }
     }
     *right -= px(4);
 
     g_tray_shown = shown;
-    g_tray_overflow_start = shown;
+    g_tray_squeezed = squeezed;
     g_tray_has_overflow = overflow;
 }
 
-int as_menubar_tray_overflow_start(void)
+int as_menubar_tray_squeezed_count(void)
 {
-    return g_tray_overflow_start;
+    return g_tray_squeezed;
+}
+
+int as_menubar_tray_bar_index(int hit_id)
+{
+    if (hit_id < AS_BAR_TRAY_BASE) return -1;
+    int slot = hit_id - AS_BAR_TRAY_BASE;
+    if (slot < 0 || slot >= g_tray_shown || slot >= AS_BAR_TRAY_MAX_SHOWN) return -1;
+    return g_tray_slot_bar_idx[slot];
 }
 
 BOOL as_menubar_tray_has_overflow(void)

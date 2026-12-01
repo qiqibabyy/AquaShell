@@ -7,6 +7,7 @@
 #include "../core/log.h"
 #include "../render/render.h"
 #include "../shell/hotkeys.h"
+#include "../shell/tray_layout.h"
 #include "../apps/window_scan.h"
 #include "../apps/dock_actions.h"
 #include "../search/file_index.h"
@@ -516,6 +517,45 @@ static int ui_list_row(SpState *st, wchar_t glyph, const wchar_t *title, const w
     return clicked;
 }
 
+/* Tray icon row with customizable title color and non-destructive action buttons. */
+static int ui_tray_row(SpState *st, wchar_t glyph, const wchar_t *title, AsColor title_color,
+    const wchar_t *sub, AsColor sub_color, const wchar_t *const *btns, int n, unsigned disabled_mask)
+{
+    float h = S(st, 52);
+    float top = ui_row(st, h);
+    AsTextStyle bs = sp_style(st, 12.5f, 400, st->pal.accent, AS_TEXT_ALIGN_CENTER);
+    float bh = S(st, 26);
+    float widths[6];
+    float total = 0;
+    if (n > 6) n = 6;
+    for (int i = 0; i < n; i++) { widths[i] = text_width(st, btns[i], bs) + S(st, 18); total += widths[i] + S(st, 4); }
+    float gx = st->x0 + S(st, 12);
+    float tx = glyph ? gx + S(st, 34) : st->x0 + S(st, 16);
+    float tw = st->x0 + st->w - S(st, 16) - total - tx - S(st, 8);
+    if (glyph) {
+        if (painting(st)) as_canvas_round_rect(st->canvas, gx, top + (h - S(st, 28)) / 2, S(st, 28), S(st, 28), S(st, 7), st->pal.btn, as_rgba(0, 0, 0, 0), 0);
+        draw_glyph(st, gx, top + (h - S(st, 28)) / 2, S(st, 28), S(st, 28), glyph, 14, sub_color);
+    }
+    draw_text(st, tx, top + S(st, 7), tw, S(st, 20), title, sp_style(st, 13.5f, 400, title_color, AS_TEXT_ALIGN_LEFT));
+    draw_text(st, tx, top + S(st, 27), tw, S(st, 18), sub, sp_style(st, 11.5f, 400, sub_color, AS_TEXT_ALIGN_LEFT));
+    int clicked = -1;
+    float x = st->x0 + st->w - S(st, 16) - total + S(st, 4);
+    for (int i = 0; i < n; i++) {
+        BOOL disabled = (disabled_mask >> i) & 1u;
+        BOOL hover = FALSE;
+        float by = top + (h - bh) / 2;
+        if (ui_item(st, x, by, widths[i], bh, &hover) && !disabled) clicked = i;
+        if (painting(st)) {
+            if (hover && !disabled) as_canvas_round_rect(st->canvas, x, by, widths[i], bh, S(st, 6), st->pal.hover, as_rgba(0, 0, 0, 0), 0);
+            AsTextStyle s2 = bs;
+            s2.color = disabled ? st->pal.sub : st->pal.accent;
+            draw_text(st, x, by, widths[i], bh, btns[i], s2);
+        }
+        x += widths[i] + S(st, 4);
+    }
+    return clicked;
+}
+
 /* ---------- hotkey capture ---------- */
 
 static void sp_hotkey_status(SpState *st, int which, wchar_t *out, size_t cap, AsColor *out_color)
@@ -737,12 +777,23 @@ static void on_confirm_restore_exit(void *ctx) { sp_repair((SpState *)ctx, 2); }
 static void on_confirm_reset_pins(void *ctx)
 {
     SpState *st = (SpState *)ctx;
-    AsConfig defaults;
-    as_config_init_defaults(&defaults);
-    memcpy(st->cfg.dock.pinned, defaults.dock.pinned, sizeof(st->cfg.dock.pinned));
-    st->cfg.dock.pinned_count = defaults.dock.pinned_count;
+    AsConfig *defaults = (AsConfig *)calloc(1, sizeof(AsConfig));
+    if (!defaults) return;
+    as_config_init_defaults(defaults);
+    memcpy(st->cfg.dock.pinned, defaults->dock.pinned, sizeof(st->cfg.dock.pinned));
+    st->cfg.dock.pinned_count = defaults->dock.pinned_count;
+    free(defaults);
     sp_commit(st);
     sp_notice(st, L"\x5DF2\x6062\x590D\x9ED8\x8BA4 Dock");
+}
+
+static void on_confirm_reset_tray_layout(void *ctx)
+{
+    SpState *st = (SpState *)ctx;
+    st->cfg.menu_bar.tray_layout_count = 0;
+    memset(st->cfg.menu_bar.tray_layout, 0, sizeof(st->cfg.menu_bar.tray_layout));
+    sp_commit(st);
+    sp_notice(st, L"\x5DF2\x91CD\x7F6E\x83DC\x5355\x680F\x56FE\x6807\x987A\x5E8F");
 }
 
 static void sp_confirm(SpState *st, const wchar_t *title, const wchar_t *msg, const wchar_t *ok, BOOL danger, AsConfirmCallback cb)
@@ -956,6 +1007,69 @@ static void page_menubar(SpState *st)
             as_settings_toggle_menubar_item(&c->menu_bar, k_ids[i], on);
             sp_commit(st);
         }
+    }
+    ui_group_end(st);
+
+    ui_caption(st, L"\x83DC\x5355\x680F\x56FE\x6807");
+    ui_group_begin(st);
+    if (!c->menu_bar.tray_icons) {
+        ui_info(st, L"\x9700\x5148\x5F00\x542F\x201C\x663E\x793A\x540E\x53F0\x5E94\x7528\x56FE\x6807\x201D\x624D\x80FD\x8C03\x6574\x6258\x76D8\x56FE\x6807\x987A\x5E8F\x548C\x9690\x85CF\x72B6\x6001\x3002", st->pal.sub);
+    } else {
+        ui_info(st, L"\x5217\x8868\x987A\x5E8F\x5BF9\x5E94\x83DC\x5355\x680F\x4ECE\x5DE6\x5230\x53F3\x3002\x9690\x85CF\x540E\x7684\x56FE\x6807\x4F1A\x6536\x8FDB\x6298\x53E0\x7BAD\x5934\x91CC\xFF0C\x70B9\x5F00\x7BAD\x5934\x4ECD\x53EF\x4F7F\x7528\x3002", st->pal.sub);
+        static const wchar_t *const k_place[2] = { L"\x663E\x793A\x5728\x6700\x5DE6\x4FA7", L"\x9690\x85CF\x5230\x6298\x53E0\x533A" };
+        int place = _stricmp(c->menu_bar.tray_new_icon_placement, "hidden") == 0 ? 1 : 0;
+        if (ui_segmented(st, L"\x65B0\x51FA\x73B0\x7684\x56FE\x6807", NULL, k_place, 2, &place)) {
+            strncpy(c->menu_bar.tray_new_icon_placement, place ? "hidden" : "visibleLeft",
+                sizeof(c->menu_bar.tray_new_icon_placement) - 1);
+            c->menu_bar.tray_new_icon_placement[sizeof(c->menu_bar.tray_new_icon_placement) - 1] = 0;
+            sp_commit(st);
+        }
+    }
+
+    if (c->menu_bar.tray_layout_count == 0) {
+        ui_info(st, L"\x5C1A\x672A\x8BB0\x5F55\x5230\x540E\x53F0\x6258\x76D8\x56FE\x6807\x3002", st->pal.sub);
+    } else {
+        for (int i = 0; i < c->menu_bar.tray_layout_count; i++) {
+            const AsTrayLayoutItem *it = &c->menu_bar.tray_layout[i];
+            BOOL running = st->rt_ok && as_tray_layout_is_key_in_list(st->rt.running_tray_keys, it->key);
+            const wchar_t *base = as_tray_exe_basename(it->path);
+            const wchar_t *title = it->name[0] ? it->name : (base[0] ? base : it->key);
+            const wchar_t *sub = running
+                ? (it->hidden ? L"\x8FD0\x884C\x4E2D \x00B7 \x5DF2\x9690\x85CF\x5230\x6298\x53E0\x533A"
+                              : L"\x8FD0\x884C\x4E2D \x00B7 \x5728\x83DC\x5355\x680F\x663E\x793A")
+                : (it->hidden ? L"\x672A\x8FD0\x884C \x00B7 \x5DF2\x9690\x85CF\x5230\x6298\x53E0\x533A"
+                              : L"\x672A\x8FD0\x884C \x00B7 \x5728\x83DC\x5355\x680F\x663E\x793A");
+            const wchar_t *btns[3] = {
+                L"\x2191", L"\x2193",
+                it->hidden ? L"\x5728\x83DC\x5355\x680F\x663E\x793A" : L"\x9690\x85CF"
+            };
+            unsigned dis = 0;
+            if (!c->menu_bar.tray_icons) {
+                dis = 7u;
+            } else {
+                if (i == 0) dis |= 1u;
+                if (i == c->menu_bar.tray_layout_count - 1) dis |= 2u;
+            }
+            AsColor tcol = (running && c->menu_bar.tray_icons) ? st->pal.text : st->pal.sub;
+            AsColor scol = (running && c->menu_bar.tray_icons && !it->hidden) ? st->pal.ok : st->pal.sub;
+            int r = ui_tray_row(st, it->hidden ? 0xED1A : 0xE71D, title, tcol, sub, scol, btns, 3, dis);
+            if (r == 0 || r == 1) {
+                as_tray_layout_move(&c->menu_bar, i, r == 0 ? -1 : 1);
+                sp_commit(st);
+                break;
+            } else if (r == 2) {
+                as_tray_layout_set_hidden(&c->menu_bar, i, !it->hidden);
+                sp_commit(st);
+                break;
+            }
+        }
+    }
+    static const wchar_t *const k_tray_reset[1] = { L"\x91CD\x7F6E\x4E3A\x9ED8\x8BA4\x987A\x5E8F" };
+    unsigned reset_dis = (!c->menu_bar.tray_icons || c->menu_bar.tray_layout_count == 0) ? 1u : 0u;
+    if (ui_buttons(st, k_tray_reset, 1, 0, reset_dis) == 0) {
+        sp_confirm(st, L"\x91CD\x7F6E\x83DC\x5355\x680F\x56FE\x6807\x987A\x5E8F\xFF1F",
+            L"\x5C06\x6E05\x7A7A\x5DF2\x4FDD\x5B58\x7684\x6258\x76D8\x56FE\x6807\x987A\x5E8F\x548C\x9690\x85CF\x8BBE\x7F6E\xFF0C\x6062\x590D\x4E3A\x9ED8\x8BA4\x663E\x793A\x3002",
+            L"\x91CD\x7F6E", TRUE, on_confirm_reset_tray_layout);
     }
     ui_group_end(st);
 }

@@ -13,6 +13,7 @@ const c = @cImport({
     @cInclude("shell/hotkeys.h");
     @cInclude("shell/monitors.h");
     @cInclude("shell/virtual_desktop.h");
+    @cInclude("shell/tray_layout.h");
     @cInclude("apps/shortcut_reader.h");
     @cInclude("apps/app_catalog.h");
     @cInclude("apps/window_scan.h");
@@ -983,4 +984,185 @@ test "milestone 9 virtual desktop GUID check & safe null-hwnd handling" {
     non_empty.Data1 = 0x12345678;
     try testing.expect(c.as_vdesk_guid_is_empty(&non_empty) == 0);
     try testing.expect(c.as_vdesk_is_window_on_other_desktop(null, null) == 0);
+}
+
+test "tray stable key generation, GUID formatting, disambiguation & display name" {
+    var key: [160]u16 = std.mem.zeroes([160]u16);
+    c.as_tray_make_base_key(L("C:\\Program Files\\Tencent\\Weixin\\Weixin.exe"), 0, null, 1, &key, key.len);
+    try testing.expectEqualSlices(u16, L("weixin.exe|u:1"), std.mem.sliceTo(&key, 0));
+
+    const guid = c.GUID{
+        .Data1 = 0x7820AE78,
+        .Data2 = 0x23E3,
+        .Data3 = 0x4229,
+        .Data4 = .{ 0x82, 0xC1, 0xE4, 0x1C, 0xB6, 0x7D, 0x5B, 0x9C },
+    };
+    c.as_tray_make_base_key(L("C:\\Windows\\System32\\SecurityHealthSystray.exe"), 1, &guid, 0, &key, key.len);
+    try testing.expectEqualSlices(
+        u16,
+        L("securityhealthsystray.exe|g:{7820AE78-23E3-4229-82C1-E41CB67D5B9C}"),
+        std.mem.sliceTo(&key, 0),
+    );
+
+    c.as_tray_make_base_key(L(""), 0, null, 7, &key, key.len);
+    try testing.expectEqualSlices(u16, L("unknown|u:7"), std.mem.sliceTo(&key, 0));
+
+    // Disambiguation for duplicate exe + uID
+    const existing1 = [_][*c]const u16{ L("weixin.exe|u:1") };
+    var out: [160]u16 = std.mem.zeroes([160]u16);
+    c.as_tray_disambiguate_key(L("weixin.exe|u:1"), @ptrCast(&existing1), 1, &out, out.len);
+    try testing.expectEqualSlices(u16, L("weixin.exe|u:1#2"), std.mem.sliceTo(&out, 0));
+
+    const existing2 = [_][*c]const u16{ L("weixin.exe|u:1"), L("weixin.exe|u:1#2") };
+    c.as_tray_disambiguate_key(L("weixin.exe|u:1"), @ptrCast(&existing2), 2, &out, out.len);
+    try testing.expectEqualSlices(u16, L("weixin.exe|u:1#3"), std.mem.sliceTo(&out, 0));
+
+    // Display name extracts first non-empty line or falls back to exe basename
+    var name: [96]u16 = std.mem.zeroes([96]u16);
+    c.as_tray_display_name(L("\r\n  Tailscale  \r\nConnected"), L("C:\\Apps\\tailscale-ipn.exe"), &name, name.len);
+    try testing.expectEqualSlices(u16, L("Tailscale"), std.mem.sliceTo(&name, 0));
+
+    c.as_tray_display_name(L("   "), L("C:\\Apps\\Weixin.exe"), &name, name.len);
+    try testing.expectEqualSlices(u16, L("Weixin.exe"), std.mem.sliceTo(&name, 0));
+}
+
+test "tray layout merge preserves order, non-running items, placement modes, and prunes oldest at capacity" {
+    const alloc = testing.allocator;
+    const layout = try alloc.alloc(c.AsTrayLayoutItem, c.AS_MAX_TRAY_LAYOUT);
+    defer alloc.free(layout);
+    @memset(std.mem.sliceAsBytes(layout), 0);
+
+    // Seed with 2 persisted entries: A (not running), B (will run, hidden=true)
+    _ = c.lstrcpynW(&layout[0].key, L("offline.exe|u:0"), 160);
+    _ = c.lstrcpynW(&layout[0].name, L("Offline"), 96);
+    layout[0].hidden = 0;
+    @memcpy(layout[0].last_seen[0..10], "2026-11-01");
+
+    _ = c.lstrcpynW(&layout[1].key, L("weixin.exe|u:1"), 160);
+    _ = c.lstrcpynW(&layout[1].name, L("Weixin"), 96);
+    layout[1].hidden = 1;
+    @memcpy(layout[1].last_seen[0..10], "2026-11-29");
+    var count: c_int = 2;
+
+    var running: [2]c.AsTrayRunningInfo = std.mem.zeroes([2]c.AsTrayRunningInfo);
+    _ = c.lstrcpynW(&running[0].key, L("weixin.exe|u:1"), 160);
+    _ = c.lstrcpynW(&running[0].name, L("Weixin"), 96);
+    _ = c.lstrcpynW(&running[0].path, L("C:\\Apps\\Weixin.exe"), 260);
+
+    _ = c.lstrcpynW(&running[1].key, L("newapp.exe|u:2"), 160);
+    _ = c.lstrcpynW(&running[1].name, L("NewApp"), 96);
+    _ = c.lstrcpynW(&running[1].path, L("C:\\Apps\\NewApp.exe"), 260);
+
+    // visibleLeft inserts newapp.exe|u:2 at index 0, keeps offline.exe|u:0, updates weixin.exe|u:1
+    try testing.expect(c.as_tray_layout_merge(layout.ptr, &count, c.AS_MAX_TRAY_LAYOUT, "visibleLeft", &running, 2, "2026-11-30") != 0);
+    try testing.expectEqual(@as(c_int, 3), count);
+    try testing.expectEqualSlices(u16, L("newapp.exe|u:2"), std.mem.sliceTo(&layout[0].key, 0));
+    try testing.expectEqual(@as(c.BOOL, 0), layout[0].hidden);
+    try testing.expectEqualSlices(u16, L("offline.exe|u:0"), std.mem.sliceTo(&layout[1].key, 0));
+    try testing.expectEqualSlices(u16, L("weixin.exe|u:1"), std.mem.sliceTo(&layout[2].key, 0));
+    try testing.expectEqual(@as(c.BOOL, 1), layout[2].hidden);
+    try testing.expectEqualStrings("2026-11-30", std.mem.sliceTo(&layout[2].last_seen, 0));
+
+    // Re-running identical merge returns FALSE (no redundant config rewrite)
+    try testing.expect(c.as_tray_layout_merge(layout.ptr, &count, c.AS_MAX_TRAY_LAYOUT, "visibleLeft", &running, 2, "2026-11-30") == 0);
+
+    // Dynamic tooltip change on an already-named entry does not churn config
+    _ = c.lstrcpynW(&running[0].name, L("Weixin 44.2%"), 96);
+    try testing.expect(c.as_tray_layout_merge(layout.ptr, &count, c.AS_MAX_TRAY_LAYOUT, "visibleLeft", &running, 2, "2026-11-30") == 0);
+    try testing.expectEqualSlices(u16, L("Weixin"), std.mem.sliceTo(&layout[2].name, 0));
+
+    // hidden placement appends with hidden=TRUE
+    var running2: [1]c.AsTrayRunningInfo = std.mem.zeroes([1]c.AsTrayRunningInfo);
+    _ = c.lstrcpynW(&running2[0].key, L("bg.exe|u:5"), 160);
+    _ = c.lstrcpynW(&running2[0].name, L("BG"), 96);
+    try testing.expect(c.as_tray_layout_merge(layout.ptr, &count, c.AS_MAX_TRAY_LAYOUT, "hidden", &running2, 1, "2026-11-30") != 0);
+    try testing.expectEqual(@as(c_int, 4), count);
+    try testing.expectEqualSlices(u16, L("bg.exe|u:5"), std.mem.sliceTo(&layout[3].key, 0));
+    try testing.expectEqual(@as(c.BOOL, 1), layout[3].hidden);
+
+    // Pruning when at max_items=4: adding 5th running icon evicts oldest non-running ("offline.exe|u:0", 2026-11-01)
+    var running3: [1]c.AsTrayRunningInfo = std.mem.zeroes([1]c.AsTrayRunningInfo);
+    _ = c.lstrcpynW(&running3[0].key, L("fifth.exe|u:9"), 160);
+    _ = c.lstrcpynW(&running3[0].name, L("Fifth"), 96);
+    try testing.expect(c.as_tray_layout_merge(layout.ptr, &count, 4, "visibleLeft", &running3, 1, "2026-11-30") != 0);
+    try testing.expectEqual(@as(c_int, 4), count);
+    for (0..@as(usize, @intCast(count))) |i| {
+        try testing.expect(!std.mem.eql(u16, L("offline.exe|u:0"), std.mem.sliceTo(&layout[i].key, 0)));
+    }
+
+    // Zone ordering splits bar vs hidden in visual left-to-right order
+    const run_keys = [_][*c]const u16{ L("weixin.exe|u:1"), L("newapp.exe|u:2"), L("bg.exe|u:5"), L("fifth.exe|u:9") };
+    var bar_idx: [8]c_int = undefined;
+    var hid_idx: [8]c_int = undefined;
+    var bar_n: c_int = 0;
+    var hid_n: c_int = 0;
+    const placed = c.as_tray_layout_order_zones(layout.ptr, count, "visibleLeft", @ptrCast(&run_keys), 4, &bar_idx, &bar_n, &hid_idx, &hid_n);
+    try testing.expectEqual(@as(c_int, 4), placed);
+    try testing.expectEqual(@as(c_int, 2), bar_n);
+    try testing.expectEqual(@as(c_int, 2), hid_n);
+    // Visual left-to-right in layout: fifth (run 3), newapp (run 1) in bar; weixin (run 0), bg (run 2) in hidden
+    try testing.expectEqual(@as(c_int, 3), bar_idx[0]);
+    try testing.expectEqual(@as(c_int, 1), bar_idx[1]);
+    try testing.expectEqual(@as(c_int, 0), hid_idx[0]);
+    try testing.expectEqual(@as(c_int, 2), hid_idx[1]);
+}
+
+test "config JSON round-trip preserves menuBar.trayLayout and normalizes trayNewIconPlacement" {
+    const alloc = testing.allocator;
+    const cfg = try alloc.create(c.AsConfig);
+    defer alloc.destroy(cfg);
+    const reparsed = try alloc.create(c.AsConfig);
+    defer alloc.destroy(reparsed);
+
+    const sample =
+        \\{
+        \\  "schemaVersion": 1,
+        \\  "menuBar": {
+        \\    "trayIcons": true,
+        \\    "trayNewIconPlacement": "hidden",
+        \\    "trayLayout": [
+        \\      { "key": "nvcontainer.exe|u:0", "name": "NVIDIA", "path": "C:\\Program Files\\NVIDIA\\nvcontainer.exe", "hidden": true, "lastSeen": "2026-11-30" },
+        \\      { "key": "weixin.exe|u:1", "name": "Weixin", "path": "C:\\Apps\\Weixin.exe", "hidden": false, "lastSeen": "2026-11-30" },
+        \\      { "key": "WEIXIN.EXE|u:1", "name": "Dup", "path": "", "hidden": true, "lastSeen": "2026-11-29" }
+        \\    ]
+        \\  }
+        \\}
+    ;
+
+    try testing.expect(c.as_config_parse_json(sample.ptr, sample.len, cfg) != 0);
+    try testing.expectEqualStrings("hidden", std.mem.sliceTo(&cfg.menu_bar.tray_new_icon_placement, 0));
+    try testing.expectEqual(@as(c_int, 2), cfg.menu_bar.tray_layout_count); // duplicate removed
+    try testing.expectEqualSlices(u16, L("nvcontainer.exe|u:0"), std.mem.sliceTo(&cfg.menu_bar.tray_layout[0].key, 0));
+    try testing.expectEqual(@as(c.BOOL, 1), cfg.menu_bar.tray_layout[0].hidden);
+    try testing.expectEqualSlices(u16, L("weixin.exe|u:1"), std.mem.sliceTo(&cfg.menu_bar.tray_layout[1].key, 0));
+    try testing.expectEqual(@as(c.BOOL, 0), cfg.menu_bar.tray_layout[1].hidden);
+
+    const needed = c.as_config_serialize_json(cfg, null, 0);
+    const out = try alloc.alloc(u8, needed + 16);
+    defer alloc.free(out);
+    const written = c.as_config_serialize_json(cfg, out.ptr, out.len);
+    try testing.expect(written > 0);
+
+    try testing.expect(c.as_config_parse_json(out.ptr, written, reparsed) != 0);
+    try testing.expectEqualStrings("hidden", std.mem.sliceTo(&reparsed.menu_bar.tray_new_icon_placement, 0));
+    try testing.expectEqual(@as(c_int, 2), reparsed.menu_bar.tray_layout_count);
+    try testing.expectEqualSlices(u16, L("nvcontainer.exe|u:0"), std.mem.sliceTo(&reparsed.menu_bar.tray_layout[0].key, 0));
+    try testing.expectEqualSlices(u16, L("NVIDIA"), std.mem.sliceTo(&reparsed.menu_bar.tray_layout[0].name, 0));
+    try testing.expectEqual(@as(c.BOOL, 1), reparsed.menu_bar.tray_layout[0].hidden);
+    try testing.expectEqualStrings("2026-11-30", std.mem.sliceTo(&reparsed.menu_bar.tray_layout[0].last_seen, 0));
+    try testing.expectEqualSlices(u16, L("weixin.exe|u:1"), std.mem.sliceTo(&reparsed.menu_bar.tray_layout[1].key, 0));
+    try testing.expectEqual(@as(c.BOOL, 0), reparsed.menu_bar.tray_layout[1].hidden);
+
+    // Invalid placement normalizes to visibleLeft
+    const bad = "{ \"menuBar\": { \"trayNewIconPlacement\": \"bogus\" } }";
+    try testing.expect(c.as_config_parse_json(bad.ptr, bad.len, reparsed) != 0);
+    try testing.expectEqualStrings("visibleLeft", std.mem.sliceTo(&reparsed.menu_bar.tray_new_icon_placement, 0));
+
+    // Settings move / toggle / running key lookup helpers
+    try testing.expectEqual(@as(c_int, 1), c.as_tray_layout_move(&cfg.menu_bar, 0, 1));
+    try testing.expectEqualSlices(u16, L("weixin.exe|u:1"), std.mem.sliceTo(&cfg.menu_bar.tray_layout[0].key, 0));
+    try testing.expect(c.as_tray_layout_set_hidden(&cfg.menu_bar, 0, 1) != 0);
+    try testing.expectEqual(@as(c.BOOL, 1), cfg.menu_bar.tray_layout[0].hidden);
+    try testing.expect(c.as_tray_layout_is_key_in_list(L("a.exe|u:1\tweixin.exe|u:1\tb.exe|u:2"), L("WEIXIN.EXE|u:1")) != 0);
+    try testing.expect(c.as_tray_layout_is_key_in_list(L("a.exe|u:1\tweixin.exe|u:1"), L("weixin.exe|u:2")) == 0);
 }

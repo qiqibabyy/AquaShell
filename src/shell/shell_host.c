@@ -318,6 +318,7 @@ static void write_runtime_status(void)
     st.catalog_count = as_catalog_count();
     st.file_index_count = (int)g_file_index_count;
     st.file_index_truncated = g_file_index_truncated != 0;
+    as_tray_host_format_running_keys(st.running_tray_keys, ARRAYSIZE(st.running_tray_keys));
     as_settings_write_runtime_status(NULL, &st);
 }
 
@@ -1072,16 +1073,18 @@ static BOOL route_tray_mouse(HWND window, UINT message, LPARAM lparam)
         if (message == WM_LBUTTONUP) {
             as_popup_menu_close();
             MapWindowPoints(window, NULL, (POINT *)&slot_rect, 2);
-            as_tray_overflow_toggle(g_instance, slot_rect, as_menubar_tray_overflow_start());
+            as_tray_overflow_toggle(g_instance, slot_rect, as_menubar_tray_squeezed_count());
         }
         return TRUE;
     }
     if (hit < AS_BAR_TRAY_BASE) return FALSE;
+    int bar_idx = as_menubar_tray_bar_index(hit);
+    if (bar_idx < 0) return FALSE;
     as_popup_menu_close();
     as_tray_overflow_close();
     POINT spt = pt;
     ClientToScreen(window, &spt);
-    as_tray_host_mouse(hit - AS_BAR_TRAY_BASE, message, spt);
+    as_tray_host_zone_mouse(AS_TRAY_ZONE_BAR, bar_idx, message, spt);
     return TRUE;
 }
 
@@ -1248,6 +1251,46 @@ static void position_bars(void)
     as_render_trim_memory();
 }
 
+/* Merge active tray icons with persisted trayLayout and update tray_host order tables */
+static void sync_tray_layout(BOOL persist_merge)
+{
+    if (g_self_test_mode) return;
+    const AsConfig *cfg = as_config_store_get();
+    if (!as_tray_host_is_running()) {
+        as_tray_host_apply_layout(cfg->menu_bar.tray_layout, cfg->menu_bar.tray_layout_count,
+            cfg->menu_bar.tray_new_icon_placement);
+        return;
+    }
+
+    AsTrayRunningInfo *running = (AsTrayRunningInfo *)calloc(AS_TRAY_MAX_ICONS, sizeof(AsTrayRunningInfo));
+    int run_n = running ? as_tray_host_collect_running(running, AS_TRAY_MAX_ICONS) : 0;
+    if (persist_merge && run_n > 0) {
+        char today[12];
+        as_tray_today_ymd(today, sizeof(today));
+        AsTrayLayoutItem *tmp = (AsTrayLayoutItem *)calloc(AS_MAX_TRAY_LAYOUT, sizeof(AsTrayLayoutItem));
+        if (tmp) {
+            int tmp_n = cfg->menu_bar.tray_layout_count;
+            if (tmp_n > 0) memcpy(tmp, cfg->menu_bar.tray_layout, (size_t)tmp_n * sizeof(AsTrayLayoutItem));
+            if (as_tray_layout_merge(tmp, &tmp_n, AS_MAX_TRAY_LAYOUT,
+                    cfg->menu_bar.tray_new_icon_placement, running, run_n, today)) {
+                AsConfig *edit = as_config_store_begin_edit();
+                if (edit) {
+                    if (tmp_n > 0) memcpy(edit->menu_bar.tray_layout, tmp, (size_t)tmp_n * sizeof(AsTrayLayoutItem));
+                    edit->menu_bar.tray_layout_count = tmp_n;
+                    as_config_store_commit_edit(FALSE);
+                    if (g_menu) SetTimer(g_menu, k_timer_config_debounce, k_config_debounce_ms, NULL);
+                }
+            }
+            free(tmp);
+        }
+    }
+    free(running);
+
+    cfg = as_config_store_get();
+    as_tray_host_apply_layout(cfg->menu_bar.tray_layout, cfg->menu_bar.tray_layout_count,
+        cfg->menu_bar.tray_new_icon_placement);
+}
+
 /* Menu-bar tray host: on when the menu bar and menuBar.trayIcons are both on */
 static void sync_tray_host(void)
 {
@@ -1255,12 +1298,17 @@ static void sync_tray_host(void)
     const AsConfig *cfg = as_config_store_get();
     BOOL want = cfg->menu_bar.enabled && cfg->menu_bar.tray_icons;
     if (want && !as_tray_host_is_running()) {
+        as_tray_host_apply_layout(cfg->menu_bar.tray_layout, cfg->menu_bar.tray_layout_count,
+            cfg->menu_bar.tray_new_icon_placement);
         if (!as_tray_host_start(g_instance, g_menu, k_msg_tray_changed)) {
             as_log_warn("Menu-bar tray host failed to start");
         }
     } else if (!want && as_tray_host_is_running()) {
         as_tray_host_stop();
+    } else if (want) {
+        sync_tray_layout(TRUE);
     }
+    write_runtime_status();
 }
 
 /* Work-area guard: maximized windows must sit between the menu bar and the
@@ -1352,6 +1400,7 @@ static void apply_reloaded_config(void)
         }
         check_bounces_after_refresh();
         position_bars();
+        as_tray_overflow_refresh(as_menubar_tray_squeezed_count());
     }
 }
 
@@ -1884,8 +1933,18 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
     case k_msg_tray_changed:
         if (window == g_menu) {
             as_tray_host_ack_changed();
+            sync_tray_layout(TRUE);
+            {
+                static wchar_t s_last_tray_keys[4096];
+                wchar_t cur_keys[4096];
+                as_tray_host_format_running_keys(cur_keys, ARRAYSIZE(cur_keys));
+                if (wcscmp(cur_keys, s_last_tray_keys) != 0) {
+                    lstrcpynW(s_last_tray_keys, cur_keys, ARRAYSIZE(s_last_tray_keys));
+                    write_runtime_status();
+                }
+            }
             if (!g_menu_fullscreen) as_menubar_commit_updates();
-            as_tray_overflow_refresh(as_menubar_tray_overflow_start());
+            as_tray_overflow_refresh(as_menubar_tray_squeezed_count());
         }
         return 0;
     case k_msg_repair_done:
@@ -1929,7 +1988,7 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             as_menubar_set_hovered(hit);
             POINT spt = pt;
             ClientToScreen(window, &spt);
-            as_tray_host_hover(hit >= AS_BAR_TRAY_BASE ? hit - AS_BAR_TRAY_BASE : -1, spt);
+            as_tray_host_zone_hover(AS_TRAY_ZONE_BAR, as_menubar_tray_bar_index(hit), spt);
         }
         return 0;
     case WM_MOUSELEAVE:
@@ -1939,7 +1998,7 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
         } else if (window == g_menu) {
             as_menubar_set_hovered(-1);
             POINT none = { 0, 0 };
-            as_tray_host_hover(-1, none);
+            as_tray_host_zone_hover(AS_TRAY_ZONE_BAR, -1, none);
         }
         return 0;
     case WM_MOUSEWHEEL:

@@ -93,6 +93,17 @@ static AsTrayIcon g_icons[AS_TRAY_MAX_ICONS];
 static int g_icon_count;
 static DWORD g_next_serial = 1;
 
+/* Ordered index tables into g_icons[] (visual left-to-right order) */
+static int g_order_bar[AS_TRAY_MAX_ICONS];
+static int g_order_bar_count;
+static int g_order_hidden[AS_TRAY_MAX_ICONS];
+static int g_order_hidden_count;
+
+/* Cached layout so internal add/modify/delete immediately keeps order tables valid */
+static AsTrayLayoutItem g_layout_cache[AS_MAX_TRAY_LAYOUT];
+static int g_layout_cache_count;
+static char g_new_placement_cache[16] = "visibleLeft";
+
 /* hover / click state */
 static DWORD g_hover_serial;
 static BOOL g_hover_popup_sent;
@@ -123,16 +134,15 @@ static void to_utf8(const wchar_t *src, char *out, int cap)
     }
 }
 
-static void exe_name_for_pid(DWORD pid, wchar_t *out, int cap)
+static void exe_path_for_pid(DWORD pid, wchar_t *out, int cap)
 {
+    if (!out || cap <= 0) return;
     out[0] = 0;
     HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!proc) return;
-    wchar_t path[AS_PATH_CAP];
-    DWORD len = ARRAYSIZE(path);
-    if (QueryFullProcessImageNameW(proc, 0, path, &len)) {
-        const wchar_t *base = wcsrchr(path, L'\\');
-        lstrcpynW(out, base ? base + 1 : path, cap);
+    DWORD len = (DWORD)cap;
+    if (!QueryFullProcessImageNameW(proc, 0, out, &len)) {
+        out[0] = 0;
     }
     CloseHandle(proc);
 }
@@ -160,20 +170,53 @@ static BOOL is_visible_entry(const AsTrayIcon *e)
     if (!e || e->hidden || e->icon == NULL) return FALSE;
     /* Explorer's own legacy icons with no callback (e.g. the duplicate
        speaker icon) cannot be interacted with; the menu bar has its own. */
-    if (e->callback_msg == 0 && !_wcsicmp(e->exe, L"explorer.exe")) return FALSE;
+    if (e->callback_msg == 0 && !_wcsicmp(as_tray_exe_basename(e->exe_path), L"explorer.exe")) return FALSE;
     return TRUE;
 }
 
-static AsTrayIcon *visible_entry(int index)
+static void rebuild_order_tables(void)
 {
-    if (index < 0) return NULL;
-    int seen = 0;
-    for (int i = 0; i < g_icon_count; i++) {
+    int vis_raw[AS_TRAY_MAX_ICONS];
+    const wchar_t *vis_keys[AS_TRAY_MAX_ICONS];
+    int vis_n = 0;
+
+    for (int i = 0; i < g_icon_count && vis_n < AS_TRAY_MAX_ICONS; i++) {
         if (!is_visible_entry(&g_icons[i])) continue;
-        if (seen == index) return &g_icons[i];
-        seen++;
+        vis_raw[vis_n] = i;
+        vis_keys[vis_n] = g_icons[i].key;
+        vis_n++;
     }
-    return NULL;
+
+    int bar_rel[AS_TRAY_MAX_ICONS];
+    int hid_rel[AS_TRAY_MAX_ICONS];
+    int bar_n = 0;
+    int hid_n = 0;
+    as_tray_layout_order_zones(g_layout_cache, g_layout_cache_count, g_new_placement_cache,
+        vis_keys, vis_n, bar_rel, &bar_n, hid_rel, &hid_n);
+
+    g_order_bar_count = 0;
+    for (int i = 0; i < bar_n && i < AS_TRAY_MAX_ICONS; i++) {
+        g_order_bar[g_order_bar_count++] = vis_raw[bar_rel[i]];
+    }
+    g_order_hidden_count = 0;
+    for (int i = 0; i < hid_n && i < AS_TRAY_MAX_ICONS; i++) {
+        g_order_hidden[g_order_hidden_count++] = vis_raw[hid_rel[i]];
+    }
+}
+
+static AsTrayIcon *zone_entry(AsTrayZone zone, int index)
+{
+    if (!g_tray || index < 0) return NULL;
+    int raw = -1;
+    if (zone == AS_TRAY_ZONE_BAR) {
+        if (index >= g_order_bar_count) return NULL;
+        raw = g_order_bar[index];
+    } else {
+        if (index >= g_order_hidden_count) return NULL;
+        raw = g_order_hidden[index];
+    }
+    if (raw < 0 || raw >= g_icon_count) return NULL;
+    return &g_icons[raw];
 }
 
 static AsTrayIcon *entry_by_serial(DWORD serial)
@@ -382,14 +425,26 @@ static LRESULT handle_notify_copydata(const COPYDATASTRUCT *cds)
             e->has_guid = use_guid;
             if (use_guid) e->guid = nid.guidItem;
             GetWindowThreadProcessId(owner, &e->pid);
-            exe_name_for_pid(e->pid, e->exe, ARRAYSIZE(e->exe));
+            exe_path_for_pid(e->pid, e->exe_path, ARRAYSIZE(e->exe_path));
+            {
+                const wchar_t *existing[AS_TRAY_MAX_ICONS];
+                int existing_n = g_icon_count - 1;
+                for (int k = 0; k < existing_n; k++) existing[k] = g_icons[k].key;
+                wchar_t base_key[160];
+                as_tray_make_base_key(e->exe_path, e->has_guid, &e->guid, e->uid,
+                    base_key, ARRAYSIZE(base_key));
+                as_tray_disambiguate_key(base_key, existing, existing_n,
+                    e->key, ARRAYSIZE(e->key));
+            }
             apply_fields(e, &nid, nid_bytes);
             char tip8[192];
             char exe8[96];
+            char key8[192];
             to_utf8(e->tip, tip8, sizeof(tip8));
-            to_utf8(e->exe, exe8, sizeof(exe8));
-            as_log_info("tray: add #%lu exe=%s pid=%lu uid=%u hidden=%d icon=%d tip=\"%s\"",
-                (unsigned long)e->serial, exe8, (unsigned long)e->pid, e->uid,
+            to_utf8(as_tray_exe_basename(e->exe_path), exe8, sizeof(exe8));
+            to_utf8(e->key, key8, sizeof(key8));
+            as_log_info("tray: add #%lu key=%s exe=%s pid=%lu uid=%u hidden=%d icon=%d tip=\"%s\"",
+                (unsigned long)e->serial, key8, exe8, (unsigned long)e->pid, e->uid,
                 e->hidden ? 1 : 0, e->icon ? 1 : 0, tip8);
         } else {
             AsTrayIcon *e = &g_icons[idx];
@@ -412,8 +467,10 @@ static LRESULT handle_notify_copydata(const COPYDATASTRUCT *cds)
     case NIM_DELETE:
         if (idx >= 0) {
             char exe8[96];
-            to_utf8(g_icons[idx].exe, exe8, sizeof(exe8));
-            as_log_info("tray: delete #%lu exe=%s", (unsigned long)g_icons[idx].serial, exe8);
+            char key8[192];
+            to_utf8(as_tray_exe_basename(g_icons[idx].exe_path), exe8, sizeof(exe8));
+            to_utf8(g_icons[idx].key, key8, sizeof(key8));
+            as_log_info("tray: delete #%lu key=%s exe=%s", (unsigned long)g_icons[idx].serial, key8, exe8);
             remove_at(idx);
             ok = TRUE;
             changed = TRUE;
@@ -432,7 +489,10 @@ static LRESULT handle_notify_copydata(const COPYDATASTRUCT *cds)
         break;
     }
 
-    if (changed) post_changed();
+    if (changed) {
+        rebuild_order_tables();
+        post_changed();
+    }
     return ok;
 }
 
@@ -470,7 +530,7 @@ static void send_callback(const AsTrayIcon *e, UINT event, POINT pt)
     BOOL sent = SendNotifyMessageW(e->owner, e->callback_msg, wp, lp);
     if (event != WM_MOUSEMOVE) {
         char exe8[96];
-        to_utf8(e->exe, exe8, sizeof(exe8));
+        to_utf8(as_tray_exe_basename(e->exe_path), exe8, sizeof(exe8));
         as_log_info("tray: callback exe=%s owner=%p msg=0x%X event=0x%X ver=%u wp=0x%llX lp=0x%llX sent=%d err=%lu",
             exe8, (void *)e->owner, e->callback_msg, event, e->version,
             (unsigned long long)wp, (unsigned long long)lp, sent ? 1 : 0, sent ? 0UL : GetLastError());
@@ -493,10 +553,10 @@ static void end_hover(void)
     g_hover_last_pt.x = g_hover_last_pt.y = -100000;
 }
 
-void as_tray_host_hover(int index, POINT screen_pt)
+void as_tray_host_zone_hover(AsTrayZone zone, int index, POINT screen_pt)
 {
     if (!g_tray) return;
-    AsTrayIcon *e = visible_entry(index);
+    AsTrayIcon *e = zone_entry(zone, index);
     DWORD serial = e ? e->serial : 0;
     if (serial != g_hover_serial) {
         end_hover();
@@ -525,9 +585,9 @@ static void on_hover_timer(void)
     }
 }
 
-void as_tray_host_mouse(int index, UINT msg, POINT pt)
+void as_tray_host_zone_mouse(AsTrayZone zone, int index, UINT msg, POINT pt)
 {
-    AsTrayIcon *e = visible_entry(index);
+    AsTrayIcon *e = zone_entry(zone, index);
     if (!e) return;
     if (g_hover_tip_shown) { as_tray_tip_hide(); g_hover_tip_shown = FALSE; }
     if (g_hover_popup_sent) {
@@ -590,30 +650,38 @@ static void purge_dead_owners(void)
     for (int i = g_icon_count - 1; i >= 0; i--) {
         if (!IsWindow(g_icons[i].owner)) {
             char exe8[96];
-            to_utf8(g_icons[i].exe, exe8, sizeof(exe8));
-            as_log_info("tray: purge dead owner #%lu exe=%s", (unsigned long)g_icons[i].serial, exe8);
+            char key8[192];
+            to_utf8(as_tray_exe_basename(g_icons[i].exe_path), exe8, sizeof(exe8));
+            to_utf8(g_icons[i].key, key8, sizeof(key8));
+            as_log_info("tray: purge dead owner #%lu key=%s exe=%s",
+                (unsigned long)g_icons[i].serial, key8, exe8);
             remove_at(i);
             changed = TRUE;
         }
     }
-    if (changed) post_changed();
+    if (changed) {
+        rebuild_order_tables();
+        post_changed();
+    }
 }
 
 void as_tray_host_log_icons(const char *reason)
 {
     int visible = as_tray_host_visible_count();
-    as_log_info("tray: icon list (%s): total=%d visible=%d first_tray=%s reasserts=%lu",
-        reason ? reason : "-", g_icon_count, visible,
+    as_log_info("tray: icon list (%s): total=%d visible=%d bar=%d hidden=%d first_tray=%s reasserts=%lu",
+        reason ? reason : "-", g_icon_count, visible, g_order_bar_count, g_order_hidden_count,
         (g_tray && FindWindowW(k_tray_class, NULL) == g_tray) ? "aquashell" : "explorer",
         (unsigned long)g_reassert_count);
     for (int i = 0; i < g_icon_count; i++) {
         const AsTrayIcon *e = &g_icons[i];
         char tip8[192];
         char exe8[96];
+        char key8[192];
         to_utf8(e->tip, tip8, sizeof(tip8));
-        to_utf8(e->exe, exe8, sizeof(exe8));
-        as_log_info("tray:   [%d] #%lu exe=%s pid=%lu owner=%p uid=%u ver=%u cb=0x%X hidden=%d icon=%d rect=%ld,%ld,%ld,%ld tip=\"%s\"",
-            i, (unsigned long)e->serial, exe8, (unsigned long)e->pid, (void *)e->owner, e->uid, e->version,
+        to_utf8(as_tray_exe_basename(e->exe_path), exe8, sizeof(exe8));
+        to_utf8(e->key, key8, sizeof(key8));
+        as_log_info("tray:   [%d] #%lu key=%s exe=%s pid=%lu owner=%p uid=%u ver=%u cb=0x%X hidden=%d icon=%d rect=%ld,%ld,%ld,%ld tip=\"%s\"",
+            i, (unsigned long)e->serial, key8, exe8, (unsigned long)e->pid, (void *)e->owner, e->uid, e->version,
             e->callback_msg, e->hidden ? 1 : 0, e->icon ? 1 : 0,
             e->screen_rect.left, e->screen_rect.top, e->screen_rect.right, e->screen_rect.bottom, tip8);
     }
@@ -770,6 +838,8 @@ void as_tray_host_stop(void)
     for (int i = 0; i < g_icon_count; i++) free_entry(&g_icons[i]);
     memset(g_icons, 0, sizeof(g_icons));
     g_icon_count = 0;
+    g_order_bar_count = 0;
+    g_order_hidden_count = 0;
     /* Ask apps to (re-)register with Explorer's tray; it already mirrors
        everything we received, so this only repairs anything missed. */
     broadcast_taskbar_created();
@@ -821,24 +891,62 @@ void as_tray_host_set_bar_rect(RECT physical_rc)
     }
 }
 
+void as_tray_host_apply_layout(const AsTrayLayoutItem *layout, int count,
+    const char *new_icon_placement)
+{
+    if (count < 0) count = 0;
+    if (count > AS_MAX_TRAY_LAYOUT) count = AS_MAX_TRAY_LAYOUT;
+    if (layout && count > 0) {
+        memcpy(g_layout_cache, layout, (size_t)count * sizeof(AsTrayLayoutItem));
+        g_layout_cache_count = count;
+    } else {
+        g_layout_cache_count = 0;
+    }
+    if (new_icon_placement && new_icon_placement[0]) {
+        strncpy(g_new_placement_cache, new_icon_placement, sizeof(g_new_placement_cache) - 1);
+        g_new_placement_cache[sizeof(g_new_placement_cache) - 1] = 0;
+    } else {
+        strcpy(g_new_placement_cache, "visibleLeft");
+    }
+    rebuild_order_tables();
+}
+
 int as_tray_host_visible_count(void)
 {
     if (!g_tray) return 0;
-    int n = 0;
-    for (int i = 0; i < g_icon_count; i++) {
-        if (is_visible_entry(&g_icons[i])) n++;
-    }
-    return n;
+    return g_order_bar_count + g_order_hidden_count;
 }
 
-const AsTrayIcon *as_tray_host_visible_icon(int index)
+int as_tray_host_bar_count(void)
 {
-    return visible_entry(index);
+    return g_tray ? g_order_bar_count : 0;
 }
 
-const AsBitmap *as_tray_host_bitmap(int index, int px)
+int as_tray_host_hidden_count(void)
 {
-    AsTrayIcon *e = visible_entry(index);
+    return g_tray ? g_order_hidden_count : 0;
+}
+
+int as_tray_host_zone_count(AsTrayZone zone)
+{
+    if (!g_tray) return 0;
+    return zone == AS_TRAY_ZONE_BAR ? g_order_bar_count : g_order_hidden_count;
+}
+
+const AsTrayIcon *as_tray_host_zone_icon(AsTrayZone zone, int index)
+{
+    return zone_entry(zone, index);
+}
+
+const wchar_t *as_tray_host_key(AsTrayZone zone, int index)
+{
+    const AsTrayIcon *e = zone_entry(zone, index);
+    return e ? e->key : NULL;
+}
+
+const AsBitmap *as_tray_host_zone_bitmap(AsTrayZone zone, int index, int px)
+{
+    AsTrayIcon *e = zone_entry(zone, index);
     if (!e || !e->icon || px <= 0) return NULL;
     if (e->bmp && e->bmp_px == px && e->bmp_gen == e->icon_gen) return e->bmp;
     if (e->bmp) { as_bitmap_destroy(e->bmp); e->bmp = NULL; }
@@ -848,8 +956,43 @@ const AsBitmap *as_tray_host_bitmap(int index, int px)
     return e->bmp;
 }
 
-void as_tray_host_set_icon_rect(int index, RECT screen_rc)
+void as_tray_host_zone_set_rect(AsTrayZone zone, int index, RECT screen_rc)
 {
-    AsTrayIcon *e = visible_entry(index);
+    AsTrayIcon *e = zone_entry(zone, index);
     if (e) e->screen_rect = screen_rc;
+}
+
+int as_tray_host_collect_running(AsTrayRunningInfo *out, int cap)
+{
+    if (!g_tray || !out || cap <= 0) return 0;
+    int n = 0;
+    for (int i = 0; i < g_icon_count && n < cap; i++) {
+        const AsTrayIcon *e = &g_icons[i];
+        if (!is_visible_entry(e) || !e->key[0]) continue;
+        memset(&out[n], 0, sizeof(out[n]));
+        lstrcpynW(out[n].key, e->key, ARRAYSIZE(out[n].key));
+        as_tray_display_name(e->tip, e->exe_path, out[n].name, ARRAYSIZE(out[n].name));
+        lstrcpynW(out[n].path, e->exe_path, ARRAYSIZE(out[n].path));
+        n++;
+    }
+    return n;
+}
+
+void as_tray_host_format_running_keys(wchar_t *out, size_t cap)
+{
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (!g_tray) return;
+    size_t pos = 0;
+    for (int i = 0; i < g_icon_count; i++) {
+        const AsTrayIcon *e = &g_icons[i];
+        if (!is_visible_entry(e) || !e->key[0]) continue;
+        size_t klen = wcslen(e->key);
+        size_t need = (pos > 0 ? 1 : 0) + klen;
+        if (pos + need + 1 >= cap) break;
+        if (pos > 0) out[pos++] = L'\t';
+        wmemcpy(out + pos, e->key, klen);
+        pos += klen;
+        out[pos] = 0;
+    }
 }

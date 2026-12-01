@@ -40,6 +40,7 @@ typedef struct {
     int catalog_count;
     int file_index_count;
     BOOL file_index_truncated;
+    wchar_t running_tray_keys[4096]; /* tab-separated active tray keys */
 } AsRuntimeStatus;
 
 /* Pure unit-testable Settings domain helpers (src/panels/settings_logic.c) */

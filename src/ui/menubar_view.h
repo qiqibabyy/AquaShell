@@ -35,8 +35,10 @@ BOOL as_menubar_refresh_clock_and_battery(void);
 BOOL as_menubar_refresh_status(BOOL include_network);
 void as_menubar_commit_updates(void);
 int as_menubar_hit(POINT client_pt, RECT *out_slot_rect);
-/* First tray index that did not fit in the bar (goes to the chevron popover) */
-int as_menubar_tray_overflow_start(void);
+/* Number of leftmost bar icons squeezed into the overflow popover by width */
+int as_menubar_tray_squeezed_count(void);
+/* Map AS_BAR_TRAY_BASE+slot hit id to AS_TRAY_ZONE_BAR index (-1 if invalid) */
+int as_menubar_tray_bar_index(int hit_id);
 BOOL as_menubar_tray_has_overflow(void);
 BOOL as_menubar_verify_contrast(void);
 void as_menubar_shutdown(void);

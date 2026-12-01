@@ -110,9 +110,12 @@ BOOL as_recovery_parse_wpf_json(const char *json, size_t len, DWORD *out_state)
 BOOL as_recovery_parse_hide_taskbar_config(const char *json, size_t len)
 {
     if (!json || !len) return TRUE;
-    AsConfig cfg;
-    if (as_config_parse_json(json, len, &cfg)) {
-        return cfg.general.hide_system_taskbar;
+    AsConfig *cfg = (AsConfig *)calloc(1, sizeof(AsConfig));
+    if (cfg) {
+        BOOL ok = as_config_parse_json(json, len, cfg);
+        BOOL hide = cfg->general.hide_system_taskbar;
+        free(cfg);
+        if (ok) return hide;
     }
 
     char buf[4096];

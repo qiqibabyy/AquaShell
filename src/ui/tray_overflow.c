@@ -30,7 +30,7 @@ static HFONT g_tip_font;
 static UINT g_tip_font_dpi;
 
 static HWND g_pop;
-static int g_pop_first;
+static int g_pop_squeezed;
 static int g_pop_count;
 static int g_pop_cols;
 static int g_pop_hover = -1;
@@ -195,20 +195,39 @@ static int pop_hit(int x, int y)
     return -1;
 }
 
+static BOOL pop_cell_target(int k, AsTrayZone *out_zone, int *out_idx)
+{
+    if (k < 0 || k >= g_pop_count) return FALSE;
+    if (k < g_pop_squeezed) {
+        if (out_zone) *out_zone = AS_TRAY_ZONE_BAR;
+        if (out_idx) *out_idx = k;
+        return TRUE;
+    }
+    if (out_zone) *out_zone = AS_TRAY_ZONE_HIDDEN;
+    if (out_idx) *out_idx = k - g_pop_squeezed;
+    return TRUE;
+}
+
 static void pop_sync_icon_rects(void)
 {
     if (!g_pop) return;
     for (int k = 0; k < g_pop_count; k++) {
+        AsTrayZone zone;
+        int idx;
+        if (!pop_cell_target(k, &zone, &idx)) continue;
         RECT rc = pop_cell_rect(k);
         MapWindowPoints(g_pop, NULL, (POINT *)&rc, 2);
-        as_tray_host_set_icon_rect(g_pop_first + k, rc);
+        as_tray_host_zone_set_rect(zone, idx, rc);
     }
 }
 
 static BOOL pop_layout(void)
 {
-    int total = as_tray_host_visible_count();
-    g_pop_count = total - g_pop_first;
+    int bar_n = as_tray_host_bar_count();
+    if (g_pop_squeezed > bar_n) g_pop_squeezed = bar_n;
+    if (g_pop_squeezed < 0) g_pop_squeezed = 0;
+    int hidden_n = as_tray_host_hidden_count();
+    g_pop_count = g_pop_squeezed + hidden_n;
     if (g_pop_count <= 0) return FALSE;
     g_pop_cols = g_pop_count < k_pop_cols_max ? g_pop_count : k_pop_cols_max;
     int rows = (g_pop_count + g_pop_cols - 1) / g_pop_cols;
@@ -252,7 +271,11 @@ static void pop_paint(HWND hwnd)
             SelectObject(mem, op);
             DeleteObject(hb);
         }
-        const AsTrayIcon *e = as_tray_host_visible_icon(g_pop_first + k);
+        AsTrayZone zone;
+        int idx;
+        const AsTrayIcon *e = pop_cell_target(k, &zone, &idx)
+            ? as_tray_host_zone_icon(zone, idx)
+            : NULL;
         if (e && e->icon) {
             int x = cell.left + (cell.right - cell.left - icon) / 2;
             int y = cell.top + (cell.bottom - cell.top - icon) / 2;
@@ -292,14 +315,20 @@ static LRESULT CALLBACK pop_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         pop_set_hover(k);
         POINT pt;
         GetCursorPos(&pt);
-        as_tray_host_hover(k >= 0 ? g_pop_first + k : -1, pt);
+        AsTrayZone zone = AS_TRAY_ZONE_HIDDEN;
+        int idx = -1;
+        if (pop_cell_target(k, &zone, &idx)) {
+            as_tray_host_zone_hover(zone, idx, pt);
+        } else {
+            as_tray_host_zone_hover(AS_TRAY_ZONE_HIDDEN, -1, pt);
+        }
         return 0;
     }
     case WM_MOUSELEAVE: {
         g_pop_tracking = FALSE;
         pop_set_hover(-1);
         POINT pt = { 0, 0 };
-        as_tray_host_hover(-1, pt);
+        as_tray_host_zone_hover(AS_TRAY_ZONE_HIDDEN, -1, pt);
         return 0;
     }
     case WM_LBUTTONDOWN:
@@ -307,11 +336,13 @@ static LRESULT CALLBACK pop_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_LBUTTONUP:
     case WM_RBUTTONUP: {
         int k = pop_hit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-        if (k < 0) return 0;
+        AsTrayZone zone = AS_TRAY_ZONE_HIDDEN;
+        int idx = -1;
+        if (!pop_cell_target(k, &zone, &idx)) return 0;
         POINT pt;
         GetCursorPos(&pt);
         pop_sync_icon_rects();
-        as_tray_host_mouse(g_pop_first + k, msg, pt);
+        as_tray_host_zone_mouse(zone, idx, msg, pt);
         if (msg == WM_RBUTTONUP) {
             /* The owner's context menu is coming up; get out of its way. */
             as_tray_overflow_close();
@@ -369,7 +400,7 @@ static BOOL ensure_pop(HINSTANCE inst)
     return g_pop != NULL;
 }
 
-void as_tray_overflow_toggle(HINSTANCE instance, RECT anchor, int first_index)
+void as_tray_overflow_toggle(HINSTANCE instance, RECT anchor, int squeezed_count)
 {
     if (as_tray_overflow_is_open()) {
         as_tray_overflow_close();
@@ -377,7 +408,7 @@ void as_tray_overflow_toggle(HINSTANCE instance, RECT anchor, int first_index)
     }
     if (!ensure_pop(instance)) return;
     g_pop_anchor = anchor;
-    g_pop_first = first_index < 0 ? 0 : first_index;
+    g_pop_squeezed = squeezed_count < 0 ? 0 : squeezed_count;
     g_pop_hover = -1;
     apply_dwm_style(g_pop);
     if (!pop_layout()) return;
@@ -386,10 +417,10 @@ void as_tray_overflow_toggle(HINSTANCE instance, RECT anchor, int first_index)
     InvalidateRect(g_pop, NULL, FALSE);
 }
 
-void as_tray_overflow_refresh(int first_index)
+void as_tray_overflow_refresh(int squeezed_count)
 {
     if (!as_tray_overflow_is_open()) return;
-    g_pop_first = first_index < 0 ? 0 : first_index;
+    g_pop_squeezed = squeezed_count < 0 ? 0 : squeezed_count;
     if (!pop_layout()) {
         as_tray_overflow_close();
         return;
