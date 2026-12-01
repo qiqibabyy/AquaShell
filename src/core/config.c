@@ -172,6 +172,24 @@ static void preset_size_defaults(AsAppearancePreset *p)
     p->menu_bar_height = 28;
 }
 
+static void normalize_preset(AsAppearancePreset *p)
+{
+    as_surface_style_normalize(&p->menu_bar);
+    as_surface_style_normalize(&p->dock);
+    p->dock_icon_size = as_dock_icon_size_normalize(p->dock_icon_size);
+    if (!isfinite(p->dock_magnification_max_scale) || p->dock_magnification_max_scale < 1.0) {
+        p->dock_magnification_max_scale = 1.0;
+    } else if (p->dock_magnification_max_scale > 2.5) {
+        p->dock_magnification_max_scale = 2.5;
+    }
+    const char *padding = "standard";
+    if (ascii_icmp(p->dock_padding, "compact") == 0) padding = "compact";
+    else if (ascii_icmp(p->dock_padding, "roomy") == 0) padding = "roomy";
+    copy_ascii(p->dock_padding, sizeof(p->dock_padding), padding);
+    if (p->menu_bar_height < 24) p->menu_bar_height = 24;
+    if (p->menu_bar_height > 40) p->menu_bar_height = 40;
+}
+
 static void normalize_appearance(AsAppearanceConfig *a)
 {
     a->linked = a->linked ? TRUE : FALSE;
@@ -196,21 +214,8 @@ static void normalize_appearance(AsAppearanceConfig *a)
     if (a->user_preset_count > AS_MAX_USER_PRESETS) a->user_preset_count = AS_MAX_USER_PRESETS;
     for (int i = 0; i < a->user_preset_count; i++) {
         AsAppearancePreset *p = &a->user_presets[i];
-        as_surface_style_normalize(&p->menu_bar);
-        as_surface_style_normalize(&p->dock);
+        normalize_preset(p);
         if (!p->id[0]) snprintf(p->id, sizeof(p->id), "u-%d", i + 1);
-        p->dock_icon_size = as_dock_icon_size_normalize(p->dock_icon_size);
-        if (!isfinite(p->dock_magnification_max_scale) || p->dock_magnification_max_scale < 1.0) {
-            p->dock_magnification_max_scale = 1.0;
-        } else if (p->dock_magnification_max_scale > 2.5) {
-            p->dock_magnification_max_scale = 2.5;
-        }
-        const char *padding = "standard";
-        if (ascii_icmp(p->dock_padding, "compact") == 0) padding = "compact";
-        else if (ascii_icmp(p->dock_padding, "roomy") == 0) padding = "roomy";
-        copy_ascii(p->dock_padding, sizeof(p->dock_padding), padding);
-        if (p->menu_bar_height < 24) p->menu_bar_height = 24;
-        if (p->menu_bar_height > 40) p->menu_bar_height = 40;
     }
 }
 
@@ -268,7 +273,7 @@ void as_config_normalize(AsConfig *cfg)
     cfg->dock.pinned_count = valid_pins;
 
     if (cfg->menu_bar.height < 24) cfg->menu_bar.height = 24;
-    if (cfg->menu_bar.height > 32) cfg->menu_bar.height = 32;
+    if (cfg->menu_bar.height > 40) cfg->menu_bar.height = 40;
     if (cfg->menu_bar.monitor != AS_MONITOR_PRIMARY && cfg->menu_bar.monitor != AS_MONITOR_CURSOR) {
         cfg->menu_bar.monitor = AS_MONITOR_PRIMARY;
     }
@@ -1299,6 +1304,49 @@ BOOL as_config_parse_json(const char *json_utf8, size_t len, AsConfig *out_cfg)
     return TRUE;
 }
 
+typedef struct {
+    AsAppearancePreset preset;
+    unsigned surfaces;
+} ThemeReader;
+
+static BOOL parse_theme_field(const char *key, JsonReader *r, void *ctx)
+{
+    ThemeReader *theme = (ThemeReader *)ctx;
+    if (_stricmp(key, "menuBar") == 0) theme->surfaces |= 1;
+    if (_stricmp(key, "dock") == 0) theme->surfaces |= 2;
+    return parse_preset_field(key, r, &theme->preset);
+}
+
+BOOL as_aquatheme_parse(const char *json, size_t len, AsAppearancePreset *out)
+{
+    if (!json || !out || !len || len > 65536) return FALSE;
+    if (len >= 3 && memcmp(json, "\xef\xbb\xbf", 3) == 0) { json += 3; len -= 3; }
+    ThemeReader theme = {0};
+    preset_size_defaults(&theme.preset);
+    as_surface_style_defaults(&theme.preset.menu_bar, FALSE);
+    as_surface_style_defaults(&theme.preset.dock, TRUE);
+    JsonReader r = { json, len, 0, 0 };
+    if (!jr_parse_object(&r, parse_theme_field, &theme)) return FALSE;
+    jr_skip_ws_and_comments(&r);
+    if (r.pos != r.len || theme.surfaces != 3 || !theme.preset.name[0]) return FALSE;
+    theme.preset.id[0] = 0;
+    normalize_preset(&theme.preset);
+    *out = theme.preset;
+    return TRUE;
+}
+
+BOOL as_aquatheme_load(const wchar_t *path, AsAppearancePreset *out)
+{
+    FILE *file = _wfopen(path, L"rb");
+    if (!file) return FALSE;
+    char *buf = (char *)malloc(65537);
+    size_t n = buf ? fread(buf, 1, 65537, file) : 0;
+    BOOL ok = n && !ferror(file) && as_aquatheme_parse(buf, n, out);
+    free(buf);
+    fclose(file);
+    return ok;
+}
+
 /* --- UTF-8 Indented JSON Serializer --- */
 
 typedef struct {
@@ -1399,6 +1447,34 @@ static void jw_surface_style(JsonWriter *w, const AsSurfaceStyle *s)
         s->corner_radius, s->border ? "true" : "false", s->border_opacity, s->shadow);
     jw_fmt(w, "\"highlight\": %d, \"edgeThickness\": %d, \"cursorHighlight\": %s, \"noise\": %d, \"blurStrength\": %d }",
         s->highlight, s->edge_thickness, s->cursor_highlight ? "true" : "false", s->noise, s->blur_strength);
+}
+
+size_t as_aquatheme_serialize(const AsAppearancePreset *preset, char *out, size_t cap)
+{
+    if (!preset || !preset->name[0]) return 0;
+    AsAppearancePreset p = *preset;
+    normalize_preset(&p);
+    JsonWriter w = {out, cap, 0};
+    jw_cstr(&w, "{\n  \"name\": "); jw_escaped_wide(&w, p.name);
+    jw_cstr(&w, ",\n  \"menuBar\": "); jw_surface_style(&w, &p.menu_bar);
+    jw_cstr(&w, ",\n  \"dock\": "); jw_surface_style(&w, &p.dock);
+    jw_fmt(&w, ",\n  \"dockSize\": { \"iconSize\": %d, \"magnificationMaxScale\": %.17g, \"padding\": ",
+        p.dock_icon_size, p.dock_magnification_max_scale);
+    jw_escaped_utf8(&w, p.dock_padding);
+    jw_fmt(&w, " },\n  \"menuBarSize\": { \"height\": %d }\n}\n", p.menu_bar_height);
+    if (out && w.len < cap) out[w.len] = 0;
+    return w.len;
+}
+
+BOOL as_aquatheme_save(const wchar_t *path, const AsAppearancePreset *preset)
+{
+    char json[4096];
+    size_t n = as_aquatheme_serialize(preset, json, sizeof(json));
+    if (!n || n >= sizeof(json)) return FALSE;
+    FILE *file = _wfopen(path, L"wb");
+    if (!file) return FALSE;
+    BOOL ok = fwrite(json, 1, n, file) == n;
+    return fclose(file) == 0 && ok;
 }
 
 size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t out_cap)

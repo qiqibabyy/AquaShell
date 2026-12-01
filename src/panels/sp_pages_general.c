@@ -3,6 +3,7 @@
 #include "../core/autostart.h"
 #include "../core/recovery.h"
 #include <stdio.h>
+#include <string.h>
 #include <wchar.h>
 
 static DWORD WINAPI sp_local_recovery_thread(LPVOID param)
@@ -28,6 +29,43 @@ static void sp_repair(SpState *st, int mode)
 static void on_confirm_restart_explorer(void *ctx) { sp_repair((SpState *)ctx, 1); }
 static void on_confirm_restore_exit(void *ctx) { sp_repair((SpState *)ctx, 2); }
 
+static void paint_theme_card(SpState *st, int index, float x, float y, float w, float h, void *ctx)
+{
+    (void)ctx;
+    BOOL dark = index == AS_THEME_DARK || (index == AS_THEME_SYSTEM && st->dark);
+    as_canvas_round_rect(st->canvas, x, y, w, h, S(st, 10), rgb(dark ? 0x202023 : 0xF0F1F4), SP_NONE, 0);
+    as_canvas_round_rect(st->canvas, x + w * 0.12f, y + h * 0.19f, w * 0.76f, h * 0.62f,
+        S(st, 6), rgb(dark ? 0x303039 : 0xFFFFFF), st->pal.border, 1);
+    for (int i = 0; i < 3; i++) {
+        AsColor color = i == 0 ? st->pal.accent : rgb(dark ? 0x575766 : 0xD5D7DE);
+        as_canvas_round_rect(st->canvas, x + w * 0.20f, y + h * (0.31f + i * 0.14f),
+            w * (i == 1 ? 0.48f : 0.32f), h * 0.065f, S(st, 2), color, SP_NONE, 0);
+    }
+}
+
+static void accent_swatches(SpState *st)
+{
+    AsAppearanceConfig *cfg = &st->cfg.appearance;
+    AsColor custom = SP_NONE;
+    int selected = SP_SWATCH_AUTO;
+    if (as_surface_parse_hex_color(cfg->accent_color, &custom)) {
+        for (int i = 0; i < 8; i++) {
+            AsColor c = sp_swatch_color(i, st->dark);
+            if (c.r == custom.r && c.g == custom.g && c.b == custom.b) selected = i;
+        }
+    }
+    BOOL final = FALSE;
+    int next = ui_swatches(st, L"\u5f3a\u8c03\u8272", NULL, 21, selected, &custom, SP_SW_AUTO, &final);
+    if (!final) return;
+    if (next == SP_SWATCH_AUTO) memcpy(cfg->accent_color, "system", sizeof("system"));
+    else {
+        AsColor color = sp_swatch_color(next, st->dark);
+        snprintf(cfg->accent_color, sizeof(cfg->accent_color), "#%02X%02X%02X", color.r, color.g, color.b);
+    }
+    sp_apply_theme(st);
+    sp_commit(st);
+}
+
 void page_general(SpState *st)
 {
     AsConfig *c = &st->cfg;
@@ -35,12 +73,13 @@ void page_general(SpState *st)
     ui_caption(st, L"\x5916\x89C2");
     ui_group_begin(st);
     static const wchar_t *const k_theme[3] = { L"\x8DDF\x968F\x7CFB\x7EDF", L"\x6D45\x8272", L"\x6DF1\x8272" };
-    int theme = (int)c->general.theme;
-    if (ui_segmented(st, L"\x5916\x89C2", NULL, k_theme, 3, &theme)) {
+    int theme = ui_material_cards(st, k_theme, ARRAYSIZE(k_theme), c->general.theme, paint_theme_card, NULL);
+    if (theme >= 0) {
         c->general.theme = (AsThemeMode)theme;
         sp_commit(st);
         sp_apply_theme(st);
     }
+    accent_swatches(st);
     ui_value(st, L"\x8BED\x8A00", L"\x82F1\x6587\x754C\x9762\x5DF2\x9884\x7559\xFF0C\x540E\x7EED\x7248\x672C\x63D0\x4F9B", L"\x7B80\x4F53\x4E2D\x6587");
     if (ui_toggle(st, L"\x51CF\x5C11\x52A8\x753B", L"\x5F00\x542F\x540E\x8DF3\x8FC7\x52A8\x753B\xFF0C\x4E5F\x4F1A\x9075\x5FAA Windows \x7684\x201C\x52A8\x753B\x6548\x679C\x201D\x8BBE\x7F6E", &c->general.disable_animations)) {
         sp_commit(st);

@@ -96,6 +96,11 @@ pub fn build(b: *std.Build) void {
             "src/panels/sp_anim.c",
             "src/panels/sp_widgets.c",
             "src/panels/sp_color_picker.c",
+            "src/panels/sp_dialogs.c",
+            "src/panels/sp_pin_settings.c",
+            "src/panels/sp_preview.c",
+            "src/panels/sp_settings_search.c",
+            "src/panels/sp_pages_appearance.c",
             "src/panels/sp_pages_general.c",
             "src/panels/sp_pages_dock.c",
             "src/panels/sp_pages_menubar.c",
@@ -181,6 +186,9 @@ pub fn build(b: *std.Build) void {
         .install_subdir = "assets",
     });
     b.getInstallStep().dependOn(&install_assets.step);
+
+    const install_license = b.addInstallBinFile(b.path("LICENSE"), "assets/LICENSE.txt");
+    b.getInstallStep().dependOn(&install_license.step);
 
     const install_recover = b.addInstallBinFile(
         b.path("scripts/AquaShell-Recover.bat"),

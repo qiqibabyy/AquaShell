@@ -70,7 +70,12 @@ static void paint_buttons(void)
             ? (g_dark ? as_rgba(255, 92, 82, 255) : as_rgba(235, 38, 38, 255))
             : (g_dark ? as_rgba(255, 69, 58, 245) : as_rgba(215, 0, 21, 245));
     } else {
-        ok_bg = ok_hov ? as_rgba(38, 148, 255, 255) : as_rgba(10, 132, 255, 248);
+        ok_bg = as_render_ui_accent(g_dark);
+        if (ok_hov) {
+            ok_bg.r += (255 - ok_bg.r) / 8;
+            ok_bg.g += (255 - ok_bg.g) / 8;
+            ok_bg.b += (255 - ok_bg.b) / 8;
+        }
     }
     AsTextStyle ok_style = {
         L"Microsoft YaHei UI", (float)px(13), 600,

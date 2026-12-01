@@ -150,7 +150,8 @@ float ui_hover_t(SpState *st, int id, BOOL hover)
 
 void sp_mark(SpState *st, const wchar_t *label, int id, float x, float y, float w, float h)
 {
-    if (!st->selftest || st->mode != UI_MEASURE || !label || st->mark_count >= k_sp_max_marks) return;
+    if ((!st->selftest && !st->search_mark) || st->mode != UI_MEASURE ||
+        !label || st->mark_count >= k_sp_max_marks) return;
     SpMark *m = &st->marks[st->mark_count++];
     m->label = label;
     m->id = id;
@@ -994,7 +995,7 @@ void ui_list_begin(SpState *st, SpList *l, int key, int count, int split, const 
     l->row_h = S(st, 52);
     l->section_h = (l->split < count && split_label) ? S(st, 30) : 0;
     l->move_from = l->move_to = -1;
-    l->remove = -1;
+    l->remove = l->activate = -1;
     if (st->list_sel[key] >= count) st->list_sel[key] = -1;
     l->selected = st->list_sel[key];
     SpDrag *dg = &st->drag;
@@ -1119,6 +1120,13 @@ void ui_list_row_ex(SpState *st, SpList *l, int index, const SpListRowSpec *row)
             }
             st->key_consumed = TRUE;
         }
+    }
+
+    if (row->warn && !row->locked) {
+        if (st->mode == UI_RELEASE && dg->id == row_id && !dg->moved &&
+            st->mouse.x > st->x0 + S(st, 65) && st->mouse.x < rx - S(st, 5))
+            l->activate = index;
+        if (st->mode == UI_KEY && clicked) l->activate = index;
     }
 
     BOOL is_dragged = dragging_list && index == dg->index;

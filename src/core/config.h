@@ -196,6 +196,11 @@ typedef struct {
     char extra_root_fields[AS_CONFIG_EXTRA_JSON_CAP];
 } AsConfig;
 
+BOOL as_aquatheme_parse(const char *json, size_t len, AsAppearancePreset *out);
+size_t as_aquatheme_serialize(const AsAppearancePreset *preset, char *out, size_t cap);
+BOOL as_aquatheme_load(const wchar_t *path, AsAppearancePreset *out);
+BOOL as_aquatheme_save(const wchar_t *path, const AsAppearancePreset *preset);
+
 void as_config_init_defaults(AsConfig *cfg);
 void as_config_normalize(AsConfig *cfg);
 

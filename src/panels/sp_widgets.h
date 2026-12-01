@@ -46,7 +46,7 @@ typedef struct {
     BOOL selected_locked;
     /* results */
     int move_from, move_to;
-    int remove;
+    int remove, activate;
     BOOL add, minus, extra;
     /* dragged row, painted last so it floats above the others */
     BOOL drag_valid;

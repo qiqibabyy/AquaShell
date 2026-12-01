@@ -71,6 +71,8 @@ void as_render_init_stats_reset(void);
 BOOL as_render_init(void);
 void as_render_shutdown(void);
 void as_render_trim_memory(void);
+void as_render_set_ui_accent(AsColor accent);
+AsColor as_render_ui_accent(BOOL dark);
 AsRenderStats as_render_get_stats(void);
 
 double as_render_qpc_seconds(void);
@@ -185,6 +187,9 @@ BOOL as_visual_render_spotlight_row(AsVisual *visual, int w, int h,
 AsCanvas *as_canvas_create(HWND hwnd);
 /* transparent: premultiplied target whose cleared pixels show the DWM system backdrop; text uses grayscale AA */
 AsCanvas *as_canvas_create_ex(HWND hwnd, BOOL transparent);
+/* WIC-backed canvas for deterministic captures of the same drawing code. */
+AsCanvas *as_canvas_create_offscreen(int width_px, int height_px);
+BOOL      as_canvas_save_png(AsCanvas *canvas, const wchar_t *path);
 void      as_canvas_destroy(AsCanvas *canvas);
 void      as_canvas_set_dark_frame(HWND hwnd, BOOL dark_frame);
 /* Mica system backdrop behind the whole window (frame extended into the client); FALSE when unsupported */
@@ -194,6 +199,7 @@ BOOL      as_canvas_begin(AsCanvas *canvas, AsColor clear_color);
 BOOL      as_canvas_end(AsCanvas *canvas);
 void      as_canvas_push_clip(AsCanvas *canvas, float x, float y, float w, float h);
 void      as_canvas_pop_clip(AsCanvas *canvas);
+BOOL      as_canvas_push_rounded_clip(AsCanvas *canvas, float x, float y, float w, float h, float radius);
 void      as_canvas_push_opacity(AsCanvas *canvas, float opacity);
 void      as_canvas_pop_opacity(AsCanvas *canvas);
 /* Linear gradient from (x0,y0) to (x1,y1); stops may be NULL for even spacing; up to 16 colours */
@@ -206,6 +212,8 @@ void      as_canvas_fill_ellipse(AsCanvas *canvas, float cx, float cy, float rx,
 void      as_canvas_line(AsCanvas *canvas, float x1, float y1, float x2, float y2, AsColor color, float stroke_px);
 void      as_canvas_draw_text(AsCanvas *canvas, float x, float y, float w, float h,
               const wchar_t *text, AsTextStyle style, BOOL wrap);
+AsBitmap *as_bitmap_blur(const AsBitmap *src, float sigma);
+void      as_canvas_draw_plate(AsCanvas *canvas, float x, float y, float w, float h, const AsPlateSpec *spec);
 void      as_canvas_draw_bitmap(AsCanvas *canvas, const AsBitmap *bmp, float x, float y, float w, float h);
 
 #ifdef __cplusplus

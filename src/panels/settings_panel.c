@@ -6,7 +6,7 @@
 #include "../core/log.h"
 #include "../shell/hotkeys.h"
 #include "../apps/window_scan.h"
-#include "../ui/surface_style.h"
+#include "../ui/surface_env.h"
 #include <windowsx.h>
 #include <shellapi.h>
 #include <shobjidl.h>
@@ -131,6 +131,8 @@ void sp_apply_theme(SpState *st)
         st->animations = !st->cfg.general.disable_animations && sp_system_animations();
     }
     sp_build_palette(st);
+    as_surface_env_query(&st->preview_env, st->dark);
+    if (!st->selftest) as_render_set_ui_accent(st->pal.accent);
     if (st->hwnd) as_canvas_set_dark_frame(st->hwnd, st->dark);
 }
 
@@ -140,7 +142,7 @@ static void sp_load_config(SpState *st)
     as_config_load(NULL, &st->cfg);
     wchar_t path[AS_PATH_CAP];
     if (as_paths_config_file(path, ARRAYSIZE(path))) file_mtime(path, &st->cfg_mtime);
-    sp_refresh_pin_validity(st);
+    sp_icons_request(st);
     sp_apply_theme(st);
 }
 
@@ -159,9 +161,14 @@ static BOOL sp_reload_runtime(SpState *st)
 
 void sp_commit(SpState *st)
 {
+    st->preview_flags = 0;
+    if (st->hwnd) {
+        KillTimer(st->hwnd, k_sp_timer_preview_send);
+        KillTimer(st->hwnd, k_sp_timer_preview_commit);
+    }
     as_config_normalize(&st->cfg);
-    sp_refresh_pin_validity(st);
     if (st->selftest) return;
+    sp_icons_request(st);
     if (!as_config_save(NULL, &st->cfg)) {
         sp_notice(st, L"\x4FDD\x5B58\x5931\x8D25\xFF0C\x914D\x7F6E\x6587\x4EF6\x53EF\x80FD\x88AB\x5360\x7528");
         return;
@@ -170,6 +177,37 @@ void sp_commit(SpState *st)
     if (as_paths_config_file(path, ARRAYSIZE(path))) file_mtime(path, &st->cfg_mtime);
     HWND core = sp_core_hwnd();
     if (core) PostMessageW(core, AS_MSG_SHELL_RELOAD_CONFIG, 0, 0);
+}
+
+static void send_appearance_preview(SpState *st)
+{
+    if (!st->preview_flags || st->selftest) return;
+    HWND core = sp_core_hwnd();
+    if (!core) return;
+    AsAppearancePreview preview;
+    as_settings_preview_capture(&st->cfg, st->preview_flags, &preview);
+    COPYDATASTRUCT copy = {AS_APPEARANCE_COPYDATA, sizeof(preview), &preview};
+    st->preview_sent = GetTickCount64();
+    SendMessageTimeoutW(core, WM_COPYDATA, (WPARAM)st->hwnd, (LPARAM)&copy, SMTO_ABORTIFHUNG, 25, NULL);
+}
+
+void sp_preview_change(SpState *st, unsigned flags, BOOL final)
+{
+    memcpy(st->cfg.appearance.preset, "custom", sizeof("custom"));
+    if (final) {
+        sp_commit(st);
+        return;
+    }
+    if (st->selftest) return;
+    st->preview_flags |= flags;
+    ULONGLONG since = GetTickCount64() - st->preview_sent;
+    if (since >= 16) {
+        KillTimer(st->hwnd, k_sp_timer_preview_send);
+        send_appearance_preview(st);
+    } else {
+        SetTimer(st->hwnd, k_sp_timer_preview_send, (UINT)(16 - since), NULL);
+    }
+    SetTimer(st->hwnd, k_sp_timer_preview_commit, 600, NULL);
 }
 
 BOOL sp_post_core(SpState *st, UINT msg, WPARAM wp)
@@ -386,21 +424,25 @@ void sp_confirm(SpState *st, const wchar_t *title, const wchar_t *msg, const wch
 /* ---------- frame ---------- */
 
 static const wchar_t *const k_page_names[AS_SETTINGS_PAGE_COUNT] = {
-    L"\x901A\x7528", L"Dock", L"\x83DC\x5355\x680F", L"\x542F\x52A8\x53F0", L"\x805A\x7126\x641C\x7D22", L"\x5173\x4E8E AquaShell"
+    L"\x901A\x7528", L"Dock", L"\x83DC\x5355\x680F", L"\x542F\x52A8\x53F0", L"\x805A\x7126\x641C\x7D22", L"\x5173\x4E8E AquaShell", L"外观"
 };
-static const wchar_t k_page_glyphs[AS_SETTINGS_PAGE_COUNT] = { 0xE713, 0xE80F, 0xE700, 0xE8A9, 0xE721, 0xE946 };
-static const uint32_t k_page_tiles[AS_SETTINGS_PAGE_COUNT] = { 0x8E8E93, 0x0A84FF, 0x30B0C7, 0xFF9F0A, 0x64748B, 0x8E8E93 };
+static const wchar_t k_page_glyphs[AS_SETTINGS_PAGE_COUNT] = { 0xE713, 0xE80F, 0xE700, 0xE8A9, 0xE721, 0xE946, 0xE790 };
+static const uint32_t k_page_tiles[AS_SETTINGS_PAGE_COUNT] = { 0x8E8E93, 0x0A84FF, 0x30B0C7, 0xFF9F0A, 0x64748B, 0x8E8E93, 0xAF52DE };
 
 static BOOL page_valid(int idx)
 {
     return (idx >= 0 && idx < AS_SETTINGS_PAGE_COUNT) || idx == AS_SETTINGS_PAGE_WIDGETS;
 }
 
-static void sp_set_page(SpState *st, AsSettingsPage page)
+void sp_set_page(SpState *st, AsSettingsPage page)
 {
     if (st->page == page) return;
     st->page = page;
     st->scroll = 0;
+    SetRectEmpty(&st->pin_drop_rect);
+    st->focus_id = 0;
+    if (page == AS_SETTINGS_PAGE_APPEARANCE) sp_preview_wallpaper_request(st, FALSE);
+    sp_icons_request(st);
     if (st->capture) sp_capture_end(st);
     memset(&st->drag, 0, sizeof(st->drag));
     st->dropdown.open = FALSE;
@@ -426,9 +468,14 @@ static void ui_sidebar(SpState *st)
         as_canvas_fill_rect(st->canvas, 0, 0, sw, (float)st->client_h, st->pal.sidebar);
         as_canvas_line(st->canvas, sw - S(st, 0.5f), 0, sw - S(st, 0.5f), (float)st->client_h, st->pal.separator, S(st, 1));
     }
-    float y = S(st, k_sp_header_h);
+    if (sp_settings_search_sidebar(st)) return;
+    float y = S(st, k_sp_header_h + 42);
     float ih = S(st, 32);
-    for (int i = 0; i < AS_SETTINGS_PAGE_COUNT; i++) {
+    static const AsSettingsPage order[] = {AS_SETTINGS_PAGE_GENERAL, AS_SETTINGS_PAGE_APPEARANCE,
+        AS_SETTINGS_PAGE_DOCK, AS_SETTINGS_PAGE_MENUBAR, AS_SETTINGS_PAGE_LAUNCHPAD,
+        AS_SETTINGS_PAGE_SEARCH, AS_SETTINGS_PAGE_ABOUT};
+    for (int slot = 0; slot < (int)ARRAYSIZE(order); slot++) {
+        int i = order[slot];
         if (i == AS_SETTINGS_PAGE_ABOUT) y += S(st, 14);
         float x = S(st, 10), w = sw - S(st, 20);
         BOOL hover = FALSE;
@@ -492,11 +539,13 @@ static void ui_pass(SpState *st, UiMode mode)
     case AS_SETTINGS_PAGE_SEARCH:    page_search(st); break;
     case AS_SETTINGS_PAGE_ABOUT:     page_about(st); break;
     case AS_SETTINGS_PAGE_WIDGETS:   page_widgets(st); break;
+    case AS_SETTINGS_PAGE_APPEARANCE: page_appearance(st); break;
     default:                         page_general(st); break;
     }
     st->content_h = st->y + st->scroll - rise + S(st, 12);
     if (painting(st)) {
         if (faded) as_canvas_pop_opacity(st->canvas);
+        sp_settings_search_paint_flash(st);
         if (st->focus_in_content) paint_focus_ring(st);
         as_canvas_pop_clip(st->canvas);
     }
@@ -589,6 +638,7 @@ static void sp_paint(SpState *st)
     if (!st->canvas) return;
     sp_anim_frame(&st->anim, sp_now(), st->animations);
     ui_pass(st, UI_MEASURE);
+    sp_settings_search_apply_jump(st);
     sp_clamp_scroll(st);
     ui_pass(st, UI_MEASURE);
     AsColor clear = st->mica ? SP_NONE : st->pal.bg;
@@ -620,7 +670,12 @@ static void sp_paint(SpState *st)
         as_canvas_round_rect(st->canvas, nx, ny, nw, nh, nh / 2, st->dark ? as_rgba(242, 242, 245, 240) : as_rgba(29, 29, 31, 235), SP_NONE, 0);
         as_canvas_draw_text(st->canvas, nx, ny, nw, nh, st->notice, ns, FALSE);
     }
-    as_canvas_end(st->canvas);
+    st->paint_ok = as_canvas_end(st->canvas);
+    if (!st->selftest && st->paint_ok && !st->first_paint) {
+        st->first_paint = TRUE;
+        as_log_info("Settings first frame: %llu ms, Mica=%d, DPI=%u",
+            (unsigned long long)(GetTickCount64() - st->start_tick), (int)st->mica, st->dpi);
+    }
     sp_schedule_anim(st);
 }
 
@@ -728,6 +783,7 @@ static BOOL sp_handle_key(SpState *st, UINT vk, BOOL shift, BOOL ctrl, BOOL alt)
         sp_invalidate(st);
         return TRUE;
     }
+    if (sp_settings_search_key(st, vk, ctrl)) return TRUE;
     if (vk == VK_TAB && !ctrl) {
         sp_focus_move(st, shift ? -1 : 1);
         return TRUE;
@@ -756,7 +812,7 @@ static BOOL sp_handle_key(SpState *st, UINT vk, BOOL shift, BOOL ctrl, BOOL alt)
 static void sp_poll(SpState *st)
 {
     BOOL dirty = sp_reload_runtime(st);
-    if (!st->capture && !st->drag.id && !st->picker.open) {
+    if (!st->capture && !st->drag.id && !st->picker.open && !st->preview_flags) {
         wchar_t path[AS_PATH_CAP];
         FILETIME ft;
         if (as_paths_config_file(path, ARRAYSIZE(path)) && file_mtime(path, &ft) && CompareFileTime(&ft, &st->cfg_mtime) != 0) {
@@ -888,6 +944,10 @@ static LRESULT CALLBACK sp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         return 0;
     }
     case WM_SETTINGCHANGE:
+        if (wparam == SPI_SETDESKWALLPAPER && st->page == AS_SETTINGS_PAGE_APPEARANCE)
+            sp_preview_wallpaper_request(st, TRUE);
+        /* fall through */
+    case WM_POWERBROADCAST:
     case WM_DWMCOLORIZATIONCOLORCHANGED:
         sp_apply_theme(st);
         sp_invalidate(st);
@@ -990,6 +1050,7 @@ static LRESULT CALLBACK sp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         }
         break;
     case WM_CHAR:
+        if (!st->picker.open && sp_settings_search_char(st, (wchar_t)wparam)) return 0;
         if (st->picker.open) {
             sp_picker_char(st, (wchar_t)wparam);
             return 0;
@@ -1002,7 +1063,11 @@ static LRESULT CALLBACK sp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
     case WM_SYSCOMMAND:
         if (st->capture && (wparam & 0xFFF0) == SC_KEYMENU) return 0;
         break;
+    case WM_SETFOCUS:
+        if (st->search_focused) as_tsf_on_focus(st->settings_search_tsf, TRUE);
+        return 0;
     case WM_KILLFOCUS:
+        if (st->search_focused) as_tsf_on_focus(st->settings_search_tsf, FALSE);
         if (st->capture) sp_capture_end(st);
         return 0;
     case WM_ACTIVATE:
@@ -1011,7 +1076,16 @@ static LRESULT CALLBACK sp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         sp_invalidate(st);
         break;
     case WM_TIMER:
-        if (wparam == k_sp_timer_poll) sp_poll(st);
+        if (wparam == k_sp_timer_preview_send) {
+            KillTimer(hwnd, k_sp_timer_preview_send);
+            send_appearance_preview(st);
+        } else if (wparam == k_sp_timer_preview_commit && st->preview_flags) {
+            if (st->drag.id || st->picker.open) send_appearance_preview(st);
+            else sp_commit(st);
+        } else if (wparam == k_sp_timer_search_flash) {
+            if (GetTickCount64() >= st->search_flash_until) KillTimer(hwnd, k_sp_timer_search_flash);
+            sp_invalidate(st);
+        } else if (wparam == k_sp_timer_poll) sp_poll(st);
         else if (wparam == k_sp_timer_anim) sp_invalidate(st);
         else if (wparam == k_sp_timer_trim) {
             KillTimer(hwnd, k_sp_timer_trim);
@@ -1022,14 +1096,28 @@ static LRESULT CALLBACK sp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
             sp_invalidate(st);
         }
         return 0;
+    case k_sp_msg_icons_ready:
+        sp_invalidate(st);
+        return 0;
+    case k_sp_msg_wallpaper_ready:
+        sp_preview_wallpaper_ready(st);
+        return 0;
     case AS_MSG_SETTINGS_SHOW_PAGE:
         sp_show_page(st, (int)(INT_PTR)wparam);
         return 0;
     case WM_CLOSE:
+        if (st->preview_flags) {
+            if (st->picker.open) {
+                sp_picker_close(st, TRUE);
+                ui_pass(st, UI_MEASURE);
+            }
+            if (st->preview_flags) sp_commit(st);
+        }
         if (st->capture) sp_capture_end(st);
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        sp_revoke_pin_drop(st);
         KillTimer(hwnd, k_sp_timer_poll);
         KillTimer(hwnd, k_sp_timer_notice);
         KillTimer(hwnd, k_sp_timer_anim);
@@ -1100,6 +1188,9 @@ static BOOL sp_create_window(SpState *st, BOOL visible)
 
 static void sp_destroy(SpState *st)
 {
+    as_tsf_destroy(st->settings_search_tsf);
+    sp_preview_wallpaper_close(st);
+    sp_icons_close(st);
     if (st->canvas) { as_canvas_destroy(st->canvas); st->canvas = NULL; }
     if (st->hwnd && IsWindow(st->hwnd)) DestroyWindow(st->hwnd);
     st->hwnd = NULL;
@@ -1117,6 +1208,7 @@ static SpState *sp_state_new(HINSTANCE instance)
     SpState *st = (SpState *)calloc(1, sizeof(SpState));
     if (!st) return NULL;
     st->instance = instance;
+    st->start_tick = GetTickCount64();
     st->dpi = USER_DEFAULT_SCREEN_DPI;
     for (int i = 0; i < k_sp_max_lists; i++) st->list_sel[i] = -1;
     return st;
@@ -1153,6 +1245,10 @@ int as_panel_settings_run(HINSTANCE instance, const char *initial_page)
         return 1;
     }
     SetTimer(st->hwnd, k_sp_timer_poll, 1000, NULL);
+    sp_settings_search_init(st);
+    sp_register_pin_drop(st);
+    sp_icons_request(st);
+    if (st->page == AS_SETTINGS_PAGE_APPEARANCE) sp_preview_wallpaper_request(st, FALSE);
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
@@ -1306,6 +1402,54 @@ static BOOL test_widgets_page(SpState *st)
     return TRUE;
 }
 
+static BOOL test_capture_settings(SpState *st)
+{
+    wchar_t folder[AS_PATH_CAP];
+    DWORD len = GetEnvironmentVariableW(L"AQUASHELL_SETTINGS_SNAPSHOT_DIR", folder, ARRAYSIZE(folder));
+    if (!len) return TRUE;
+    if (len >= ARRAYSIZE(folder)) return FALSE;
+
+    int w = as_dpi_scale(k_sp_w, st->dpi), h = as_dpi_scale(k_sp_h, st->dpi);
+    AsCanvas *offscreen = as_canvas_create_offscreen(w, h);
+    if (!offscreen) return FALSE;
+    AsCanvas *saved = st->canvas;
+    st->canvas = offscreen;
+    st->mica = FALSE;
+    st->notice[0] = 0;
+    st->search_mark = NULL;
+    as_config_init_defaults(&st->cfg);
+    sp_refresh_pin_validity(st);
+    sp_load_logo(st);
+    HBITMAP thumbnail = as_surface_wallpaper_thumbnail(MonitorFromWindow(st->hwnd, MONITOR_DEFAULTTOPRIMARY));
+    if (thumbnail) {
+        AsBitmap *bmp = as_bitmap_from_hbitmap_sta(thumbnail, 0);
+        st->wallpaper = as_bitmap_blur(bmp, 4);
+        as_bitmap_destroy(bmp);
+        DeleteObject(thumbnail);
+    }
+    st->client_w = w;
+    st->client_h = h;
+    const AsSettingsPage pages[] = {AS_SETTINGS_PAGE_APPEARANCE, AS_SETTINGS_PAGE_DOCK, AS_SETTINGS_PAGE_GENERAL};
+    const wchar_t *const names[] = {L"appearance", L"dock", L"general"};
+    BOOL ok = TRUE;
+    for (int dark = 0; dark <= 1 && ok; dark++) {
+        st->dark = dark;
+        sp_build_palette(st);
+        for (size_t i = 0; i < ARRAYSIZE(pages) && ok; i++) {
+            sp_set_page(st, pages[i]);
+            st->scroll = 0;
+            sp_paint(st);
+            wchar_t path[AS_PATH_CAP];
+            int n = swprintf(path, ARRAYSIZE(path), L"%ls\\%ls-%ls-%u.png", folder,
+                dark ? L"dark" : L"light", names[i], st->dpi);
+            ok = n > 0 && st->paint_ok && as_canvas_save_png(offscreen, path);
+        }
+    }
+    as_canvas_destroy(offscreen);
+    st->canvas = saved;
+    return ok;
+}
+
 /* Renders every page in light & dark, drives every control through mouse and keyboard, checks the
    minimum window size, and checks no D2D windows or bitmaps leak. */
 BOOL as_panel_settings_selftest(HINSTANCE instance, UINT dpi, BOOL dark)
@@ -1318,6 +1462,7 @@ BOOL as_panel_settings_selftest(HINSTANCE instance, UINT dpi, BOOL dark)
     as_config_init_defaults(&st->cfg);
     st->cfg.general.theme = dark ? AS_THEME_DARK : AS_THEME_LIGHT;
     st->dark = dark;
+    as_surface_env_defaults(&st->preview_env, dark);
     st->animations = FALSE;
     sp_build_palette(st);
     sp_refresh_pin_validity(st);
@@ -1328,9 +1473,9 @@ BOOL as_panel_settings_selftest(HINSTANCE instance, UINT dpi, BOOL dark)
     st->rt.file_index_count = 1234;
     g_sp = st;
 
-    static const AsSettingsPage k_all[7] = {
+    static const AsSettingsPage k_all[] = {
         AS_SETTINGS_PAGE_GENERAL, AS_SETTINGS_PAGE_DOCK, AS_SETTINGS_PAGE_MENUBAR, AS_SETTINGS_PAGE_LAUNCHPAD,
-        AS_SETTINGS_PAGE_SEARCH, AS_SETTINGS_PAGE_ABOUT, AS_SETTINGS_PAGE_WIDGETS
+        AS_SETTINGS_PAGE_SEARCH, AS_SETTINGS_PAGE_ABOUT, AS_SETTINGS_PAGE_APPEARANCE, AS_SETTINGS_PAGE_WIDGETS
     };
     int fail = 0;
     BOOL ok = sp_create_window(st, FALSE);
@@ -1339,10 +1484,10 @@ BOOL as_panel_settings_selftest(HINSTANCE instance, UINT dpi, BOOL dark)
         for (int pass = 0; pass < 2 && ok; pass++) {
             st->dark = pass == 0 ? dark : !dark;
             sp_build_palette(st);
-            for (int p = 0; p < 7; p++) {
+            for (size_t p = 0; p < ARRAYSIZE(k_all); p++) {
                 sp_set_page(st, k_all[p]);
                 sp_paint(st);
-                if (st->content_h <= S(st, 100)) { ok = FALSE; fail = 2; break; }
+                if (!st->paint_ok || st->content_h <= S(st, 100)) { ok = FALSE; fail = 2; break; }
                 st->scroll = st->content_h;
                 sp_paint(st);
             }
@@ -1382,6 +1527,15 @@ BOOL as_panel_settings_selftest(HINSTANCE instance, UINT dpi, BOOL dark)
     }
     if (ok && !test_widgets_page(st)) { ok = FALSE; fail = 8; }
     if (ok) {
+        static const wchar_t query[] = L"透明";
+        sp_settings_search_focus(st, TRUE);
+        for (size_t i = 0; query[i]; i++) sp_settings_search_char(st, query[i]);
+        test_key(st, VK_RETURN, FALSE);
+        sp_paint(st);
+        if (st->page != AS_SETTINGS_PAGE_APPEARANCE || !st->paint_ok ||
+            st->settings_query[0] || !st->search_mark || st->scroll <= 0) { ok = FALSE; fail = 11; }
+    }
+    if (ok) {
         /* minimum window size keeps the content column usable on every page */
         int f = frame_thickness(st);
         SetWindowPos(st->hwnd, NULL, 0, 0, as_dpi_scale(k_sp_min_w, st->dpi) + f * 2, as_dpi_scale(k_sp_min_h, st->dpi) + f,
@@ -1391,10 +1545,10 @@ BOOL as_panel_settings_selftest(HINSTANCE instance, UINT dpi, BOOL dark)
         st->client_w = cr.right;
         st->client_h = cr.bottom;
         as_canvas_resize(st->canvas, st->client_w, st->client_h);
-        for (int p = 0; p < 7 && ok; p++) {
+        for (size_t p = 0; p < ARRAYSIZE(k_all) && ok; p++) {
             sp_set_page(st, k_all[p]);
             sp_paint(st);
-            if (st->w < S(st, 400) || st->x0 < S(st, k_sp_sidebar_w)) { ok = FALSE; fail = 9; }
+            if (!st->paint_ok || st->w < S(st, 400) || st->x0 < S(st, k_sp_sidebar_w)) { ok = FALSE; fail = 9; }
         }
     }
     if (ok) {
@@ -1402,6 +1556,7 @@ BOOL as_panel_settings_selftest(HINSTANCE instance, UINT dpi, BOOL dark)
         as_settings_move_pin(&st->cfg, 0, 1);
         if (st->cfg.dock.pinned_count != count) { ok = FALSE; fail = 10; }
     }
+    if (ok && !test_capture_settings(st)) { ok = FALSE; fail = 12; }
     if (!ok) as_log_error("settings selftest failed at step %d (dpi %u, dark %d)", fail, st->dpi, (int)dark);
     sp_destroy(st);
     g_sp = NULL;

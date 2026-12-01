@@ -2543,3 +2543,67 @@ test "A4 settings widgets page routes and recent colors round-trip through confi
     try testing.expectEqual(@as(c_int, 2), reparsed.appearance.recent_color_count);
     try testing.expectEqualStrings("#ffffff", std.mem.sliceTo(&reparsed.appearance.recent_colors[1], 0));
 }
+
+test "A5 built-in themes export and import with their six materials and sizes" {
+    const cfg = try testing.allocator.create(c.AsConfig);
+    defer testing.allocator.destroy(cfg);
+    c.as_config_init_defaults(cfg);
+    for (0..c.AS_BUILTIN_PRESET_COUNT) |idx| {
+        var preset: c.AsAppearancePreset = undefined;
+        var copy: c.AsAppearancePreset = undefined;
+        try testing.expect(c.as_settings_builtin_preset(@intCast(idx), &preset) != 0);
+        var json: [4096]u8 = undefined;
+        const len = c.as_aquatheme_serialize(&preset, &json, json.len);
+        try testing.expect(len > 0 and len < json.len);
+        try testing.expect(c.as_aquatheme_parse(&json, len, &copy) != 0);
+        c.as_settings_apply_preset(cfg, &preset);
+        try testing.expect(c.as_settings_matches_preset(cfg, &copy) != 0);
+        try testing.expectEqual(@as(u8, 0), @as(u8, @bitCast(copy.id[0])));
+        try testing.expectEqualSlices(u16, std.mem.sliceTo(&preset.name, 0), std.mem.sliceTo(&copy.name, 0));
+    }
+}
+
+test "A5 theme validation requires both surfaces and normalizes out-of-range fields" {
+    var p: c.AsAppearancePreset = undefined;
+    const invalid = [_][]const u8{
+        "{}",
+        "{\"name\":\"x\",\"dock\":{}}",
+        "{\"name\":\"\",\"menuBar\":{},\"dock\":{}}",
+        "{\"name\":\"x\",\"menuBar\":{},\"dock\":{}} junk",
+    };
+    for (invalid) |json| try testing.expect(c.as_aquatheme_parse(json.ptr, json.len, &p) == 0);
+    const valid =
+        \\{"name":"x","menuBar":{"opacity":500},"dock":{"cornerRadius":-5},
+        \\"dockSize":{"iconSize":400,"magnificationMaxScale":0.25,"padding":"wrong"},
+        \\"menuBarSize":{"height":123},"unrecognized":[25]}
+    ;
+    try testing.expect(c.as_aquatheme_parse(valid.ptr, valid.len, &p) != 0);
+    try testing.expectEqual(@as(c_int, 100), p.menu_bar.opacity);
+    try testing.expectEqual(@as(c_int, 0), p.dock.corner_radius);
+    try testing.expectEqual(@as(c_int, 96), p.dock_icon_size);
+    try testing.expectEqual(@as(f64, 1), p.dock_magnification_max_scale);
+    try testing.expectEqual(@as(c_int, 40), p.menu_bar_height);
+}
+
+test "A5 versioned live appearance preview rejects malformed payloads" {
+    const cfg = try testing.allocator.create(c.AsConfig);
+    defer testing.allocator.destroy(cfg);
+    c.as_config_init_defaults(cfg);
+    var p: c.AsAppearancePreview = undefined;
+    var decoded: c.AsAppearancePreview = undefined;
+    const flags = c.AS_PREVIEW_DOCK | c.AS_PREVIEW_SIZE;
+    c.as_settings_preview_capture(cfg, flags, &p);
+    p.dock.opacity = 57;
+    try testing.expect(c.as_settings_preview_decode(&p, @sizeOf(c.AsAppearancePreview), &decoded) != 0);
+    try testing.expectEqual(@as(c_uint, flags), decoded.flags);
+    try testing.expectEqual(@as(c_int, 57), decoded.dock.opacity);
+    try testing.expect(c.as_settings_preview_decode(&p, @sizeOf(c.AsAppearancePreview) - 1, &decoded) == 0);
+    p.version = 2;
+    try testing.expect(c.as_settings_preview_decode(&p, @sizeOf(c.AsAppearancePreview), &decoded) == 0);
+    p.version = 1;
+    p.flags |= 0x80000000;
+    try testing.expect(c.as_settings_preview_decode(&p, @sizeOf(c.AsAppearancePreview), &decoded) == 0);
+    p.flags = flags;
+    p.dock_scale = std.math.nan(f64);
+    try testing.expect(c.as_settings_preview_decode(&p, @sizeOf(c.AsAppearancePreview), &decoded) == 0);
+}

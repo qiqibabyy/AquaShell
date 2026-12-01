@@ -17,7 +17,8 @@ typedef enum {
     AS_SETTINGS_PAGE_LAUNCHPAD = 3,
     AS_SETTINGS_PAGE_SEARCH = 4,
     AS_SETTINGS_PAGE_ABOUT = 5,
-    AS_SETTINGS_PAGE_COUNT = 6,
+    AS_SETTINGS_PAGE_APPEARANCE = 6,
+    AS_SETTINGS_PAGE_COUNT = 7,
     AS_SETTINGS_PAGE_WIDGETS = 7 /* hidden control gallery, only reachable via --panel-settings widgets */
 } AsSettingsPage;
 
@@ -32,6 +33,24 @@ enum {
     AS_MSG_SHELL_REPAIR_TASKBAR = WM_APP + 16, /* wParam: 0=repair, 1=repair+explorer, 2=restore&exit */
     AS_MSG_SHELL_SUSPEND_HOTKEYS = WM_APP + 17 /* wParam: 1=suspend while Settings captures a combo, 0=resume */
 };
+
+#define AS_APPEARANCE_COPYDATA 0x41535056u
+enum { AS_PREVIEW_MENU = 1, AS_PREVIEW_DOCK = 2, AS_PREVIEW_SIZE = 4 };
+typedef struct {
+    uint32_t version, flags;
+    AsSurfaceStyle menu_bar, dock;
+    int menu_height, dock_size;
+    double dock_scale;
+    int dock_padding;
+} AsAppearancePreview;
+
+BOOL as_settings_preview_decode(const void *data, size_t len, AsAppearancePreview *out);
+void as_settings_preview_capture(const AsConfig *cfg, unsigned flags, AsAppearancePreview *out);
+enum { AS_BUILTIN_PRESET_COUNT = 6 };
+BOOL as_settings_builtin_preset(int index, AsAppearancePreset *out);
+void as_settings_capture_preset(const AsConfig *cfg, AsAppearancePreset *out);
+void as_settings_apply_preset(AsConfig *cfg, const AsAppearancePreset *preset);
+BOOL as_settings_matches_preset(const AsConfig *cfg, const AsAppearancePreset *preset);
 
 typedef struct {
     char active_spotlight_hotkey[32];

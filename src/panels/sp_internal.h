@@ -6,6 +6,8 @@
 #include "settings_panel.h"
 #include "sp_anim.h"
 #include "../render/render.h"
+#include "../render/tsf_input.h"
+#include "../ui/surface_style.h"
 #include "../ui/confirm_dialog.h"
 #include <stdint.h>
 
@@ -31,6 +33,11 @@ enum {
     k_sp_timer_notice = 2,
     k_sp_timer_anim = 3,
     k_sp_timer_trim = 4,
+    k_sp_timer_preview_send = 5,
+    k_sp_timer_preview_commit = 6,
+    k_sp_timer_search_flash = 7,
+    k_sp_msg_wallpaper_ready = WM_APP + 81,
+    k_sp_msg_icons_ready = WM_APP + 82,
     k_sp_test_hotkey_id = 0x7F31
 };
 
@@ -145,6 +152,25 @@ typedef struct SpState {
     wchar_t notice[200];
     AsBitmap *logo;
     BOOL selftest;
+    unsigned preview_flags;
+    ULONGLONG preview_sent;
+    int appearance_target;
+    AsSurfaceEnv preview_env;
+    BOOL paint_ok;
+    ULONGLONG start_tick;
+    BOOL first_paint;
+    AsBitmap *wallpaper;
+    HMONITOR wallpaper_monitor;
+    struct SpWallpaperJob *wallpaper_job;
+    RECT pin_drop_rect;
+    BOOL pin_drag_hover;
+    AsTsfInput *settings_search_tsf;
+    wchar_t settings_query[64];
+    BOOL search_focused, search_select_all, search_jump;
+    RECT search_rect;
+    const wchar_t *search_mark;
+    ULONGLONG search_flash_until;
+    struct SpPinIcons *pin_icons;
     /* controls */
     SpAnimTable anim;
     BOOL animations;
@@ -175,10 +201,37 @@ typedef struct SpState {
 void sp_invalidate(SpState *st);
 void sp_notice(SpState *st, const wchar_t *text);
 void sp_commit(SpState *st);
+void sp_preview_change(SpState *st, unsigned flags, BOOL final);
+void sp_set_page(SpState *st, AsSettingsPage page);
+void sp_preview_wallpaper_request(SpState *st, BOOL refresh);
+void sp_preview_wallpaper_close(SpState *st);
+void sp_preview_wallpaper_ready(SpState *st);
+void sp_settings_search_init(SpState *st);
+void sp_settings_search_focus(SpState *st, BOOL focused);
+BOOL sp_settings_search_sidebar(SpState *st);
+BOOL sp_settings_search_key(SpState *st, UINT vk, BOOL ctrl);
+BOOL sp_settings_search_char(SpState *st, wchar_t ch);
+void sp_settings_search_apply_jump(SpState *st);
+void sp_settings_search_paint_flash(SpState *st);
+void sp_icons_request(SpState *st);
+void sp_icons_close(SpState *st);
+const AsBitmap *sp_list_icon(const SpState *st, int row);
+BOOL sp_pin_is_available(const SpState *st, int row);
+void sp_register_pin_drop(SpState *st);
+void sp_revoke_pin_drop(SpState *st);
+void sp_add_pins_menu(SpState *st);
+void sp_relink_pin(SpState *st, int index);
+void sp_paint_surface_sample(SpState *st, const AsSurfaceStyle *style, BOOL dock,
+    float x, float y, float w, float h, float scale);
+void sp_draw_desktop_preview(SpState *st, float x, float y, float w, float h,
+    const AsSurfaceStyle *menu, const AsSurfaceStyle *dock, int menu_height, int icon_size);
 void sp_apply_theme(SpState *st);
 HWND sp_core_hwnd(void);
 BOOL sp_post_core(SpState *st, UINT msg, WPARAM wp);
 void sp_confirm(SpState *st, const wchar_t *title, const wchar_t *msg, const wchar_t *ok, BOOL danger, AsConfirmCallback cb);
+BOOL sp_prompt_fields(SpState *st, const wchar_t *title,
+    const wchar_t *first_label, wchar_t *first, size_t first_cap,
+    const wchar_t *second_label, wchar_t *second, size_t second_cap);
 void sp_open_folder(const wchar_t *path);
 BOOL sp_pick_folder(HWND owner, wchar_t *out, size_t cap);
 int  sp_pick_app_files(HWND owner, wchar_t *buf, size_t cap);
@@ -187,6 +240,7 @@ void ui_hotkey(SpState *st, const wchar_t *label, int which);
 /* sp_pages_*.c */
 void page_general(SpState *st);
 void page_dock(SpState *st);
+void page_appearance(SpState *st);
 void page_menubar(SpState *st);
 void page_launchpad(SpState *st);
 void page_search(SpState *st);

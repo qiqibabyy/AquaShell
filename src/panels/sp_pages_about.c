@@ -1,20 +1,30 @@
 #include "sp_widgets.h"
+#include "../core/paths.h"
+#include <shellapi.h>
 
 void page_about(SpState *st)
 {
     ui_title(st, L"\x5173\x4E8E AquaShell");
-    float lsz = S(st, 72);
+    float lsz = S(st, 96), cx = st->x0 + st->w / 2;
     if (painting(st)) {
-        if (st->logo) as_canvas_draw_bitmap(st->canvas, st->logo, st->x0, st->y, lsz, lsz);
-        else as_canvas_round_rect(st->canvas, st->x0, st->y, lsz, lsz, S(st, 16), st->pal.accent, SP_NONE, 0);
+        if (st->logo) as_canvas_draw_bitmap(st->canvas, st->logo, cx - lsz / 2, st->y, lsz, lsz);
+        else as_canvas_round_rect(st->canvas, cx - lsz / 2, st->y, lsz, lsz, S(st, 20), st->pal.accent, SP_NONE, 0);
     }
-    AsTextStyle ts = sp_style(st, 24, 600, st->pal.text, AS_TEXT_ALIGN_LEFT);
-    ts.font_family = SP_DISPLAY_FONT;
-    draw_text(st, st->x0 + lsz + S(st, 18), st->y + S(st, 8), st->w - lsz - S(st, 18), S(st, 32), L"AquaShell", ts);
-    draw_text(st, st->x0 + lsz + S(st, 18), st->y + S(st, 42), st->w - lsz - S(st, 18), S(st, 20),
-        L"\x7248\x672C " SP_VERSION L" \x00B7 Windows \x4E0A\x7684 macOS \x98CE\x683C\x684C\x9762\x58F3\x5C42",
-        sp_style(st, 13, 400, st->pal.sub, AS_TEXT_ALIGN_LEFT));
-    st->y += lsz + S(st, 22);
+    AsTextStyle title = sp_style(st, 24, 600, st->pal.text, AS_TEXT_ALIGN_CENTER);
+    title.font_family = SP_DISPLAY_FONT;
+    draw_text(st, st->x0, st->y + lsz + S(st, 10), st->w, S(st, 32), L"AquaShell", title);
+    draw_text(st, st->x0, st->y + lsz + S(st, 44), st->w, S(st, 20), L"\u7248\u672c " SP_VERSION L" \u00b7 \u539f\u751f Win32",
+        sp_style(st, 13, 400, st->pal.sub, AS_TEXT_ALIGN_CENTER));
+    st->y += lsz + S(st, 76);
+    static const wchar_t *const links[] = {L"\u6253\u5f00\u65e5\u5fd7\u6587\u4ef6\u5939", L"\u6253\u5f00\u914d\u7f6e\u6587\u4ef6\u5939", L"MIT \u8bb8\u53ef"};
+    int link = ui_buttons(st, links, ARRAYSIZE(links), 0, 0);
+    if (link >= 0 && !st->selftest) {
+        wchar_t path[AS_PATH_CAP];
+        if ((link == 0 && as_paths_log_dir(path, ARRAYSIZE(path), TRUE)) ||
+            (link == 1 && as_paths_roaming_dir(path, ARRAYSIZE(path), TRUE))) sp_open_folder(path);
+        if (link == 2 && as_paths_asset_file(L"LICENSE.txt", path, ARRAYSIZE(path)))
+            ShellExecuteW(st->hwnd, L"open", path, NULL, NULL, SW_SHOWNORMAL);
+    }
 
     ui_group_begin(st);
     ui_info(st, as_settings_about_notice_text(), st->pal.text);

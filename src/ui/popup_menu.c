@@ -119,7 +119,8 @@ static BOOL paint_row(Popup *p, int i)
             AsTextStyle style = text_style(r, hover);
             AsColor accent = r->entry.danger
                 ? (g_dark ? as_rgba(255, 69, 58, 232) : as_rgba(220, 38, 38, 232))
-                : as_rgba(10, 132, 255, g_dark ? 232 : 235);
+                : as_render_ui_accent(g_dark);
+            if (!r->entry.danger) accent.a = 235;
             AsColor hint = hover ? as_rgba(255, 255, 255, 215) : muted_color();
             wchar_t hint_buf[72];
             ok = as_visual_render_menu_row(r->visual, w, h, hover, r->entry.checked && !r->entry.header,

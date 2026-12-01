@@ -1,5 +1,6 @@
 #include "../native/win32_common.h"
 #include "render.h"
+#include "../core/log.h"
 
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -270,6 +271,19 @@ extern "C" void as_render_shutdown(void)
     g_rc.wait_clock_fn = nullptr;
     g_rc.set_wca_fn = nullptr;
     g_rc.initialized = FALSE;
+}
+
+static AsColor g_ui_accent;
+
+extern "C" void as_render_set_ui_accent(AsColor accent)
+{
+    g_ui_accent = accent;
+}
+
+extern "C" AsColor as_render_ui_accent(BOOL dark)
+{
+    return g_ui_accent.a ? g_ui_accent :
+        (dark ? as_rgba(10, 132, 255, 255) : as_rgba(0, 122, 255, 255));
 }
 
 extern "C" void as_render_trim_memory(void)
@@ -1312,11 +1326,13 @@ extern "C" BOOL as_visual_render_circle(AsVisual *visual, int diameter_px, AsCol
 
 static const GUID k_clsid_d2d1_shadow = { 0xC67EA361, 0x1863, 0x4E69, { 0x89, 0xDB, 0x69, 0x5D, 0x3E, 0x9A, 0x5B, 0x6B } };
 
-static ID2D1Bitmap1 *ensure_noise_bitmap(ID2D1DeviceContext *dc)
+enum { k_noise = 64 };
+static const uint32_t *plate_noise_pixels()
 {
-    if (g_rc.noise_bmp) return g_rc.noise_bmp;
-    enum { k_noise = 64 };
     static uint32_t px[k_noise * k_noise];
+    static bool initialized = false;
+    if (initialized) return px;
+    initialized = true;
     uint32_t seed = 0x9E3779B9u;
     for (int i = 0; i < k_noise * k_noise; i++) {
         seed = seed * 1664525u + 1013904223u;
@@ -1325,20 +1341,25 @@ static ID2D1Bitmap1 *ensure_noise_bitmap(ID2D1DeviceContext *dc)
         uint32_t c = (r & 1u) ? a : 0u; /* premultiplied white or black dot */
         px[i] = (a << 24) | (c << 16) | (c << 8) | c;
     }
+    return px;
+}
+
+static ID2D1Bitmap1 *ensure_noise_bitmap(ID2D1DeviceContext *dc)
+{
+    if (g_rc.noise_bmp) return g_rc.noise_bmp;
     D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
         D2D1_BITMAP_OPTIONS_NONE,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
         96.0f, 96.0f);
-    if (FAILED(dc->CreateBitmap(D2D1::SizeU(k_noise, k_noise), px, k_noise * 4, &props, &g_rc.noise_bmp))) {
+    if (FAILED(dc->CreateBitmap(D2D1::SizeU(k_noise, k_noise), plate_noise_pixels(), k_noise * 4, &props, &g_rc.noise_bmp))) {
         g_rc.noise_bmp = nullptr;
     }
     return g_rc.noise_bmp;
 }
 
-static ID2D1LinearGradientBrush *make_linear_brush(ID2D1DeviceContext *dc, D2D1_POINT_2F from, D2D1_POINT_2F to,
+static ID2D1LinearGradientBrush *make_linear_brush(ID2D1RenderTarget *rt, D2D1_POINT_2F from, D2D1_POINT_2F to,
     const D2D1_GRADIENT_STOP *stops, UINT32 count)
 {
-    ID2D1RenderTarget *rt = dc;
     ID2D1GradientStopCollection *coll = nullptr;
     if (FAILED(rt->CreateGradientStopCollection(stops, count, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &coll)) || !coll) {
         return nullptr;
@@ -1350,7 +1371,7 @@ static ID2D1LinearGradientBrush *make_linear_brush(ID2D1DeviceContext *dc, D2D1_
     return brush;
 }
 
-static void fill_fade(ID2D1DeviceContext *dc, const D2D1_ROUNDED_RECT &rr, D2D1_POINT_2F from, D2D1_POINT_2F to,
+static void fill_fade(ID2D1RenderTarget *dc, const D2D1_ROUNDED_RECT &rr, D2D1_POINT_2F from, D2D1_POINT_2F to,
     float r, float g, float b, float alpha)
 {
     if (alpha <= 0.001f) return;
@@ -1432,26 +1453,11 @@ static void draw_plate_shadow(ID2D1DeviceContext *dc, ID2D1Bitmap1 *shape, int c
     fx->Release();
 }
 
-extern "C" BOOL as_visual_render_plate(AsVisual *visual, int canvas_w, int canvas_h,
-    float x, float y, float w, float h, const AsPlateSpec *spec)
+static void draw_plate(ID2D1RenderTarget *dc, ID2D1Bitmap *noise, const D2D1_ROUNDED_RECT &rr,
+    const AsPlateSpec *spec)
 {
-    if (!spec || canvas_w <= 0 || canvas_h <= 0 || w <= 0.0f || h <= 0.0f || !g_rc.d2d_context) return FALSE;
-    float dp = spec->dp > 0.0f ? spec->dp : 1.0f;
-    float radius = spec->radius > 0.0f ? spec->radius : 0.0f;
-    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), radius, radius);
-
-    ID2D1Bitmap1 *shape = nullptr;
-    if (spec->shadow_alpha > 0.001f) shape = render_plate_shape(g_rc.d2d_context, canvas_w, canvas_h, rr);
-
-    ID2D1DeviceContext *dc = begin_surface_draw(visual, canvas_w, canvas_h);
-    if (!dc) {
-        safe_release(shape);
-        return FALSE;
-    }
-
-    if (shape) draw_plate_shadow(dc, shape, canvas_w, canvas_h, rr, spec);
-    safe_release(shape);
-
+    float x = rr.rect.left, y = rr.rect.top, w = rr.rect.right - x, h = rr.rect.bottom - y;
+    float radius = rr.radiusX, dp = spec->dp > 0.0f ? spec->dp : 1.0f;
     if (spec->fill.a > 0) {
         ID2D1SolidColorBrush *brush = nullptr;
         if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(spec->fill), &brush))) {
@@ -1461,14 +1467,12 @@ extern "C" BOOL as_visual_render_plate(AsVisual *visual, int canvas_w, int canva
     }
 
     if (spec->noise > 0.001f) {
-        ID2D1Bitmap1 *noise = ensure_noise_bitmap(dc);
         if (noise) {
-            ID2D1RenderTarget *rt = dc;
             D2D1_BITMAP_BRUSH_PROPERTIES bbp = D2D1::BitmapBrushProperties(
                 D2D1_EXTEND_MODE_WRAP, D2D1_EXTEND_MODE_WRAP, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
             D2D1_BRUSH_PROPERTIES bp = D2D1::BrushProperties(spec->noise > 1.0f ? 1.0f : spec->noise);
             ID2D1BitmapBrush *brush = nullptr;
-            if (SUCCEEDED(rt->CreateBitmapBrush(noise, &bbp, &bp, &brush)) && brush) {
+            if (SUCCEEDED(dc->CreateBitmapBrush(noise, &bbp, &bp, &brush)) && brush) {
                 dc->FillRoundedRectangle(rr, brush);
                 brush->Release();
             }
@@ -1526,6 +1530,28 @@ extern "C" BOOL as_visual_render_plate(AsVisual *visual, int canvas_w, int canva
             pen->Release();
         }
     }
+}
+
+extern "C" BOOL as_visual_render_plate(AsVisual *visual, int canvas_w, int canvas_h,
+    float x, float y, float w, float h, const AsPlateSpec *spec)
+{
+    if (!spec || canvas_w <= 0 || canvas_h <= 0 || w <= 0.0f || h <= 0.0f || !g_rc.d2d_context) return FALSE;
+    float radius = spec->radius > 0.0f ? spec->radius : 0.0f;
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), radius, radius);
+
+    ID2D1Bitmap1 *shape = nullptr;
+    if (spec->shadow_alpha > 0.001f) shape = render_plate_shape(g_rc.d2d_context, canvas_w, canvas_h, rr);
+
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, canvas_w, canvas_h);
+    if (!dc) {
+        safe_release(shape);
+        return FALSE;
+    }
+
+    if (shape) draw_plate_shadow(dc, shape, canvas_w, canvas_h, rr, spec);
+    safe_release(shape);
+
+    draw_plate(dc, spec->noise > 0.001f ? ensure_noise_bitmap(dc) : nullptr, rr, spec);
     return end_surface_draw(visual, dc);
 }
 
@@ -2886,18 +2912,21 @@ extern "C" BOOL as_visual_render_spotlight_row(AsVisual *visual, int w, int h,
 
 struct AsCanvas {
     HWND hwnd;
-    ID2D1HwndRenderTarget *rt;
+    ID2D1RenderTarget *rt;
+    IWICBitmap *offscreen;
     ID2D1SolidColorBrush *brush;
     int width;
     int height;
     BOOL transparent;
     int layer_depth;
+    ID2D1Bitmap *plate_noise;
 };
 
 static BOOL canvas_ensure_target(AsCanvas *c)
 {
-    if (!c || !c->hwnd || !IsWindow(c->hwnd) || !g_rc.d2d_factory) return FALSE;
+    if (!c || !g_rc.d2d_factory) return FALSE;
     if (c->rt && c->brush) return TRUE;
+    if (!c->hwnd || !IsWindow(c->hwnd)) return FALSE;
 
     RECT rc = {0, 0, 0, 0};
     GetClientRect(c->hwnd, &rc);
@@ -2913,9 +2942,9 @@ static BOOL canvas_ensure_target(AsCanvas *c)
     D2D1_HWND_RENDER_TARGET_PROPERTIES hwnd_props = D2D1::HwndRenderTargetProperties(
         c->hwnd, D2D1::SizeU((UINT32)w, (UINT32)h), D2D1_PRESENT_OPTIONS_NONE);
 
-    if (FAILED(g_rc.d2d_factory->CreateHwndRenderTarget(&rt_props, &hwnd_props, &c->rt)) || !c->rt) {
-        return FALSE;
-    }
+    ID2D1HwndRenderTarget *hwnd_target = nullptr;
+    if (FAILED(g_rc.d2d_factory->CreateHwndRenderTarget(&rt_props, &hwnd_props, &hwnd_target))) return FALSE;
+    c->rt = hwnd_target;
     /* ClearType needs an opaque destination; over the DWM backdrop it fringes */
     c->rt->SetTextAntialiasMode(c->transparent ? D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE : D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
     c->rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -2948,11 +2977,45 @@ extern "C" AsCanvas *as_canvas_create_ex(HWND hwnd, BOOL transparent)
     return c;
 }
 
+extern "C" AsCanvas *as_canvas_create_offscreen(int w, int h)
+{
+    if (w < 1 || h < 1 || !g_rc.wic_factory || !g_rc.d2d_factory) return nullptr;
+    AsCanvas *canvas = (AsCanvas *)calloc(1, sizeof(AsCanvas));
+    if (!canvas) return nullptr;
+    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
+    if (FAILED(g_rc.wic_factory->CreateBitmap((UINT)w, (UINT)h, GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapCacheOnLoad, &canvas->offscreen)) ||
+        FAILED(g_rc.d2d_factory->CreateWicBitmapRenderTarget(canvas->offscreen, &props, &canvas->rt)) ||
+        FAILED(canvas->rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0), &canvas->brush))) {
+        safe_release(canvas->rt);
+        safe_release(canvas->offscreen);
+        free(canvas);
+        return nullptr;
+    }
+    canvas->rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    canvas->width = w;
+    canvas->height = h;
+    g_rc.live_windows++;
+    return canvas;
+}
+
+extern "C" BOOL as_canvas_save_png(AsCanvas *canvas, const wchar_t *path)
+{
+    if (!canvas || !canvas->offscreen || !path) return FALSE;
+    AsBitmap *image = bitmap_from_wic_source_ex(g_rc.wic_factory, canvas->offscreen, 0);
+    BOOL ok = image && as_bitmap_save_png_file(image, path);
+    as_bitmap_destroy(image);
+    return ok;
+}
+
 extern "C" void as_canvas_destroy(AsCanvas *canvas)
 {
     if (!canvas) return;
     safe_release(canvas->brush);
+    safe_release(canvas->plate_noise);
     safe_release(canvas->rt);
+    safe_release(canvas->offscreen);
     free(canvas);
     g_rc.live_windows--;
 }
@@ -2984,15 +3047,16 @@ extern "C" BOOL as_canvas_set_mica(HWND hwnd, BOOL enable)
 }
 extern "C" BOOL as_canvas_resize(AsCanvas *canvas, int width_px, int height_px)
 {
-    if (!canvas) return FALSE;
+    if (!canvas || canvas->offscreen) return FALSE;
     if (width_px < 1) width_px = 1;
     if (height_px < 1) height_px = 1;
     canvas->width = width_px;
     canvas->height = height_px;
     if (!canvas->rt) return canvas_ensure_target(canvas);
-    HRESULT hr = canvas->rt->Resize(D2D1::SizeU((UINT32)width_px, (UINT32)height_px));
+    HRESULT hr = static_cast<ID2D1HwndRenderTarget *>(canvas->rt)->Resize(D2D1::SizeU((UINT32)width_px, (UINT32)height_px));
     if (hr == D2DERR_RECREATE_TARGET) {
         safe_release(canvas->brush);
+        safe_release(canvas->plate_noise);
         safe_release(canvas->rt);
         return canvas_ensure_target(canvas);
     }
@@ -3013,8 +3077,10 @@ extern "C" BOOL as_canvas_end(AsCanvas *canvas)
     if (!canvas || !canvas->rt) return FALSE;
     while (canvas->layer_depth > 0) as_canvas_pop_opacity(canvas);
     HRESULT hr = canvas->rt->EndDraw();
+    if (FAILED(hr)) as_log_warn("Settings canvas EndDraw failed (0x%08lx)", (unsigned long)hr);
     if (hr == D2DERR_RECREATE_TARGET) {
         safe_release(canvas->brush);
+        safe_release(canvas->plate_noise);
         safe_release(canvas->rt);
         return FALSE;
     }
@@ -3153,4 +3219,100 @@ extern "C" void as_canvas_draw_bitmap(AsCanvas *canvas, const AsBitmap *bmp, flo
             nullptr);
         d2d_bmp->Release();
     }
+}
+
+extern "C" BOOL as_canvas_push_rounded_clip(AsCanvas *canvas, float x, float y, float w, float h, float radius)
+{
+    if (!canvas || !canvas->rt || w <= 0 || h <= 0) return FALSE;
+    ID2D1RoundedRectangleGeometry *mask = nullptr;
+    ID2D1Layer *layer = nullptr;
+    D2D1_ROUNDED_RECT shape = D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), radius, radius);
+    if (FAILED(g_rc.d2d_factory->CreateRoundedRectangleGeometry(shape, &mask))) return FALSE;
+    BOOL ok = SUCCEEDED(canvas->rt->CreateLayer(nullptr, &layer));
+    if (ok) {
+        D2D1_LAYER_PARAMETERS params = D2D1::LayerParameters(D2D1::InfiniteRect(), mask);
+        canvas->rt->PushLayer(&params, layer);
+        canvas->layer_depth++;
+    }
+    safe_release(layer);
+    safe_release(mask);
+    return ok;
+}
+
+extern "C" void as_canvas_draw_plate(AsCanvas *canvas, float x, float y, float w, float h, const AsPlateSpec *spec)
+{
+    if (!canvas || !canvas->rt || !spec || w <= 0 || h <= 0) return;
+    float radius = fmaxf(spec->radius, 0.0f);
+    if (spec->noise > 0.001f && !canvas->plate_noise) {
+        D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
+        canvas->rt->CreateBitmap(D2D1::SizeU(k_noise, k_noise), plate_noise_pixels(), k_noise * 4,
+            &props, &canvas->plate_noise);
+    }
+    if (spec->shadow_alpha > 0.001f) {
+        for (int i = 4; i > 0; i--) {
+            float margin = spec->shadow_blur_px * 0.25f * (float)i;
+            AsColor shade = as_rgba(0, 0, 0, (uint8_t)(spec->shadow_alpha * 45.0f));
+            as_canvas_round_rect(canvas, x - margin, y - margin + spec->shadow_offset_y,
+                w + margin * 2, h + margin * 2, radius + margin, as_rgba(0, 0, 0, 0), shade, margin);
+        }
+    }
+    draw_plate(canvas->rt, canvas->plate_noise,
+        D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), radius, radius), spec);
+}
+
+extern "C" AsBitmap *as_bitmap_blur(const AsBitmap *src, float sigma)
+{
+    ID2D1DeviceContext *dc = g_rc.d2d_context;
+    if (!src || !dc) return nullptr;
+    static const GUID gaussian = {0x1feb6d69, 0x2fe6, 0x4ac9, {0x8c, 0x58, 0x1d, 0x7f, 0x93, 0xe7, 0xa6, 0xa5}};
+    ID2D1Bitmap1 *input = nullptr, *output = nullptr, *readback = nullptr;
+    ID2D1Effect *effect = nullptr;
+    AsBitmap *result = nullptr;
+    D2D1_SIZE_U size = D2D1::SizeU((UINT32)src->width, (UINT32)src->height);
+    D2D1_PIXEL_FORMAT fmt = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+    D2D1_BITMAP_PROPERTIES1 p = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, fmt, 96, 96);
+    if (SUCCEEDED(dc->CreateBitmap(size, src->pixels, (UINT32)src->stride, &p, &input)) &&
+        SUCCEEDED(dc->CreateEffect(gaussian, &effect))) {
+        p.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
+        if (SUCCEEDED(dc->CreateBitmap(size, nullptr, 0, &p, &output))) {
+            effect->SetInput(0, input);
+            effect->SetValue(0, sigma);
+            effect->SetValue(2, (UINT32)D2D1_BORDER_MODE_HARD);
+            ID2D1Image *saved = nullptr;
+            dc->GetTarget(&saved);
+            dc->SetTarget(output);
+            dc->BeginDraw();
+            dc->Clear(D2D1::ColorF(0, 0, 0, 0));
+            dc->DrawImage(effect);
+            HRESULT rendered = dc->EndDraw();
+            dc->SetTarget(saved);
+            safe_release(saved);
+
+            p.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+            D2D1_MAPPED_RECT data{};
+            if (SUCCEEDED(rendered) && SUCCEEDED(dc->CreateBitmap(size, nullptr, 0, &p, &readback)) &&
+                SUCCEEDED(readback->CopyFromBitmap(nullptr, output, nullptr)) &&
+                SUCCEEDED(readback->Map(D2D1_MAP_OPTIONS_READ, &data))) {
+                result = (AsBitmap *)calloc(1, sizeof(*result));
+                uint8_t *pixels = (uint8_t *)malloc((size_t)src->stride * src->height);
+                if (result && pixels) {
+                    for (int y = 0; y < src->height; y++)
+                        memcpy(pixels + (size_t)y * src->stride, data.bits + (size_t)y * data.pitch, src->stride);
+                    *result = {src->width, src->height, src->stride, pixels};
+                    InterlockedIncrement(&g_rc.live_bitmaps);
+                } else {
+                    free(pixels);
+                    free(result);
+                    result = nullptr;
+                }
+                readback->Unmap();
+            }
+        }
+    }
+    safe_release(effect);
+    safe_release(readback);
+    safe_release(output);
+    safe_release(input);
+    return result;
 }

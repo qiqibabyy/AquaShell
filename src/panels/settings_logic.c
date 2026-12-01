@@ -27,6 +27,7 @@ AsSettingsPage as_settings_parse_page(const char *name)
     if (ascii_icmp(name, "launchpad") == 0) return AS_SETTINGS_PAGE_LAUNCHPAD;
     if (ascii_icmp(name, "search") == 0 || ascii_icmp(name, "spotlight") == 0) return AS_SETTINGS_PAGE_SEARCH;
     if (ascii_icmp(name, "about") == 0) return AS_SETTINGS_PAGE_ABOUT;
+    if (ascii_icmp(name, "appearance") == 0) return AS_SETTINGS_PAGE_APPEARANCE;
     if (ascii_icmp(name, "widgets") == 0) return AS_SETTINGS_PAGE_WIDGETS;
     return AS_SETTINGS_PAGE_GENERAL;
 }
@@ -39,6 +40,7 @@ const char *as_settings_page_name(AsSettingsPage page)
     case AS_SETTINGS_PAGE_LAUNCHPAD: return "launchpad";
     case AS_SETTINGS_PAGE_SEARCH:    return "search";
     case AS_SETTINGS_PAGE_ABOUT:     return "about";
+    case AS_SETTINGS_PAGE_APPEARANCE: return "appearance";
     case AS_SETTINGS_PAGE_WIDGETS:   return "widgets";
     default:                         return "general";
     }
@@ -425,4 +427,121 @@ int as_sp_list_drop_index(float list_top, float row_h, float pointer_y, int lo, 
     if (idx < lo) idx = lo;
     if (idx > hi) idx = hi;
     return idx;
+}
+
+void as_settings_preview_capture(const AsConfig *cfg, unsigned flags, AsAppearancePreview *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->version = 1;
+    out->flags = flags;
+    out->menu_bar = cfg->appearance.menu_bar;
+    out->dock = cfg->appearance.dock;
+    out->menu_height = cfg->menu_bar.height;
+    out->dock_size = cfg->dock.icon_size;
+    out->dock_scale = cfg->dock.magnification_max_scale;
+    out->dock_padding = cfg->dock.padding;
+}
+
+BOOL as_settings_preview_decode(const void *data, size_t len, AsAppearancePreview *out)
+{
+    if (!data || !out || len != sizeof(*out)) return FALSE;
+    AsAppearancePreview p;
+    memcpy(&p, data, sizeof(p));
+    if (p.version != 1 || !(p.flags & (AS_PREVIEW_MENU | AS_PREVIEW_DOCK)) ||
+        (p.flags & ~(AS_PREVIEW_MENU | AS_PREVIEW_DOCK | AS_PREVIEW_SIZE)) ||
+        !isfinite(p.dock_scale) || p.dock_scale < 1.0 || p.dock_scale > 2.5 ||
+        p.menu_height < 24 || p.menu_height > 40 || p.dock_size < 32 || p.dock_size > 96 ||
+        p.dock_padding < AS_DOCK_PADDING_COMPACT || p.dock_padding > AS_DOCK_PADDING_ROOMY) return FALSE;
+    as_surface_style_normalize(&p.menu_bar);
+    as_surface_style_normalize(&p.dock);
+    *out = p;
+    return TRUE;
+}
+
+void as_settings_capture_preset(const AsConfig *cfg, AsAppearancePreset *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->menu_bar = cfg->appearance.menu_bar;
+    out->dock = cfg->appearance.dock;
+    out->dock_icon_size = cfg->dock.icon_size;
+    out->dock_magnification_max_scale = cfg->dock.magnification_max_scale;
+    out->menu_bar_height = cfg->menu_bar.height;
+    snprintf(out->dock_padding, sizeof(out->dock_padding), "%s",
+        cfg->dock.padding == AS_DOCK_PADDING_COMPACT ? "compact" :
+        (cfg->dock.padding == AS_DOCK_PADDING_ROOMY ? "roomy" : "standard"));
+}
+
+void as_settings_apply_preset(AsConfig *cfg, const AsAppearancePreset *preset)
+{
+    cfg->appearance.menu_bar = preset->menu_bar;
+    cfg->appearance.dock = preset->dock;
+    cfg->appearance.linked = cfg->appearance.linked && as_surface_style_equal(&preset->menu_bar, &preset->dock);
+    snprintf(cfg->appearance.preset, sizeof(cfg->appearance.preset), "%s", preset->id[0] ? preset->id : "custom");
+    cfg->dock.icon_size = preset->dock_icon_size;
+    cfg->dock.magnification_max_scale = preset->dock_magnification_max_scale;
+    cfg->menu_bar.height = preset->menu_bar_height;
+    cfg->dock.padding = _stricmp(preset->dock_padding, "compact") == 0 ? AS_DOCK_PADDING_COMPACT :
+        (_stricmp(preset->dock_padding, "roomy") == 0 ? AS_DOCK_PADDING_ROOMY : AS_DOCK_PADDING_STANDARD);
+}
+
+BOOL as_settings_matches_preset(const AsConfig *cfg, const AsAppearancePreset *p)
+{
+    AsAppearancePreset current;
+    as_settings_capture_preset(cfg, &current);
+    return as_surface_style_equal(&current.menu_bar, &p->menu_bar) &&
+        as_surface_style_equal(&current.dock, &p->dock) &&
+        current.dock_icon_size == p->dock_icon_size &&
+        fabs(current.dock_magnification_max_scale - p->dock_magnification_max_scale) < 0.00001 &&
+        current.menu_bar_height == p->menu_bar_height && strcmp(current.dock_padding, p->dock_padding) == 0;
+}
+
+BOOL as_settings_builtin_preset(int index, AsAppearancePreset *p)
+{
+    static const char *const ids[] = {"macos", "liquid-glass", "windows11", "black", "minimal", "accent"};
+    static const wchar_t *const names[] = {L"macOS \u7ecf\u5178", L"\u6db2\u6001\u73bb\u7483", L"Windows 11", L"\u7eaf\u9ed1", L"\u6781\u7b80\u900f\u660e", L"\u5f3a\u8c03\u8272"};
+    if (!p || index < 0 || index >= AS_BUILTIN_PRESET_COUNT) return FALSE;
+    memset(p, 0, sizeof(*p));
+    snprintf(p->id, sizeof(p->id), "%s", ids[index]);
+    lstrcpynW(p->name, names[index], ARRAYSIZE(p->name));
+    as_surface_style_defaults(&p->menu_bar, FALSE);
+    as_surface_style_defaults(&p->dock, TRUE);
+    p->dock_icon_size = 48;
+    p->dock_magnification_max_scale = 1.8;
+    p->menu_bar_height = 28;
+    memcpy(p->dock_padding, "standard", sizeof("standard"));
+    AsSurfaceStyle *m = &p->menu_bar, *d = &p->dock;
+    switch (index) {
+    case 0:
+        m->opacity = 82; m->noise = 20;
+        d->material = AS_MAT_ACRYLIC; d->opacity = 75; d->border = TRUE;
+        break;
+    case 1:
+        m->material = AS_MAT_CLEAR;
+        d->material = AS_MAT_LIQUID_GLASS; d->opacity = 18;
+        d->highlight = 70; d->edge_thickness = 60; d->cursor_highlight = TRUE;
+        break;
+    case 2:
+        m->opacity = 70;
+        d->material = AS_MAT_BLUR; d->opacity = 60; d->corner_radius = 12;
+        break;
+    case 3:
+        m->material = d->material = AS_MAT_SOLID;
+        m->tint_mode = d->tint_mode = AS_TINT_CUSTOM;
+        m->tint_custom = as_rgba(0, 0, 0, 255);
+        d->tint_custom = as_rgba(16, 16, 16, 255);
+        m->opacity = 100; d->opacity = 92; m->foreground = AS_FG_LIGHT;
+        d->corner_radius = 22; d->border = FALSE;
+        break;
+    case 4:
+        m->material = AS_MAT_CLEAR;
+        d->material = AS_MAT_TRANSLUCENT; d->opacity = 35;
+        d->border = FALSE; d->shadow = 0;
+        break;
+    case 5:
+        m->material = AS_MAT_BLUR; d->material = AS_MAT_ACRYLIC;
+        m->tint_mode = d->tint_mode = AS_TINT_ACCENT;
+        m->opacity = 45; d->opacity = 40;
+        break;
+    }
+    return TRUE;
 }

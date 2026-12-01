@@ -78,6 +78,7 @@ enum {
     k_timer_pin_preview = 21,
     k_timer_jump_notice = 22,
     k_timer_drop_open_with = 23,
+    k_timer_appearance_preview = 24,
     k_attention_tick_ms = 250,
     k_drop_open_with_delay_ms = 300,
     k_drop_leave_hide_ms = 600,
@@ -1931,6 +1932,33 @@ static BOOL resolve_effective_dark_theme(const AsConfig *cfg)
     return !light_theme;
 }
 
+static AsAppearancePreview g_appearance_preview;
+
+static BOOL has_preview(unsigned flag)
+{
+    return (g_appearance_preview.flags & flag) == flag;
+}
+
+static int effective_menu_height(const AsConfig *cfg)
+{
+    return has_preview(AS_PREVIEW_SIZE | AS_PREVIEW_MENU) ? g_appearance_preview.menu_height : cfg->menu_bar.height;
+}
+
+static int effective_dock_size(const AsConfig *cfg)
+{
+    return has_preview(AS_PREVIEW_SIZE | AS_PREVIEW_DOCK) ? g_appearance_preview.dock_size : cfg->dock.icon_size;
+}
+
+static double effective_dock_scale(const AsConfig *cfg)
+{
+    return has_preview(AS_PREVIEW_SIZE | AS_PREVIEW_DOCK) ? g_appearance_preview.dock_scale : cfg->dock.magnification_max_scale;
+}
+
+static AsDockPadding effective_dock_padding(const AsConfig *cfg)
+{
+    return has_preview(AS_PREVIEW_SIZE | AS_PREVIEW_DOCK) ? (AsDockPadding)g_appearance_preview.dock_padding : cfg->dock.padding;
+}
+
 static BOOL update_menubar_surface(const AsConfig *cfg, RECT menu_phys, BOOL force_luma)
 {
     AsSurfaceEnv env;
@@ -1940,7 +1968,8 @@ static BOOL update_menubar_surface(const AsConfig *cfg, RECT menu_phys, BOOL for
         env.backdrop_luma = as_surface_env_luma(AS_SURFACE_SLOT_MENUBAR);
     }
     g_menu_surface_rect = menu_phys;
-    return as_menubar_set_surface(&cfg->appearance.menu_bar, &env);
+    return as_menubar_set_surface(has_preview(AS_PREVIEW_MENU) ?
+        &g_appearance_preview.menu_bar : &cfg->appearance.menu_bar, &env);
 }
 
 static void refresh_menubar_surface(BOOL force_luma)
@@ -1955,7 +1984,7 @@ static void refresh_menubar_surface(BOOL force_luma)
 static int dock_reserve_dp(const AsConfig *cfg)
 {
     AsDockMetrics m;
-    as_dock_metrics(cfg->dock.icon_size, cfg->dock.padding, cfg->dock.magnification_max_scale, &m);
+    as_dock_metrics(effective_dock_size(cfg), effective_dock_padding(cfg), effective_dock_scale(cfg), &m);
     return m.reserve;
 }
 
@@ -1968,7 +1997,8 @@ static BOOL update_dock_surface(const AsConfig *cfg, RECT dock_band, BOOL force_
         env.backdrop_luma = as_surface_env_luma(AS_SURFACE_SLOT_DOCK);
     }
     g_dock_surface_rect = dock_band;
-    return as_dock_view_set_surface(&cfg->appearance.dock, &env);
+    return as_dock_view_set_surface(has_preview(AS_PREVIEW_DOCK) ?
+        &g_appearance_preview.dock : &cfg->appearance.dock, &env);
 }
 
 static void refresh_dock_surface(BOOL force_luma)
@@ -2004,21 +2034,26 @@ static void position_bars(void)
     g_menu_dpi = menu_desc.dpi ? menu_desc.dpi : USER_DEFAULT_SCREEN_DPI;
     g_dock_dpi = dock_desc.dpi ? dock_desc.dpi : USER_DEFAULT_SCREEN_DPI;
     g_dark = resolve_effective_dark_theme(cfg);
+    AsSurfaceEnv surface_env;
+    as_surface_env_query(&surface_env, g_dark);
+    AsColor accent = surface_env.system_accent;
+    as_surface_parse_hex_color(cfg->appearance.accent_color, &accent);
+    as_render_set_ui_accent(accent);
 
     as_menubar_configure_from_config(&cfg->menu_bar);
     as_dock_view_configure(
-        cfg->dock.icon_size,
+        effective_dock_size(cfg),
         cfg->dock.magnification_enabled,
-        cfg->dock.magnification_max_scale,
+        effective_dock_scale(cfg),
         cfg->dock.magnification_range,
-        cfg->dock.padding,
+        effective_dock_padding(cfg),
         cfg->dock.show_running_indicator,
         cfg->dock.auto_hide,
         cfg->dock.badges,
         cfg->dock.badge_style,
         cfg->dock.badge_bounce);
 
-    int menu_h_px = menu_px(cfg->menu_bar.height);
+    int menu_h_px = menu_px(effective_menu_height(cfg));
     int dock_reserve_px = dock_px(dock_reserve_dp(cfg));
 
     RECT menu_rect = menu_desc.work;
@@ -2175,7 +2210,7 @@ static void verify_work_area(void)
         memset(&mi, 0, sizeof(mi));
         mi.cbSize = sizeof(mi);
         if (GetMonitorInfoW(g_menubar_monitor, &mi) &&
-            mi.rcWork.top < mi.rcMonitor.top + menu_px(cfg->menu_bar.height) - 1) {
+            mi.rcWork.top < mi.rcMonitor.top + menu_px(effective_menu_height(cfg)) - 1) {
             bad = TRUE;
         }
     }
@@ -2197,8 +2232,51 @@ static void verify_work_area(void)
     position_bars();
 }
 
+static void render_appearance_preview(unsigned flags)
+{
+    if (flags & AS_PREVIEW_SIZE) {
+        position_bars();
+    } else {
+        if (flags & AS_PREVIEW_MENU) refresh_menubar_surface(FALSE);
+        if (flags & AS_PREVIEW_DOCK) refresh_dock_surface(FALSE);
+    }
+}
+
+static unsigned clear_appearance_preview(void)
+{
+    unsigned flags = g_appearance_preview.flags;
+    g_appearance_preview.flags = 0;
+    if (flags && g_menu) KillTimer(g_menu, k_timer_appearance_preview);
+    return flags;
+}
+
+static LRESULT handle_appearance_preview(HWND sender, const COPYDATASTRUCT *copy)
+{
+    if (!sender || sender != FindWindowW(AS_SETTINGS_PANEL_CLASS, NULL)) return 0;
+    AsAppearancePreview preview;
+    if (!as_settings_preview_decode(copy->lpData, copy->cbData, &preview)) return 0;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(sender, &pid);
+    wchar_t own[AS_PATH_CAP], remote[AS_PATH_CAP];
+    DWORD remote_len = ARRAYSIZE(remote), own_len = GetModuleFileNameW(NULL, own, ARRAYSIZE(own));
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return 0;
+    BOOL valid = QueryFullProcessImageNameW(process, 0, remote, &remote_len);
+    CloseHandle(process);
+    if (!valid || !own_len || own_len >= ARRAYSIZE(own) || _wcsicmp(own, remote) != 0) return 0;
+
+    unsigned flags = g_appearance_preview.flags | preview.flags;
+    BOOL changed = memcmp(&g_appearance_preview, &preview, sizeof(preview)) != 0;
+    g_appearance_preview = preview;
+    SetTimer(g_menu, k_timer_appearance_preview, 2000, NULL);
+    if (changed) render_appearance_preview(flags);
+    return 1;
+}
+
 static void apply_reloaded_config(void)
 {
+    clear_appearance_preview();
     const AsConfig *cfg = as_config_store_get();
     as_autostart_sync(cfg->general.start_on_boot, g_self_test_mode);
     as_apps_invalidate_pin_cache();
@@ -2628,7 +2706,11 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
 
     switch (message) {
     case WM_COPYDATA:
-        if (window == g_menu) return handle_launchpad_dock_request((HWND)wparam, (const COPYDATASTRUCT *)lparam);
+        if (window == g_menu && lparam) {
+            const COPYDATASTRUCT *copy = (const COPYDATASTRUCT *)lparam;
+            if (copy->dwData == AS_APPEARANCE_COPYDATA) return handle_appearance_preview((HWND)wparam, copy);
+            return handle_launchpad_dock_request((HWND)wparam, copy);
+        }
         return 0;
     case WM_NCHITTEST:
         if (window == g_dock) {
@@ -2724,6 +2806,10 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             if (!detect_monitor_fullscreen(g_dock_monitor, &g_abn_dock_fs_hint)) {
                 apply_dock_fullscreen(FALSE);
             }
+            return 0;
+        }
+        if (window == g_menu && wparam == k_timer_appearance_preview) {
+            render_appearance_preview(clear_appearance_preview());
             return 0;
         }
         if (window == g_menu && wparam == k_timer_config_debounce) {
@@ -3440,7 +3526,7 @@ static int run_m2_config_and_recovery_selftest(void)
         free(loaded); free(roundtrip);
         return 36;
     }
-    if (roundtrip->dock.icon_size != 64 || roundtrip->menu_bar.height != 32 || roundtrip->recent.count != 20) {
+    if (roundtrip->dock.icon_size != 64 || roundtrip->menu_bar.height != 40 || roundtrip->recent.count != 20) {
         free(loaded); free(roundtrip);
         return 37;
     }
