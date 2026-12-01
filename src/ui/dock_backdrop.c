@@ -1,8 +1,6 @@
 #include "dock_backdrop.h"
-
-#ifndef WS_EX_NOREDIRECTIONBITMAP
-#define WS_EX_NOREDIRECTIONBITMAP 0x00200000L
-#endif
+#include <dwmapi.h>
+#include <string.h>
 
 static const wchar_t k_backdrop_class[] = L"AquaShell.DockBackdrop";
 
@@ -24,8 +22,10 @@ static LRESULT CALLBACK backdrop_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT: {
+        /* GDI black has zero alpha in the redirection surface, so the accent blur shows through. */
         PAINTSTRUCT ps;
-        BeginPaint(hwnd, &ps);
+        HDC dc = BeginPaint(hwnd, &ps);
+        FillRect(dc, &ps.rcPaint, (HBRUSH)GetStockObject(BLACK_BRUSH));
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -46,7 +46,7 @@ static BOOL ensure_window(void)
     if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return FALSE;
     /* Not owned by the Dock: an owned window always stays above its owner. */
     g_hwnd = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
         k_backdrop_class, L"", WS_POPUP, 0, 0, 1, 1, NULL, NULL, inst, NULL);
     g_rect = (RECT){0};
     g_radius = -1;
@@ -60,11 +60,28 @@ static BOOL same_color(AsColor a, AsColor b)
     return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
 }
 
-static void apply_region(int w, int h, int radius)
+static HRGN plate_region(int w, int h, int radius)
 {
     /* One pixel inside the plate: the Dock's anti-aliased edge stroke covers the stair-stepped region border. */
     int dia = radius > 1 ? (radius - 1) * 2 : 0;
-    HRGN rgn = dia > 0 ? CreateRoundRectRgn(1, 1, w, h, dia, dia) : CreateRectRgn(1, 1, w - 1, h - 1);
+    return dia > 0 ? CreateRoundRectRgn(1, 1, w, h, dia, dia) : CreateRectRgn(1, 1, w - 1, h - 1);
+}
+
+static void apply_region(int w, int h, int radius)
+{
+    /* DWM clips the accent blur only to the blur-behind region, and only while the frame is not
+       extended into the client area; the window region alone leaves square corners. */
+    HRGN blur = plate_region(w, h, radius);
+    if (blur) {
+        DWM_BLURBEHIND bb;
+        memset(&bb, 0, sizeof(bb));
+        bb.dwFlags = DWM_BB_ENABLE | DWM_BB_BLURREGION;
+        bb.fEnable = TRUE;
+        bb.hRgnBlur = blur;
+        DwmEnableBlurBehindWindow(g_hwnd, &bb);
+        DeleteObject(blur);
+    }
+    HRGN rgn = plate_region(w, h, radius);
     if (rgn && !SetWindowRgn(g_hwnd, rgn, FALSE)) DeleteObject(rgn);
 }
 
@@ -79,9 +96,9 @@ BOOL as_dock_backdrop_sync(HWND dock, BOOL want, BOOL visible, RECT screen_rc, i
 
     BOOL ok = TRUE;
     if (g_state != spec->accent_state || g_dark != spec->dark_frame || !same_color(g_gradient, spec->gradient)) {
-        AsBackdropSpec s = *spec;
-        s.corners = AS_CORNER_DO_NOT_ROUND;
-        ok = as_hwnd_set_backdrop(g_hwnd, &s);
+        /* Acrylic ignores every clip DWM offers, so the plate always uses the rounded blur; the Dock's
+           DComp plate adds the acrylic tint and grain on top. */
+        ok = as_hwnd_set_accent(g_hwnd, 3, spec->gradient);
         g_state = ok ? spec->accent_state : -1;
         g_gradient = spec->gradient;
         g_dark = spec->dark_frame;
@@ -100,7 +117,7 @@ BOOL as_dock_backdrop_sync(HWND dock, BOOL want, BOOL visible, RECT screen_rc, i
             g_shown = TRUE;
         } else if (moved) {
             SetWindowPos(g_hwnd, NULL, screen_rc.left, screen_rc.top, w, h,
-                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW);
+                SWP_NOACTIVATE | SWP_NOZORDER);
         }
         g_rect = screen_rc;
         g_radius = radius_px;

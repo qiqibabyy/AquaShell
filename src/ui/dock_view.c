@@ -195,6 +195,8 @@ static void resolve_surface(void)
     env.dark_theme = g_dark;
     if (g_composition_failed) env.composition_failed = TRUE;
     as_surface_resolve(&g_style, &env, TRUE, g_dpi, &g_res);
+    /* The backdrop window can only clip a plain blur to the rounded plate, so the acrylic tint moves onto the plate */
+    if (g_res.effective == AS_MAT_ACRYLIC && g_res.accent_state != 0) g_res.fill = g_res.accent_gradient;
     g_spot_enabled = g_res.effective == AS_MAT_LIQUID_GLASS && g_style.cursor_highlight && g_res.highlight > 0.0f;
 }
 

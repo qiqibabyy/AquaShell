@@ -100,8 +100,10 @@ void as_window_place_physical(AsWindow *win, RECT physical_rc, BOOL topmost);
 void as_window_set_topmost(AsWindow *win, BOOL topmost, BOOL hide_when_not_topmost);
 BOOL as_window_set_acrylic(AsWindow *win, AsColor tint, BOOL dark_frame, AsCornerPreference corners);
 BOOL as_window_set_backdrop(AsWindow *win, const AsBackdropSpec *spec);
-/* Same accent/DWM setup for a plain HWND without a composition target (Dock backdrop window) */
+/* Same accent/DWM setup for a plain HWND without a composition target */
 BOOL as_hwnd_set_backdrop(HWND hwnd, const AsBackdropSpec *spec);
+/* Accent policy only: no frame extension or border attribute, both of which make DWM ignore the window region */
+BOOL as_hwnd_set_accent(HWND hwnd, int accent_state, AsColor gradient);
 BOOL as_window_has_acrylic(const AsWindow *win);
 int as_window_backdrop_state(const AsWindow *win);
 void as_window_set_root_transform(AsWindow *win, float opacity, float scale, float center_x, float center_y);

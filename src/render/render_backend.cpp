@@ -799,27 +799,30 @@ extern "C" BOOL as_hwnd_set_backdrop(HWND hwnd, const AsBackdropSpec *spec)
     MARGINS margins = { -1, -1, -1, -1 };
     DwmExtendFrameIntoClientArea(hwnd, &margins);
 
-    int state = (spec->accent_state == 3 || spec->accent_state == 4) ? spec->accent_state : 0;
-    BOOL ok = FALSE;
-    if (g_rc.set_wca_fn) {
-        AsColor tint = spec->gradient;
-        DWORD alpha = tint.a > 0 ? tint.a : 1;
-        WinAccentPolicy accent = {};
-        accent.AccentState = state; /* 3 ACCENT_ENABLE_BLURBEHIND, 4 ACCENT_ENABLE_ACRYLICBLURBEHIND */
-        accent.AccentFlags = state ? 2 : 0;
-        accent.GradientColor = state
-            ? ((alpha << 24) | ((DWORD)tint.b << 16) | ((DWORD)tint.g << 8) | (DWORD)tint.r)
-            : 0;
+    return as_hwnd_set_accent(hwnd, spec->accent_state, spec->gradient);
+}
 
-        WinCompAttrData data = {};
-        data.Attribute = 19; /* WCA_ACCENT_POLICY */
-        data.Data = &accent;
-        data.SizeOfData = sizeof(accent);
-        ok = g_rc.set_wca_fn(hwnd, &data) != FALSE;
-    } else if (state == 0) {
-        ok = TRUE;
+extern "C" BOOL as_hwnd_set_accent(HWND hwnd, int accent_state, AsColor gradient)
+{
+    if (!hwnd) return FALSE;
+    int state = (accent_state == 3 || accent_state == 4) ? accent_state : 0;
+    if (!g_rc.set_wca_fn) return state == 0;
+
+    DWORD alpha = gradient.a > 0 ? gradient.a : 1;
+    WinAccentPolicy accent = {};
+    accent.AccentState = state; /* 3 ACCENT_ENABLE_BLURBEHIND, 4 ACCENT_ENABLE_ACRYLICBLURBEHIND */
+    /* Blur-behind with a gradient (flags 2) renders solid black on build 26200; the DComp tint layer
+       supplies the colour instead. Acrylic needs the gradient. */
+    if (state == 4) {
+        accent.AccentFlags = 2;
+        accent.GradientColor = (alpha << 24) | ((DWORD)gradient.b << 16) | ((DWORD)gradient.g << 8) | (DWORD)gradient.r;
     }
-    return ok;
+
+    WinCompAttrData data = {};
+    data.Attribute = 19; /* WCA_ACCENT_POLICY */
+    data.Data = &accent;
+    data.SizeOfData = sizeof(accent);
+    return g_rc.set_wca_fn(hwnd, &data) != FALSE;
 }
 
 extern "C" BOOL as_window_set_backdrop(AsWindow *win, const AsBackdropSpec *spec)
