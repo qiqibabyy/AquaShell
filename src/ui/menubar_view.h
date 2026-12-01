@@ -3,6 +3,7 @@
 
 #include "../native/win32_common.h"
 #include "../core/config.h"
+#include "tray_drag.h"
 
 typedef enum {
     AS_BAR_LOGO = 0,
@@ -35,10 +36,29 @@ BOOL as_menubar_refresh_clock_and_battery(void);
 BOOL as_menubar_refresh_status(BOOL include_network);
 void as_menubar_commit_updates(void);
 int as_menubar_hit(POINT client_pt, RECT *out_slot_rect);
+typedef struct {
+    BOOL active;
+    BOOL from_bar;
+    wchar_t drag_key[160];
+    AsTrayDropTarget drop_target;
+    int bar_insert_idx;
+    int pointer_client_x;
+    BOOL show_drag_visual;
+} AsMenubarTrayDragVisual;
+
+void as_menubar_set_animations_enabled(BOOL enabled);
+BOOL as_menubar_is_animating(void);
+void as_menubar_step(double dt_sec);
+void as_menubar_set_tray_drag(const AsMenubarTrayDragVisual *drag);
+void as_menubar_get_tray_drag_geom(AsTrayDragGeom *out_geom);
+void as_menubar_get_chevron_screen_rect(RECT *out_rc);
+int  as_menubar_tray_shown_count(void);
 /* Number of leftmost bar icons squeezed into the overflow popover by width */
 int as_menubar_tray_squeezed_count(void);
 /* Map AS_BAR_TRAY_BASE+slot hit id to AS_TRAY_ZONE_BAR index (-1 if invalid) */
 int as_menubar_tray_bar_index(int hit_id);
+/* Map AS_BAR_TRAY_BASE+slot hit id to visual left-to-right slot index [0..shown-1] */
+int as_menubar_tray_ltr_slot(int hit_id);
 BOOL as_menubar_tray_has_overflow(void);
 BOOL as_menubar_verify_contrast(void);
 void as_menubar_shutdown(void);

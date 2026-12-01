@@ -66,6 +66,7 @@ enum {
     k_timer_net_boot = 15,
     k_timer_boot_trim = 16,
     k_timer_taskbar_suppress = 17,
+    k_timer_tray_drag_poll = 18,
     k_fullscreen_exit_delay_ms = 300,
     k_config_debounce_ms = 750,
     k_config_reload_settle_ms = 150,
@@ -112,7 +113,9 @@ enum {
     k_cmd_app_close_win = 222,
     k_cmd_app_quit_all = 223,
     k_cmd_show_desktop = 224,
-    k_cmd_open_explorer = 225
+    k_cmd_open_explorer = 225,
+    k_cmd_tray_toggle_hide = 226,
+    k_cmd_tray_settings = 227
 };
 
 typedef struct {
@@ -177,6 +180,13 @@ static volatile LONG g_file_index_count = -1;
 static volatile LONG g_file_index_truncated;
 static BOOL g_file_index_rerun;
 static BOOL g_hotkeys_suspended;
+
+/* Menu-bar tray drag & Alt+right-click menu state */
+static AsTrayDragState g_tray_drag;
+static AsTrayDragGeom g_tray_drag_base_geom;
+static wchar_t g_tray_alt_rdown_key[160];
+static BOOL g_tray_alt_rdown_hidden;
+static wchar_t g_tray_menu_key[160];
 
 static const GUID k_shell_folder_programs = {
     0xA77F5D77u, 0x2E2Bu, 0x44C3u, { 0xA6u, 0xA2u, 0xABu, 0xA6u, 0x01u, 0x05u, 0x4Au, 0x51u }
@@ -407,6 +417,7 @@ static BOOL is_any_bar_fullscreen(void)
 static void shutdown_clean_guard(void)
 {
     as_hotkeys_unregister_all(g_menu);
+    as_tray_drag_pill_hide();
     as_tray_overflow_close();
     as_tray_host_stop();
     as_popup_menu_close();
@@ -862,6 +873,29 @@ static void on_popup_menu_select(int command_id, void *ctx)
     case k_cmd_open_explorer:
         ShellExecuteW(g_menu, L"open", L"explorer.exe", NULL, NULL, SW_SHOWNORMAL);
         break;
+    case k_cmd_tray_toggle_hide:
+        if (g_tray_menu_key[0]) {
+            AsConfig *edit = as_config_store_begin_edit();
+            BOOL new_hidden = FALSE;
+            if (edit && as_tray_layout_toggle_hidden_by_key(
+                    edit->menu_bar.tray_layout, edit->menu_bar.tray_layout_count,
+                    g_tray_menu_key, &new_hidden)) {
+                as_config_store_commit_edit(FALSE);
+                if (g_menu) SetTimer(g_menu, k_timer_config_debounce, k_config_debounce_ms, NULL);
+                const AsConfig *cfg = as_config_store_get();
+                as_tray_host_apply_layout(cfg->menu_bar.tray_layout, cfg->menu_bar.tray_layout_count,
+                    cfg->menu_bar.tray_new_icon_placement);
+                if (!g_menu_fullscreen) as_menubar_commit_updates();
+                as_tray_overflow_refresh(as_menubar_tray_squeezed_count());
+                write_runtime_status();
+                as_log_info("tray: alt-menu toggled hidden=%d", new_hidden ? 1 : 0);
+            }
+            g_tray_menu_key[0] = 0;
+        }
+        break;
+    case k_cmd_tray_settings:
+        as_panel_open_settings(g_menu, "menubar");
+        break;
     default:
         break;
     }
@@ -1063,10 +1097,260 @@ static void show_front_app_menu(POINT screen_anchor)
     }
 }
 
+static BOOL is_any_tray_dragging(void)
+{
+    return (g_tray_drag.phase == AS_TRAY_DRAG_ACTIVE) || as_tray_overflow_is_dragging();
+}
+
+static void show_tray_alt_menu(const wchar_t *key, BOOL is_hidden, POINT screen_anchor)
+{
+    if (!key || !key[0] || !g_menu) return;
+    as_popup_menu_close();
+    lstrcpynW(g_tray_menu_key, key, ARRAYSIZE(g_tray_menu_key));
+
+    AsMenuEntry entries[4];
+    int count = 0;
+    add_menu_item_ex(entries, &count, ARRAYSIZE(entries),
+        is_hidden
+            ? L"\x5728\x83DC\x5355\x680F\x663E\x793A"         /* 在菜单栏显示 */
+            : L"\x9690\x85CF\x5230\x6298\x53E0\x533A",       /* 隐藏到折叠区 */
+        NULL, k_cmd_tray_toggle_hide, TRUE, FALSE, FALSE, FALSE);
+    add_menu_item_ex(entries, &count, ARRAYSIZE(entries),
+        L"\x83DC\x5355\x680F\x56FE\x6807\x8BBE\x7F6E\x2026", /* 菜单栏图标设置… */
+        NULL, k_cmd_tray_settings, TRUE, FALSE, FALSE, FALSE);
+
+    g_popup_open = TRUE;
+    if (!as_popup_menu_show(g_instance, g_menu, entries, count, screen_anchor,
+            FALSE, FALSE, g_menu_dpi, g_dark,
+            on_popup_menu_select, on_bar_menu_dismiss, NULL)) {
+        g_popup_open = FALSE;
+    }
+}
+
+static void build_bar_drag_geom_live(AsTrayDragGeom *out_geom)
+{
+    if (!out_geom) return;
+    *out_geom = g_tray_drag_base_geom;
+    out_geom->overflow_open = as_tray_overflow_get_geom(
+        &out_geom->overflow_rect,
+        out_geom->overflow_cell_rects, AS_TRAY_DRAG_MAX_OVERFLOW_CELLS,
+        &out_geom->overflow_cell_count, &out_geom->overflow_cols);
+}
+
+static void update_tray_drag_visuals(const AsTrayDragState *st)
+{
+    if (!st || st->phase != AS_TRAY_DRAG_ACTIVE) {
+        as_menubar_set_tray_drag(NULL);
+        as_tray_overflow_drag_leave();
+        as_tray_drag_pill_hide();
+        return;
+    }
+
+    AsMenubarTrayDragVisual mv;
+    memset(&mv, 0, sizeof(mv));
+    mv.active = TRUE;
+    mv.from_bar = (st->source == AS_TRAY_DRAG_SRC_BAR);
+    lstrcpynW(mv.drag_key, st->drag_key, ARRAYSIZE(mv.drag_key));
+    mv.drop_target = st->drop_target;
+    mv.bar_insert_idx = st->bar_insert_idx;
+    POINT cpt = st->cur_pt;
+    if (g_menu) ScreenToClient(g_menu, &cpt);
+    mv.pointer_client_x = cpt.x;
+    mv.show_drag_visual = (st->drop_target == AS_TRAY_DROP_BAR || st->drop_target == AS_TRAY_DROP_CHEVRON);
+    as_menubar_set_tray_drag(&mv);
+
+    if (st->source == AS_TRAY_DRAG_SRC_BAR) {
+        if (st->drop_target == AS_TRAY_DROP_OVERFLOW) {
+            as_tray_overflow_drag_over(st->cur_pt, st->drag_key, st->overflow_insert_idx);
+        } else {
+            as_tray_overflow_drag_leave();
+        }
+    }
+
+    if (st->drop_target == AS_TRAY_DROP_CHEVRON) {
+        RECT chev = {0};
+        as_menubar_get_chevron_screen_rect(&chev);
+        POINT anchor = { (chev.left + chev.right) / 2, chev.bottom };
+        as_tray_drag_pill_show(L"\x9690\x85CF\x5230\x6298\x53E0\x533A", anchor, FALSE); /* 隐藏到折叠区 */
+    } else if (st->drop_target == AS_TRAY_DROP_HIDE_BELOW) {
+        as_tray_drag_pill_show(L"\x9690\x85CF", st->cur_pt, TRUE); /* 隐藏 */
+    } else {
+        as_tray_drag_pill_hide();
+    }
+}
+
+static void apply_tray_drag_result(const AsTrayDragResult *res)
+{
+    as_menubar_set_tray_drag(NULL);
+    as_tray_drag_pill_hide();
+    as_tray_overflow_end_drag_host(res && res->source == AS_TRAY_DRAG_SRC_BAR);
+
+    if (!res || !res->committed || !res->drag_key[0]) {
+        return;
+    }
+
+    BOOL target_hidden = FALSE;
+    const wchar_t *insert_before = NULL;
+    const wchar_t *insert_after = NULL;
+    wchar_t rem_keys[AS_TRAY_MAX_ICONS][160];
+    int rem_n = 0;
+
+    if (res->target == AS_TRAY_DROP_CHEVRON || res->target == AS_TRAY_DROP_HIDE_BELOW) {
+        target_hidden = TRUE;
+    } else if (res->target == AS_TRAY_DROP_BAR) {
+        target_hidden = FALSE;
+        int bar_n = as_tray_host_bar_count();
+        int squeezed = as_menubar_tray_squeezed_count();
+        if (squeezed < 0) squeezed = 0;
+        if (squeezed > bar_n) squeezed = bar_n;
+        for (int i = squeezed; i < bar_n && rem_n < AS_TRAY_MAX_ICONS; i++) {
+            const wchar_t *k = as_tray_host_key(AS_TRAY_ZONE_BAR, i);
+            if (!k || !k[0]) continue;
+            if (_wcsicmp(k, res->drag_key) == 0) continue;
+            lstrcpynW(rem_keys[rem_n++], k, 160);
+        }
+        int ins = res->bar_insert_idx;
+        if (ins < 0) ins = 0;
+        if (ins > rem_n) ins = rem_n;
+        if (ins < rem_n) {
+            insert_before = rem_keys[ins];
+        } else if (rem_n > 0) {
+            insert_after = rem_keys[rem_n - 1];
+        } else if (squeezed > 0) {
+            insert_after = as_tray_host_key(AS_TRAY_ZONE_BAR, squeezed - 1);
+        }
+    } else if (res->target == AS_TRAY_DROP_OVERFLOW) {
+        target_hidden = TRUE;
+        int squeezed = as_menubar_tray_squeezed_count();
+        int squeezed_rem = 0;
+        for (int i = 0; i < squeezed; i++) {
+            const wchar_t *k = as_tray_host_key(AS_TRAY_ZONE_BAR, i);
+            if (k && _wcsicmp(k, res->drag_key) != 0) squeezed_rem++;
+        }
+        int hid_n = as_tray_host_hidden_count();
+        for (int i = 0; i < hid_n && rem_n < AS_TRAY_MAX_ICONS; i++) {
+            const wchar_t *k = as_tray_host_key(AS_TRAY_ZONE_HIDDEN, i);
+            if (!k || !k[0]) continue;
+            if (_wcsicmp(k, res->drag_key) == 0) continue;
+            lstrcpynW(rem_keys[rem_n++], k, 160);
+        }
+        int hid_ins = res->overflow_insert_idx - squeezed_rem;
+        if (hid_ins < 0) hid_ins = 0;
+        if (hid_ins > rem_n) hid_ins = rem_n;
+        if (hid_ins < rem_n) {
+            insert_before = rem_keys[hid_ins];
+        } else if (rem_n > 0) {
+            insert_after = rem_keys[rem_n - 1];
+        }
+    } else {
+        return;
+    }
+
+    AsConfig *edit = as_config_store_begin_edit();
+    if (!edit) return;
+    if (as_tray_layout_apply_drop(edit->menu_bar.tray_layout, &edit->menu_bar.tray_layout_count,
+            AS_MAX_TRAY_LAYOUT, res->drag_key, target_hidden, insert_before, insert_after)) {
+        as_config_store_commit_edit(FALSE);
+        if (g_menu) SetTimer(g_menu, k_timer_config_debounce, k_config_debounce_ms, NULL);
+        const AsConfig *cfg = as_config_store_get();
+        as_tray_host_apply_layout(cfg->menu_bar.tray_layout, cfg->menu_bar.tray_layout_count,
+            cfg->menu_bar.tray_new_icon_placement);
+        if (!g_menu_fullscreen) as_menubar_commit_updates();
+        as_tray_overflow_refresh(as_menubar_tray_squeezed_count());
+        write_runtime_status();
+        as_log_info("tray: drag committed target=%d hidden=%d bar_ins=%d ov_ins=%d",
+            (int)res->target, target_hidden ? 1 : 0, res->bar_insert_idx, res->overflow_insert_idx);
+    }
+}
+
+static void cancel_bar_tray_drag(void)
+{
+    if (g_tray_drag.phase == AS_TRAY_DRAG_IDLE) return;
+    BOOL was_active = (g_tray_drag.phase == AS_TRAY_DRAG_ACTIVE);
+    AsTrayDragResult res;
+    as_tray_drag_cancel(&g_tray_drag, &res);
+    if (g_menu) {
+        KillTimer(g_menu, k_timer_tray_drag_poll);
+        if (GetCapture() == g_menu) ReleaseCapture();
+    }
+    as_tray_host_cancel_pending_click();
+    if (was_active) {
+        apply_tray_drag_result(&res);
+    }
+}
+
+static void cb_overflow_get_bar_geom(AsTrayDragGeom *out_geom, void *ctx)
+{
+    (void)ctx;
+    as_menubar_get_tray_drag_geom(out_geom);
+}
+
+static void cb_overflow_drag_update(const AsTrayDragState *state, void *ctx)
+{
+    (void)ctx;
+    update_tray_drag_visuals(state);
+}
+
+static void cb_overflow_drag_finish(const AsTrayDragResult *result, void *ctx)
+{
+    (void)ctx;
+    apply_tray_drag_result(result);
+}
+
+static void cb_overflow_alt_rclick(AsTrayZone zone, int index, POINT screen_pt, void *ctx)
+{
+    (void)ctx;
+    const wchar_t *key = as_tray_host_key(zone, index);
+    if (!key || !key[0]) return;
+    show_tray_alt_menu(key, zone == AS_TRAY_ZONE_HIDDEN, screen_pt);
+}
+
 /* Menu-bar tray icons / chevron. Returns TRUE when the event was consumed. */
 static BOOL route_tray_mouse(HWND window, UINT message, LPARAM lparam)
 {
     POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+    POINT spt = pt;
+    ClientToScreen(window, &spt);
+
+    if (message == WM_RBUTTONDOWN && g_tray_drag.phase == AS_TRAY_DRAG_ACTIVE) {
+        cancel_bar_tray_drag();
+        return TRUE;
+    }
+
+    if (message == WM_LBUTTONUP && g_tray_drag.phase != AS_TRAY_DRAG_IDLE) {
+        if (g_tray_drag.phase == AS_TRAY_DRAG_ACTIVE) {
+            AsTrayDragResult res;
+            as_tray_drag_release(&g_tray_drag, &res);
+            KillTimer(window, k_timer_tray_drag_poll);
+            if (GetCapture() == window) ReleaseCapture();
+            apply_tray_drag_result(&res);
+            return TRUE;
+        }
+        /* Released before drag threshold: reset drag state BEFORE ReleaseCapture so
+           WM_CAPTURECHANGED does not suppress our pending click synthesis. */
+        BOOL alt_down = g_tray_drag.alt_down;
+        wchar_t key[160];
+        lstrcpynW(key, g_tray_drag.drag_key, ARRAYSIZE(key));
+        as_tray_drag_reset(&g_tray_drag);
+        if (GetCapture() == window) ReleaseCapture();
+
+        AsTrayZone zone;
+        int idx;
+        if (as_tray_host_find_by_key(key, &zone, &idx) && zone == AS_TRAY_ZONE_BAR) {
+            as_tray_host_zone_mouse_ex(AS_TRAY_ZONE_BAR, idx, WM_LBUTTONUP, spt, alt_down);
+        }
+        return TRUE;
+    }
+
+    if (message == WM_RBUTTONUP && g_tray_alt_rdown_key[0]) {
+        wchar_t key[160];
+        lstrcpynW(key, g_tray_alt_rdown_key, ARRAYSIZE(key));
+        BOOL is_hidden = g_tray_alt_rdown_hidden;
+        g_tray_alt_rdown_key[0] = 0;
+        show_tray_alt_menu(key, is_hidden, spt);
+        return TRUE;
+    }
+
     RECT slot_rect = {0};
     int hit = as_menubar_hit(pt, &slot_rect);
     if (hit == AS_BAR_TRAY_CHEVRON) {
@@ -1080,11 +1364,48 @@ static BOOL route_tray_mouse(HWND window, UINT message, LPARAM lparam)
     if (hit < AS_BAR_TRAY_BASE) return FALSE;
     int bar_idx = as_menubar_tray_bar_index(hit);
     if (bar_idx < 0) return FALSE;
+    const AsTrayIcon *icon = as_tray_host_zone_icon(AS_TRAY_ZONE_BAR, bar_idx);
+    if (!icon) return FALSE;
+
+    if (message == WM_LBUTTONDOWN) {
+        as_popup_menu_close();
+        as_tray_overflow_close();
+        BOOL alt_down = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        as_menubar_get_tray_drag_geom(&g_tray_drag_base_geom);
+        as_tray_drag_press(&g_tray_drag, AS_TRAY_DRAG_SRC_BAR, icon->serial, icon->key,
+            as_menubar_tray_ltr_slot(hit), -1, alt_down, spt, GetTickCount64());
+        as_tray_host_zone_mouse_ex(AS_TRAY_ZONE_BAR, bar_idx, WM_LBUTTONDOWN, spt, alt_down);
+        SetCapture(window);
+        return TRUE;
+    }
+
+    if (message == WM_RBUTTONDOWN) {
+        if ((GetKeyState(VK_MENU) & 0x8000) != 0) {
+            lstrcpynW(g_tray_alt_rdown_key, icon->key, ARRAYSIZE(g_tray_alt_rdown_key));
+            g_tray_alt_rdown_hidden = FALSE;
+            return TRUE;
+        }
+        g_tray_alt_rdown_key[0] = 0;
+        as_popup_menu_close();
+        as_tray_overflow_close();
+        as_tray_host_zone_mouse_ex(AS_TRAY_ZONE_BAR, bar_idx, WM_RBUTTONDOWN, spt, FALSE);
+        return TRUE;
+    }
+
+    if (message == WM_RBUTTONUP) {
+        if ((GetKeyState(VK_MENU) & 0x8000) != 0) {
+            show_tray_alt_menu(icon->key, FALSE, spt);
+            return TRUE;
+        }
+        as_popup_menu_close();
+        as_tray_overflow_close();
+        as_tray_host_zone_mouse_ex(AS_TRAY_ZONE_BAR, bar_idx, WM_RBUTTONUP, spt, FALSE);
+        return TRUE;
+    }
+
     as_popup_menu_close();
     as_tray_overflow_close();
-    POINT spt = pt;
-    ClientToScreen(window, &spt);
-    as_tray_host_zone_mouse(AS_TRAY_ZONE_BAR, bar_idx, message, spt);
+    as_tray_host_zone_mouse_ex(AS_TRAY_ZONE_BAR, bar_idx, message, spt, FALSE);
     return TRUE;
 }
 
@@ -1238,6 +1559,7 @@ static void position_bars(void)
         BOOL sys_anim = TRUE;
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &sys_anim, 0);
         BOOL animate = !cfg->general.disable_animations && sys_anim;
+        as_menubar_set_animations_enabled(animate);
         dock_rect = as_monitor_clamp_rect(dock_rect, dock_desc.bounds);
         as_dock_view_layout(g_dock, &dock_rect, g_dock_dpi, g_dark, animate);
 
@@ -1412,6 +1734,9 @@ static void apply_menu_fullscreen(BOOL fullscreen)
     if (fullscreen) {
         if (g_menu) KillTimer(g_menu, k_timer_menu_fs_exit);
         g_menu_fs_exit_armed = FALSE;
+        cancel_bar_tray_drag();
+        as_tray_drag_pill_hide();
+        as_tray_overflow_close();
         as_popup_menu_close();
         as_confirm_dialog_close();
         /* PRD 10.1 #1: Strip HWND_TOPMOST BEFORE hiding, then release AppBar */
@@ -1687,7 +2012,7 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
         }
         if (window == g_menu && wparam == k_timer_monitor_follow) {
             const AsConfig *cfg = as_config_store_get();
-            if (!g_popup_open && !as_dock_view_is_dragging()) {
+            if (!g_popup_open && !as_dock_view_is_dragging() && !is_any_tray_dragging()) {
                 POINT pt = {0, 0};
                 if (GetCursorPos(&pt)) {
                     BOOL need_relayout = FALSE;
@@ -1721,6 +2046,24 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
         if (window == g_menu && wparam == k_timer_catalog_boot) {
             KillTimer(g_menu, k_timer_catalog_boot);
             schedule_catalog_refresh_async();
+            return 0;
+        }
+        if (window == g_menu && wparam == k_timer_tray_drag_poll) {
+            if (g_tray_drag.phase == AS_TRAY_DRAG_ACTIVE) {
+                if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) {
+                    cancel_bar_tray_drag();
+                    return 0;
+                }
+                AsTrayDragGeom geom;
+                build_bar_drag_geom_live(&geom);
+                if (as_tray_drag_poll_spring_load(&g_tray_drag, GetTickCount64(), &geom)) {
+                    RECT chev = {0};
+                    as_menubar_get_chevron_screen_rect(&chev);
+                    as_tray_overflow_open_for_drag(g_instance, chev, as_menubar_tray_squeezed_count());
+                }
+            } else {
+                KillTimer(g_menu, k_timer_tray_drag_poll);
+            }
             return 0;
         }
         if (window == g_menu && wparam == k_timer_net_boot) {
@@ -1934,6 +2277,16 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
         if (window == g_menu) {
             as_tray_host_ack_changed();
             sync_tray_layout(TRUE);
+            if (g_tray_drag.phase != AS_TRAY_DRAG_IDLE &&
+                !as_tray_host_icon_by_key(g_tray_drag.drag_key)) {
+                cancel_bar_tray_drag();
+            }
+            if (as_tray_overflow_is_dragging()) {
+                const wchar_t *ov_key = as_tray_overflow_drag_key();
+                if (!ov_key || !as_tray_host_icon_by_key(ov_key)) {
+                    as_tray_overflow_cancel_drag();
+                }
+            }
             {
                 static wchar_t s_last_tray_keys[4096];
                 wchar_t cur_keys[4096];
@@ -1944,6 +2297,19 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
                 }
             }
             if (!g_menu_fullscreen) as_menubar_commit_updates();
+            if (g_tray_drag.phase == AS_TRAY_DRAG_ACTIVE) {
+                as_menubar_get_tray_drag_geom(&g_tray_drag_base_geom);
+                int squeezed = as_menubar_tray_squeezed_count();
+                int shown = as_menubar_tray_shown_count();
+                g_tray_drag.source_bar_slot = -1;
+                for (int i = 0; i < shown; i++) {
+                    const wchar_t *k = as_tray_host_key(AS_TRAY_ZONE_BAR, squeezed + i);
+                    if (k && _wcsicmp(k, g_tray_drag.drag_key) == 0) {
+                        g_tray_drag.source_bar_slot = i;
+                        break;
+                    }
+                }
+            }
             as_tray_overflow_refresh(as_menubar_tray_squeezed_count());
         }
         return 0;
@@ -1970,8 +2336,15 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
         }
         return 0;
     case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONUP:
         if (window == g_menu && !g_menu_fullscreen) {
             route_tray_mouse(window, message, lparam);
+        }
+        return 0;
+    case WM_KEYDOWN:
+        if (window == g_menu && wparam == VK_ESCAPE && g_tray_drag.phase != AS_TRAY_DRAG_IDLE) {
+            cancel_bar_tray_drag();
         }
         return 0;
     case WM_MOUSEMOVE:
@@ -1981,6 +2354,33 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             TrackMouseEvent(&tme);
             as_dock_view_move(window, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
         } else if (window == g_menu && !g_menu_fullscreen) {
+            if (g_tray_drag.phase != AS_TRAY_DRAG_IDLE) {
+                if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) {
+                    cancel_bar_tray_drag();
+                    return 0;
+                }
+                POINT spt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+                ClientToScreen(window, &spt);
+                AsTrayDragGeom geom;
+                build_bar_drag_geom_live(&geom);
+                AsTrayDragStep step;
+                as_tray_drag_move(&g_tray_drag, spt, GetTickCount64(), &geom, &step);
+                if (step.started_drag) {
+                    as_tray_host_cancel_hover();
+                    as_tray_host_cancel_pending_click();
+                    as_menubar_set_hovered(-1);
+                    SetTimer(window, k_timer_tray_drag_poll, 50, NULL);
+                }
+                if (g_tray_drag.phase == AS_TRAY_DRAG_ACTIVE) {
+                    if (step.should_spring_load) {
+                        RECT chev = {0};
+                        as_menubar_get_chevron_screen_rect(&chev);
+                        as_tray_overflow_open_for_drag(g_instance, chev, as_menubar_tray_squeezed_count());
+                    }
+                    update_tray_drag_visuals(&g_tray_drag);
+                    return 0;
+                }
+            }
             TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, window, 0 };
             TrackMouseEvent(&tme);
             POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
@@ -1996,9 +2396,11 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             as_dock_view_leave(window);
             arm_autohide_if_needed();
         } else if (window == g_menu) {
-            as_menubar_set_hovered(-1);
-            POINT none = { 0, 0 };
-            as_tray_host_zone_hover(AS_TRAY_ZONE_BAR, -1, none);
+            if (g_tray_drag.phase == AS_TRAY_DRAG_IDLE) {
+                as_menubar_set_hovered(-1);
+                POINT none = { 0, 0 };
+                as_tray_host_zone_hover(AS_TRAY_ZONE_BAR, -1, none);
+            }
         }
         return 0;
     case WM_MOUSEWHEEL:
@@ -2022,6 +2424,8 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
         if (window == g_dock && (HWND)lparam != window) {
             as_dock_view_cancel_drag(window);
             arm_autohide_if_needed();
+        } else if (window == g_menu && (HWND)lparam != window && g_tray_drag.phase != AS_TRAY_DRAG_IDLE) {
+            cancel_bar_tray_drag();
         }
         return 0;
     case WM_LBUTTONUP:
@@ -2659,6 +3063,14 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
         if (!as_dock_drop_register(g_dock, on_dock_files_dropped, on_dock_drag_over, NULL)) {
             as_log_warn("OLE RegisterDragDrop failed on Dock window");
         }
+        AsTrayOverflowCallbacks ov_cbs = {
+            cb_overflow_get_bar_geom,
+            cb_overflow_drag_update,
+            cb_overflow_drag_finish,
+            cb_overflow_alt_rclick,
+            NULL
+        };
+        as_tray_overflow_set_callbacks(&ov_cbs);
     }
 
     g_bar_notification = RegisterWindowMessageW(k_appbar_msg);
@@ -2791,7 +3203,9 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
     double last_frame_sec = as_render_qpc_seconds();
 
     while (running) {
-        BOOL animating = !g_dock_fullscreen && as_dock_view_is_animating();
+        BOOL dock_anim = !g_dock_fullscreen && as_dock_view_is_animating();
+        BOOL menu_anim = !g_menu_fullscreen && as_menubar_is_animating();
+        BOOL animating = dock_anim || menu_anim;
 
         if (!animating) {
             /* R-AC1: Idle -> block indefinitely in kernel until input, IPC, or config/StartMenu change (0% CPU) */
@@ -2854,11 +3268,16 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
             DispatchMessageW(&msg);
         }
 
-        if (running && !g_dock_fullscreen && as_dock_view_is_animating()) {
-            double now_sec = as_render_qpc_seconds();
-            double dt_sec = now_sec - last_frame_sec;
-            last_frame_sec = now_sec;
-            as_dock_view_step(dt_sec);
+        if (running) {
+            BOOL do_dock = !g_dock_fullscreen && as_dock_view_is_animating();
+            BOOL do_menu = !g_menu_fullscreen && as_menubar_is_animating();
+            if (do_dock || do_menu) {
+                double now_sec = as_render_qpc_seconds();
+                double dt_sec = now_sec - last_frame_sec;
+                last_frame_sec = now_sec;
+                if (do_dock) as_dock_view_step(dt_sec);
+                if (do_menu) as_menubar_step(dt_sec);
+            }
         }
     }
 

@@ -370,3 +370,59 @@ BOOL as_tray_layout_is_key_in_list(const wchar_t *tab_separated_keys, const wcha
     }
     return FALSE;
 }
+
+BOOL as_tray_layout_apply_drop(AsTrayLayoutItem *layout, int *layout_count, int max_items,
+    const wchar_t *drag_key, BOOL target_hidden,
+    const wchar_t *insert_before_key, const wchar_t *insert_after_key)
+{
+    if (!layout || !layout_count || max_items <= 0 || !drag_key || !drag_key[0]) return FALSE;
+    int count = *layout_count;
+    if (count <= 0) return FALSE;
+    if (count > max_items) count = max_items;
+
+    int drag_idx = find_layout_key(layout, count, drag_key);
+    if (drag_idx < 0) return FALSE;
+
+    AsTrayLayoutItem moved = layout[drag_idx];
+    BOOL old_hidden = moved.hidden ? TRUE : FALSE;
+    moved.hidden = target_hidden ? TRUE : FALSE;
+
+    /* Remove dragged item */
+    int n = count - 1;
+    if (drag_idx < n) {
+        memmove(&layout[drag_idx], &layout[drag_idx + 1],
+            (size_t)(n - drag_idx) * sizeof(AsTrayLayoutItem));
+    }
+
+    /* Locate insertion point */
+    int ins = n;
+    if (insert_before_key && insert_before_key[0]) {
+        int before_idx = find_layout_key(layout, n, insert_before_key);
+        if (before_idx >= 0) ins = before_idx;
+    } else if (insert_after_key && insert_after_key[0]) {
+        int after_idx = find_layout_key(layout, n, insert_after_key);
+        if (after_idx >= 0) ins = after_idx + 1;
+    }
+
+    if (ins < 0) ins = 0;
+    if (ins > n) ins = n;
+    if (ins < n) {
+        memmove(&layout[ins + 1], &layout[ins],
+            (size_t)(n - ins) * sizeof(AsTrayLayoutItem));
+    }
+    layout[ins] = moved;
+    *layout_count = count;
+
+    return (ins != drag_idx) || (old_hidden != moved.hidden);
+}
+
+BOOL as_tray_layout_toggle_hidden_by_key(AsTrayLayoutItem *layout, int layout_count,
+    const wchar_t *key, BOOL *out_new_hidden)
+{
+    if (!layout || layout_count <= 0 || !key || !key[0]) return FALSE;
+    int idx = find_layout_key(layout, layout_count, key);
+    if (idx < 0) return FALSE;
+    layout[idx].hidden = layout[idx].hidden ? FALSE : TRUE;
+    if (out_new_hidden) *out_new_hidden = layout[idx].hidden;
+    return TRUE;
+}

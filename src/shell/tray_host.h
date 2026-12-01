@@ -72,10 +72,19 @@ const wchar_t    *as_tray_host_key(AsTrayZone zone, int index);
 const AsBitmap   *as_tray_host_zone_bitmap(AsTrayZone zone, int index, int px);
 void as_tray_host_zone_set_rect(AsTrayZone zone, int index, RECT screen_rc);
 
-/* msg: WM_LBUTTONDOWN/UP, WM_RBUTTONDOWN/UP (double-click detected internally) */
+/* msg: WM_LBUTTONDOWN/UP, WM_RBUTTONDOWN/UP (delayed-down click synthesis on LBUTTON) */
 void as_tray_host_zone_mouse(AsTrayZone zone, int index, UINT msg, POINT screen_pt);
+void as_tray_host_zone_mouse_ex(AsTrayZone zone, int index, UINT msg, POINT screen_pt, BOOL alt_down);
 /* index -1 = pointer left the icons */
 void as_tray_host_zone_hover(AsTrayZone zone, int index, POINT screen_pt);
+/* End active hover tooltip / NIN_POPUPOPEN and suppress pending delayed click (call on drag start) */
+void as_tray_host_cancel_hover(void);
+void as_tray_host_cancel_pending_click(void);
+
+/* Lookup running icon by stable key (for drag preview & mid-drag NIM_DELETE detection) */
+BOOL as_tray_host_find_by_key(const wchar_t *key, AsTrayZone *out_zone, int *out_index);
+const AsTrayIcon *as_tray_host_icon_by_key(const wchar_t *key);
+const AsBitmap   *as_tray_host_bitmap_by_key(const wchar_t *key, int px);
 
 /* Snapshot of currently visible-eligible icons for layout merge & runtime status */
 int  as_tray_host_collect_running(AsTrayRunningInfo *out, int cap);

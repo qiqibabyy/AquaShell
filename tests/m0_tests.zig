@@ -27,6 +27,7 @@ const c = @cImport({
     @cInclude("panels/settings_panel.h");
     @cInclude("status/menu_status.h");
     @cInclude("ui/dock_drop.h");
+    @cInclude("ui/tray_drag.h");
 });
 
 fn L(comptime s: []const u8) [:0]const u16 {
@@ -1165,4 +1166,186 @@ test "config JSON round-trip preserves menuBar.trayLayout and normalizes trayNew
     try testing.expectEqual(@as(c.BOOL, 1), cfg.menu_bar.tray_layout[0].hidden);
     try testing.expect(c.as_tray_layout_is_key_in_list(L("a.exe|u:1\tweixin.exe|u:1\tb.exe|u:2"), L("WEIXIN.EXE|u:1")) != 0);
     try testing.expect(c.as_tray_layout_is_key_in_list(L("a.exe|u:1\tweixin.exe|u:1"), L("weixin.exe|u:2")) == 0);
+}
+
+test "tray delayed-down click synthesis: single, double, triple, drag suppress, and Alt suppress" {
+    var synth: c.AsTrayClickSynth = undefined;
+    c.as_tray_click_reset(&synth);
+
+    var seq: c.AsTrayClickSeq = undefined;
+    const pt = c.POINT{ .x = 1200, .y = 14 };
+
+    // 1. v4 single click -> LBUTTONDOWN, LBUTTONUP, NIN_SELECT
+    c.as_tray_click_lbutton_down(&synth, 10, 4, 0, pt, 1000);
+    c.as_tray_click_lbutton_up(&synth, 10, 4, pt, 1080, 500, 4, 4, &seq);
+    try testing.expectEqual(@as(c_int, 3), seq.count);
+    try testing.expectEqual(@as(c.BOOL, 0), seq.is_double_click);
+    try testing.expectEqual(@as(c.UINT, c.WM_LBUTTONDOWN), seq.events[0]);
+    try testing.expectEqual(@as(c.UINT, c.WM_LBUTTONUP), seq.events[1]);
+    try testing.expectEqual(@as(c.UINT, c.NIN_SELECT), seq.events[2]);
+
+    // 2. Second click within 500 ms & 4 px -> WM_LBUTTONDBLCLK, WM_LBUTTONUP (no NIN_SELECT)
+    c.as_tray_click_lbutton_down(&synth, 10, 4, 0, pt, 1200);
+    c.as_tray_click_lbutton_up(&synth, 10, 4, c.POINT{ .x = 1202, .y = 15 }, 1250, 500, 4, 4, &seq);
+    try testing.expectEqual(@as(c_int, 2), seq.count);
+    try testing.expectEqual(@as(c.BOOL, 1), seq.is_double_click);
+    try testing.expectEqual(@as(c.UINT, c.WM_LBUTTONDBLCLK), seq.events[0]);
+    try testing.expectEqual(@as(c.UINT, c.WM_LBUTTONUP), seq.events[1]);
+
+    // 3. Rapid 3rd click starts fresh single click (not another double-click)
+    c.as_tray_click_lbutton_down(&synth, 10, 4, 0, pt, 1300);
+    c.as_tray_click_lbutton_up(&synth, 10, 4, pt, 1340, 500, 4, 4, &seq);
+    try testing.expectEqual(@as(c_int, 3), seq.count);
+    try testing.expectEqual(@as(c.BOOL, 0), seq.is_double_click);
+
+    // 4. v0 single click -> LBUTTONDOWN, LBUTTONUP (no NIN_SELECT)
+    c.as_tray_click_lbutton_down(&synth, 20, 0, 0, pt, 2000);
+    c.as_tray_click_lbutton_up(&synth, 20, 0, pt, 2050, 500, 4, 4, &seq);
+    try testing.expectEqual(@as(c_int, 2), seq.count);
+    try testing.expectEqual(@as(c.UINT, c.WM_LBUTTONDOWN), seq.events[0]);
+    try testing.expectEqual(@as(c.UINT, c.WM_LBUTTONUP), seq.events[1]);
+
+    // 5. Drag suppress -> zero events on release
+    c.as_tray_click_lbutton_down(&synth, 10, 4, 0, pt, 3000);
+    c.as_tray_click_suppress(&synth);
+    c.as_tray_click_lbutton_up(&synth, 10, 4, pt, 3090, 500, 4, 4, &seq);
+    try testing.expectEqual(@as(c_int, 0), seq.count);
+
+    // 6. Alt+click -> zero events on release
+    c.as_tray_click_lbutton_down(&synth, 10, 4, 1, pt, 4000);
+    c.as_tray_click_lbutton_up(&synth, 10, 4, pt, 4060, 500, 4, 4, &seq);
+    try testing.expectEqual(@as(c_int, 0), seq.count);
+
+    // 7. Clear serial mid-press (NIM_DELETE) -> zero events
+    c.as_tray_click_lbutton_down(&synth, 30, 4, 0, pt, 5000);
+    c.as_tray_click_clear_serial(&synth, 30);
+    c.as_tray_click_lbutton_up(&synth, 30, 4, pt, 5050, 500, 4, 4, &seq);
+    try testing.expectEqual(@as(c_int, 0), seq.count);
+}
+
+test "tray drag state machine: thresholds, bar insertion, chevron spring-load, hide below, popover, and cancel" {
+    var geom: c.AsTrayDragGeom = std.mem.zeroes(c.AsTrayDragGeom);
+    geom.dpi = 96;
+    geom.bar_rect = c.RECT{ .left = 0, .top = 0, .right = 1920, .bottom = 28 };
+    geom.has_chevron = 1;
+    geom.chevron_rect = c.RECT{ .left = 1000, .top = 0, .right = 1022, .bottom = 28 };
+    geom.bar_slot_count = 4;
+    // 4 bar slots L->R: [1022..1048], [1048..1074], [1074..1100], [1100..1126]
+    geom.bar_slot_rects[0] = c.RECT{ .left = 1022, .top = 0, .right = 1048, .bottom = 28 };
+    geom.bar_slot_rects[1] = c.RECT{ .left = 1048, .top = 0, .right = 1074, .bottom = 28 };
+    geom.bar_slot_rects[2] = c.RECT{ .left = 1074, .top = 0, .right = 1100, .bottom = 28 };
+    geom.bar_slot_rects[3] = c.RECT{ .left = 1100, .top = 0, .right = 1126, .bottom = 28 };
+
+    var st: c.AsTrayDragState = undefined;
+    var step: c.AsTrayDragStep = undefined;
+    var res: c.AsTrayDragResult = undefined;
+
+    // 1. Direct drag threshold = 6 dp at 96 DPI: 5 px stays PRESSED, 6 px activates
+    c.as_tray_drag_press(&st, c.AS_TRAY_DRAG_SRC_BAR, 1, L("d.exe|u:1"), 3, -1, 0, c.POINT{ .x = 1113, .y = 14 }, 1000);
+    c.as_tray_drag_move(&st, c.POINT{ .x = 1108, .y = 14 }, 1020, &geom, &step);
+    try testing.expectEqual(@as(c.AsTrayDragPhase, c.AS_TRAY_DRAG_PRESSED), st.phase);
+    try testing.expectEqual(@as(c.BOOL, 0), step.started_drag);
+
+    c.as_tray_drag_move(&st, c.POINT{ .x = 1107, .y = 14 }, 1040, &geom, &step);
+    try testing.expectEqual(@as(c.AsTrayDragPhase, c.AS_TRAY_DRAG_ACTIVE), st.phase);
+    try testing.expectEqual(@as(c.BOOL, 1), step.started_drag);
+    try testing.expectEqual(@as(c.AsTrayDropTarget, c.AS_TRAY_DROP_BAR), st.drop_target);
+    try testing.expectEqual(@as(c_int, 3), st.bar_insert_idx);
+
+    // Move across 2 slots left -> between slot 0 (center 1035) and slot 1 (center 1061)
+    c.as_tray_drag_move(&st, c.POINT{ .x = 1050, .y = 14 }, 1080, &geom, &step);
+    try testing.expectEqual(@as(c.AsTrayDropTarget, c.AS_TRAY_DROP_BAR), st.drop_target);
+    try testing.expectEqual(@as(c_int, 1), st.bar_insert_idx);
+
+    // Move onto chevron -> AS_TRAY_DROP_CHEVRON; after 400 ms spring-loads
+    c.as_tray_drag_move(&st, c.POINT{ .x = 1010, .y = 14 }, 1200, &geom, &step);
+    try testing.expectEqual(@as(c.AsTrayDropTarget, c.AS_TRAY_DROP_CHEVRON), st.drop_target);
+    try testing.expectEqual(@as(c.BOOL, 0), c.as_tray_drag_poll_spring_load(&st, 1599, &geom));
+    try testing.expectEqual(@as(c.BOOL, 1), c.as_tray_drag_poll_spring_load(&st, 1600, &geom));
+    try testing.expectEqual(@as(c.BOOL, 0), c.as_tray_drag_poll_spring_load(&st, 1700, &geom)); // fires once
+
+    // Drag downward > 24 dp below menu bar (28 + 24 = 52) -> AS_TRAY_DROP_HIDE_BELOW
+    c.as_tray_drag_move(&st, c.POINT{ .x = 1080, .y = 53 }, 1800, &geom, &step);
+    try testing.expectEqual(@as(c.AsTrayDropTarget, c.AS_TRAY_DROP_HIDE_BELOW), st.drop_target);
+
+    // Drag into open overflow popover -> AS_TRAY_DROP_OVERFLOW
+    geom.overflow_open = 1;
+    geom.overflow_rect = c.RECT{ .left = 980, .top = 32, .right = 1080, .bottom = 82 };
+    geom.overflow_cols = 2;
+    geom.overflow_cell_count = 2;
+    geom.overflow_cell_rects[0] = c.RECT{ .left = 988, .top = 40, .right = 1022, .bottom = 74 };
+    geom.overflow_cell_rects[1] = c.RECT{ .left = 1022, .top = 40, .right = 1056, .bottom = 74 };
+    c.as_tray_drag_move(&st, c.POINT{ .x = 1015, .y = 55 }, 1900, &geom, &step);
+    try testing.expectEqual(@as(c.AsTrayDropTarget, c.AS_TRAY_DROP_OVERFLOW), st.drop_target);
+    try testing.expectEqual(@as(c_int, 1), st.overflow_insert_idx);
+
+    // Esc cancel produces committed=0, canceled=1
+    c.as_tray_drag_cancel(&st, &res);
+    try testing.expectEqual(@as(c.BOOL, 0), res.committed);
+    try testing.expectEqual(@as(c.BOOL, 1), res.canceled);
+
+    // 2. Hold >= 350 ms lowers threshold to 3 dp
+    c.as_tray_drag_press(&st, c.AS_TRAY_DRAG_SRC_BAR, 2, L("b.exe|u:1"), 1, -1, 0, c.POINT{ .x = 1060, .y = 14 }, 2000);
+    c.as_tray_drag_move(&st, c.POINT{ .x = 1063, .y = 14 }, 2100, &geom, &step);
+    try testing.expectEqual(@as(c.AsTrayDragPhase, c.AS_TRAY_DRAG_PRESSED), st.phase);
+    c.as_tray_drag_move(&st, c.POINT{ .x = 1063, .y = 14 }, 2360, &geom, &step);
+    try testing.expectEqual(@as(c.AsTrayDragPhase, c.AS_TRAY_DRAG_ACTIVE), st.phase);
+
+    // 3. Alt+drag lowers threshold to 2 dp
+    c.as_tray_drag_press(&st, c.AS_TRAY_DRAG_SRC_BAR, 3, L("a.exe|u:1"), 0, -1, 1, c.POINT{ .x = 1035, .y = 14 }, 3000);
+    c.as_tray_drag_move(&st, c.POINT{ .x = 1037, .y = 14 }, 3010, &geom, &step);
+    try testing.expectEqual(@as(c.AsTrayDragPhase, c.AS_TRAY_DRAG_ACTIVE), st.phase);
+    try testing.expectEqual(@as(c.BOOL, 1), step.started_drag);
+
+    // 4. Drag from overflow popover back onto menu bar -> AS_TRAY_DROP_BAR
+    c.as_tray_drag_press(&st, c.AS_TRAY_DRAG_SRC_OVERFLOW, 4, L("h1.exe|u:0"), -1, 0, 0, c.POINT{ .x = 1005, .y = 55 }, 4000);
+    c.as_tray_drag_move(&st, c.POINT{ .x = 1060, .y = 14 }, 4050, &geom, &step);
+    try testing.expectEqual(@as(c.AsTrayDragPhase, c.AS_TRAY_DRAG_ACTIVE), st.phase);
+    try testing.expectEqual(@as(c.AsTrayDropTarget, c.AS_TRAY_DROP_BAR), st.drop_target);
+    try testing.expectEqual(@as(c_int, 1), st.bar_insert_idx);
+    c.as_tray_drag_release(&st, &res);
+    try testing.expectEqual(@as(c.BOOL, 1), res.committed);
+    try testing.expectEqual(@as(c.AsTrayDropTarget, c.AS_TRAY_DROP_BAR), res.target);
+    try testing.expectEqual(@as(c_int, 1), res.bar_insert_idx);
+}
+
+test "tray layout apply_drop reorders, hides, unhides, and preserves non-running entries" {
+    var layout = [_]c.AsTrayLayoutItem{std.mem.zeroes(c.AsTrayLayoutItem)} ** 8;
+    var count: c_int = 5;
+
+    const keys = [_][:0]const u16{
+        L("a.exe|u:1"),
+        L("offline.exe|u:9"),
+        L("b.exe|u:1"),
+        L("h1.exe|u:0"),
+        L("c.exe|u:1"),
+    };
+    for (keys, 0..) |k, i| {
+        @memcpy(layout[i].key[0..k.len], k);
+        layout[i].hidden = if (i == 3) 1 else 0;
+    }
+
+    // 1. Move c.exe before b.exe -> [a, offline, c, b, h1]
+    try testing.expect(c.as_tray_layout_apply_drop(&layout, &count, 8, L("c.exe|u:1"), 0, L("b.exe|u:1"), null) != 0);
+    try testing.expectEqualSlices(u16, L("a.exe|u:1"), std.mem.sliceTo(&layout[0].key, 0));
+    try testing.expectEqualSlices(u16, L("offline.exe|u:9"), std.mem.sliceTo(&layout[1].key, 0));
+    try testing.expectEqualSlices(u16, L("c.exe|u:1"), std.mem.sliceTo(&layout[2].key, 0));
+    try testing.expectEqualSlices(u16, L("b.exe|u:1"), std.mem.sliceTo(&layout[3].key, 0));
+    try testing.expectEqualSlices(u16, L("h1.exe|u:0"), std.mem.sliceTo(&layout[4].key, 0));
+
+    // 2. Hide a.exe to overflow (append) -> [offline, c, b, h1, a(hidden)]
+    try testing.expect(c.as_tray_layout_apply_drop(&layout, &count, 8, L("a.exe|u:1"), 1, null, null) != 0);
+    try testing.expectEqualSlices(u16, L("a.exe|u:1"), std.mem.sliceTo(&layout[4].key, 0));
+    try testing.expectEqual(@as(c.BOOL, 1), layout[4].hidden);
+
+    // 3. Unhide h1.exe back onto bar after b.exe -> [offline, c, b, h1(visible), a(hidden)]
+    try testing.expect(c.as_tray_layout_apply_drop(&layout, &count, 8, L("h1.exe|u:0"), 0, null, L("b.exe|u:1")) != 0);
+    try testing.expectEqualSlices(u16, L("h1.exe|u:0"), std.mem.sliceTo(&layout[3].key, 0));
+    try testing.expectEqual(@as(c.BOOL, 0), layout[3].hidden);
+
+    // 4. Toggle hidden by key (case-insensitive)
+    var new_hid: c.BOOL = 0;
+    try testing.expect(c.as_tray_layout_toggle_hidden_by_key(&layout, count, L("C.EXE|U:1"), &new_hid) != 0);
+    try testing.expectEqual(@as(c.BOOL, 1), new_hid);
+    try testing.expectEqual(@as(c.BOOL, 1), layout[1].hidden);
 }

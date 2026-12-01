@@ -94,6 +94,7 @@ pub fn build(b: *std.Build) void {
             "src/ui/popup_menu.c",
             "src/ui/confirm_dialog.c",
             "src/ui/menubar_view.c",
+            "src/ui/tray_drag.c",
             "src/ui/tray_overflow.c",
         },
         .flags = c_flags,
@@ -217,6 +218,7 @@ pub fn build(b: *std.Build) void {
             "src/panels/settings_logic.c",
             "src/status/menu_status.c",
             "src/ui/dock_drop.c",
+            "src/ui/tray_drag.c",
         },
         .flags = c_flags,
     });

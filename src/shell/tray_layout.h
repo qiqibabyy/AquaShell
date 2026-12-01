@@ -60,10 +60,24 @@ int as_tray_layout_order_zones(const AsTrayLayoutItem *layout, int layout_count,
     int *out_bar_indices, int *out_bar_count,
     int *out_hidden_indices, int *out_hidden_count);
 
-/* Settings helpers */
+/* Settings & drag-drop layout helpers */
 int  as_tray_layout_move(AsMenuBarConfig *mb, int index, int delta);
 BOOL as_tray_layout_set_hidden(AsMenuBarConfig *mb, int index, BOOL hidden);
 BOOL as_tray_layout_is_key_in_list(const wchar_t *tab_separated_keys, const wchar_t *key);
+
+/* Apply a drag-drop reorder / hide / unhide directly on trayLayout while
+ * preserving non-running entries.
+ * - insert_before_key: if non-NULL/non-empty, place drag_key directly before it.
+ * - insert_after_key: if insert_before_key is NULL/not found, place directly after it.
+ * - if both are NULL/not found, append to end of layout.
+ * Returns TRUE if order or hidden flag changed. */
+BOOL as_tray_layout_apply_drop(AsTrayLayoutItem *layout, int *layout_count, int max_items,
+    const wchar_t *drag_key, BOOL target_hidden,
+    const wchar_t *insert_before_key, const wchar_t *insert_after_key);
+
+/* Toggle hidden state for a key (used by Alt+Right-click mini-menu). */
+BOOL as_tray_layout_toggle_hidden_by_key(AsTrayLayoutItem *layout, int layout_count,
+    const wchar_t *key, BOOL *out_new_hidden);
 
 #ifdef __cplusplus
 }

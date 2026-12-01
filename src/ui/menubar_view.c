@@ -3,9 +3,23 @@
 #include "../render/render.h"
 #include "../status/menu_status.h"
 #include "../shell/tray_host.h"
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
+
+typedef struct {
+    DWORD serial;
+    float cur_x;
+    float start_x;
+    float target_x;
+    float y;
+    float elapsed;
+    BOOL active;
+    BOOL valid;
+} TraySlotAnim;
+
+static const float k_tray_shift_duration_sec = 0.150f;
 
 static AsWindow *g_win;
 static AsVisual *g_bg_visual;
@@ -17,11 +31,24 @@ static AsBitmap *g_control_bmp;
 static AsVisual *g_tray_visuals[AS_BAR_TRAY_MAX_SHOWN];
 static RECT g_tray_rects[AS_BAR_TRAY_MAX_SHOWN];
 static int g_tray_slot_bar_idx[AS_BAR_TRAY_MAX_SHOWN];
+static DWORD g_tray_slot_serial[AS_BAR_TRAY_MAX_SHOWN];
+static float g_tray_slot_y[AS_BAR_TRAY_MAX_SHOWN];
 static AsVisual *g_chevron_visual;
+static AsVisual *g_drag_visual;
 static RECT g_chevron_rect;
+static RECT g_base_tray_rects_ltr[AS_BAR_TRAY_MAX_SHOWN];
+static RECT g_base_chevron_rect;
+static BOOL g_base_has_chevron;
 static int g_tray_shown;
 static int g_tray_squeezed;
 static BOOL g_tray_has_overflow;
+static BOOL g_chevron_temp_for_drag;
+static AsMenubarTrayDragVisual g_tray_drag;
+static TraySlotAnim g_tray_anims[AS_BAR_TRAY_MAX_SHOWN];
+static BOOL g_tray_animating;
+static BOOL g_animations_enabled = TRUE;
+static int g_last_anim_bar_w;
+static UINT g_last_anim_dpi;
 
 static UINT g_dpi = USER_DEFAULT_SCREEN_DPI;
 static BOOL g_dark;
@@ -85,7 +112,17 @@ static void update_hover_pill(void)
 {
     if (!g_hover_visual) return;
     RECT rc = {0};
-    if (g_hovered_slot >= 0 && g_hovered_slot < AS_BAR_COUNT) {
+    BOOL drag_chev_hl = FALSE;
+    if (g_tray_drag.active) {
+        if (g_tray_drag.drop_target == AS_TRAY_DROP_CHEVRON &&
+            (g_tray_has_overflow || g_chevron_temp_for_drag)) {
+            rc = g_chevron_rect;
+            drag_chev_hl = TRUE;
+        } else {
+            as_visual_set_visible(g_hover_visual, FALSE);
+            return;
+        }
+    } else if (g_hovered_slot >= 0 && g_hovered_slot < AS_BAR_COUNT) {
         rc = g_slot_rects[g_hovered_slot];
     } else if (g_hovered_slot == AS_BAR_TRAY_CHEVRON && g_tray_has_overflow) {
         rc = g_chevron_rect;
@@ -101,7 +138,9 @@ static void update_hover_pill(void)
         as_visual_set_visible(g_hover_visual, FALSE);
         return;
     }
-    AsColor fill = g_dark ? as_rgba(255, 255, 255, 30) : as_rgba(0, 0, 0, 20);
+    AsColor fill = drag_chev_hl
+        ? (g_dark ? as_rgba(10, 132, 255, 115) : as_rgba(0, 122, 255, 72))
+        : (g_dark ? as_rgba(255, 255, 255, 30) : as_rgba(0, 0, 0, 20));
     as_visual_render_round_rect_in_canvas(
         g_hover_visual, w, h, 0.0f, 0.0f, (float)w, (float)h,
         (float)px(5), fill, as_rgba(0, 0, 0, 0), 0.0f);
@@ -136,6 +175,11 @@ BOOL as_menubar_init(HWND hwnd)
     g_chevron_visual = as_visual_create(g_win);
     if (!g_chevron_visual) return FALSE;
     as_visual_set_visible(g_chevron_visual, FALSE);
+
+    /* Created last so the dragged icon always renders above all tray icons */
+    g_drag_visual = as_visual_create(g_win);
+    if (!g_drag_visual) return FALSE;
+    as_visual_set_visible(g_drag_visual, FALSE);
 
     return TRUE;
 }
@@ -206,21 +250,49 @@ static void hide_tray_visuals(void)
         if (!g_tray_visuals[i]) continue;
         as_visual_set_visible(g_tray_visuals[i], FALSE);
         as_visual_set_hit_box(g_tray_visuals[i], -1, (RECT){0});
+        g_tray_slot_bar_idx[i] = -1;
+        g_tray_slot_serial[i] = 0;
     }
     if (g_chevron_visual) {
         as_visual_set_visible(g_chevron_visual, FALSE);
         as_visual_set_hit_box(g_chevron_visual, -1, (RECT){0});
     }
+    if (g_drag_visual) {
+        as_visual_set_visible(g_drag_visual, FALSE);
+        as_visual_set_hit_box(g_drag_visual, -1, (RECT){0});
+    }
     memset(g_tray_rects, 0, sizeof(g_tray_rects));
-    for (int i = 0; i < AS_BAR_TRAY_MAX_SHOWN; i++) g_tray_slot_bar_idx[i] = -1;
+    memset(g_base_tray_rects_ltr, 0, sizeof(g_base_tray_rects_ltr));
     memset(&g_chevron_rect, 0, sizeof(g_chevron_rect));
+    memset(&g_base_chevron_rect, 0, sizeof(g_base_chevron_rect));
+    g_base_has_chevron = FALSE;
     g_tray_shown = 0;
     g_tray_squeezed = 0;
     g_tray_has_overflow = FALSE;
+    g_chevron_temp_for_drag = FALSE;
+}
+
+static const TraySlotAnim *find_prev_anim(const TraySlotAnim *prev, int count, DWORD serial)
+{
+    if (!serial) return NULL;
+    for (int i = 0; i < count; i++) {
+        if (prev[i].valid && prev[i].serial == serial) return &prev[i];
+    }
+    return NULL;
 }
 
 static void layout_tray_icons(int *right, int brand_w, AsColor fg, AsTextStyle label_style)
 {
+    TraySlotAnim prev_anims[AS_BAR_TRAY_MAX_SHOWN];
+    memcpy(prev_anims, g_tray_anims, sizeof(prev_anims));
+    memset(g_tray_anims, 0, sizeof(g_tray_anims));
+    g_tray_animating = FALSE;
+
+    BOOL snap_all = (!g_animations_enabled) ||
+        (g_last_anim_bar_w != g_bar_w) || (g_last_anim_dpi != g_dpi);
+    g_last_anim_bar_w = g_bar_w;
+    g_last_anim_dpi = g_dpi;
+
     hide_tray_visuals();
     int bar_count = as_tray_host_bar_count();
     int hidden_count = as_tray_host_hidden_count();
@@ -264,15 +336,91 @@ static void layout_tray_icons(int *right, int brand_w, AsColor fg, AsTextStyle l
     RECT win_rc = {0};
     GetWindowRect(as_window_hwnd(g_win), &win_rc);
 
-    *right -= px(4);
+    int base_right = *right - px(4);
+    int base_left_of_slots = base_right - shown * slot_w;
+
+    /* Compute stable base left-to-right rects (used for drag geometry & hit testing) */
+    for (int i = 0; i < shown; i++) {
+        int left = base_left_of_slots + i * slot_w;
+        g_base_tray_rects_ltr[i] = (RECT){ left, 0, left + slot_w, g_bar_h };
+    }
+    BOOL can_temp_chev = (!overflow && avail >= shown * slot_w + chev_w);
+    if (overflow || can_temp_chev) {
+        g_base_chevron_rect = (RECT){ base_left_of_slots - chev_w, 0, base_left_of_slots, g_bar_h };
+        g_base_has_chevron = TRUE;
+    }
+
+    /* Compute drag-time visual X target for each shown bar icon (L->R index i -> slot s = shown-1-i) */
+    int drag_ltr = -1;
+    if (g_tray_drag.active && g_tray_drag.from_bar && g_tray_drag.drag_key[0]) {
+        for (int i = 0; i < shown; i++) {
+            int bar_idx = squeezed + i;
+            const wchar_t *k = as_tray_host_key(AS_TRAY_ZONE_BAR, bar_idx);
+            if (k && _wcsicmp(k, g_tray_drag.drag_key) == 0) {
+                drag_ltr = i;
+                break;
+            }
+        }
+    }
+
+    int target_left_ltr[AS_BAR_TRAY_MAX_SHOWN];
+    for (int i = 0; i < shown; i++) {
+        target_left_ltr[i] = g_base_tray_rects_ltr[i].left;
+    }
+
+    if (g_tray_drag.active) {
+        if (g_tray_drag.from_bar && drag_ltr >= 0) {
+            int rem_count = shown - 1;
+            int ins = g_tray_drag.bar_insert_idx;
+            if (ins < 0) ins = 0;
+            if (ins > rem_count) ins = rem_count;
+            int r = 0;
+            for (int i = 0; i < shown; i++) {
+                if (i == drag_ltr) continue;
+                int dest_slot;
+                if (g_tray_drag.drop_target == AS_TRAY_DROP_BAR) {
+                    dest_slot = (r < ins) ? r : (r + 1);
+                } else {
+                    /* Dragged icon left the bar -> close gap, keep right edge flush */
+                    dest_slot = r + 1;
+                }
+                target_left_ltr[i] = base_left_of_slots + dest_slot * slot_w;
+                r++;
+            }
+        } else if (!g_tray_drag.from_bar && g_tray_drag.drop_target == AS_TRAY_DROP_BAR) {
+            int ins = g_tray_drag.bar_insert_idx;
+            if (ins < 0) ins = 0;
+            if (ins > shown) ins = shown;
+            for (int i = 0; i < shown; i++) {
+                if (i < ins) {
+                    target_left_ltr[i] = g_base_tray_rects_ltr[i].left - slot_w;
+                }
+            }
+        }
+    }
+
+    *right = base_right;
     /* Place visual left-to-right order [squeezed .. bar_count-1] by stepping right-to-left:
        slot 0 (rightmost) = bar_count - 1, ..., slot shown-1 (leftmost) = squeezed. */
     for (int s = 0; s < shown; s++) {
         int bar_idx = bar_count - 1 - s;
+        int ltr = shown - 1 - s;
         RECT hit = { *right - slot_w, 0, *right, g_bar_h };
         *right -= slot_w;
         g_tray_rects[s] = hit;
         g_tray_slot_bar_idx[s] = bar_idx;
+
+        const AsTrayIcon *icon_entry = as_tray_host_zone_icon(AS_TRAY_ZONE_BAR, bar_idx);
+        DWORD serial = icon_entry ? icon_entry->serial : 0;
+        g_tray_slot_serial[s] = serial;
+
+        if (g_tray_drag.active && g_tray_drag.from_bar && ltr == drag_ltr) {
+            /* Dragged icon is rendered on g_drag_visual instead */
+            as_visual_set_visible(g_tray_visuals[s], FALSE);
+            as_visual_set_hit_box(g_tray_visuals[s], -1, (RECT){0});
+            continue;
+        }
+
         const AsBitmap *bmp = as_tray_host_zone_bitmap(AS_TRAY_ZONE_BAR, bar_idx, icon_px);
         if (bmp) {
             as_visual_render_bitmap(g_tray_visuals[s], bmp, icon_px, icon_px);
@@ -280,36 +428,218 @@ static void layout_tray_icons(int *right, int brand_w, AsColor fg, AsTextStyle l
             as_visual_render_icon_and_text(g_tray_visuals[s], icon_px, g_bar_h,
                 0xE946, (float)px(14), fg, icon_px, NULL, label_style, 0, FALSE);
         }
+
+        float target_x = (float)(target_left_ltr[ltr] + (slot_w - icon_px) / 2);
         float y = bmp ? (float)((g_bar_h - icon_px) / 2) : 0.0f;
-        as_visual_set_transform(g_tray_visuals[s], (float)(hit.left + (slot_w - icon_px) / 2), y, 1.0f, 1.0f);
+        g_tray_slot_y[s] = y;
+
+        float draw_x = target_x;
+        const TraySlotAnim *prev = find_prev_anim(prev_anims, AS_BAR_TRAY_MAX_SHOWN, serial);
+        if (!snap_all && prev && fabsf(target_x - prev->cur_x) > 0.5f) {
+            if (prev->active && fabsf(prev->target_x - target_x) <= 0.5f) {
+                g_tray_anims[s] = *prev;
+                draw_x = prev->cur_x;
+                g_tray_animating = TRUE;
+            } else {
+                g_tray_anims[s].serial = serial;
+                g_tray_anims[s].cur_x = prev->cur_x;
+                g_tray_anims[s].start_x = prev->cur_x;
+                g_tray_anims[s].target_x = target_x;
+                g_tray_anims[s].y = y;
+                g_tray_anims[s].elapsed = 0.0f;
+                g_tray_anims[s].active = TRUE;
+                g_tray_anims[s].valid = TRUE;
+                draw_x = prev->cur_x;
+                g_tray_animating = TRUE;
+            }
+        } else {
+            g_tray_anims[s].serial = serial;
+            g_tray_anims[s].cur_x = target_x;
+            g_tray_anims[s].start_x = target_x;
+            g_tray_anims[s].target_x = target_x;
+            g_tray_anims[s].y = y;
+            g_tray_anims[s].elapsed = k_tray_shift_duration_sec;
+            g_tray_anims[s].active = FALSE;
+            g_tray_anims[s].valid = TRUE;
+        }
+
+        as_visual_set_opacity(g_tray_visuals[s], 1.0f);
+        as_visual_set_transform(g_tray_visuals[s], roundf(draw_x), y, 1.0f, 1.0f);
         as_visual_set_hit_box(g_tray_visuals[s], AS_BAR_TRAY_BASE + s, hit);
         as_visual_set_visible(g_tray_visuals[s], TRUE);
         RECT scr = { win_rc.left + hit.left, win_rc.top + hit.top, win_rc.left + hit.right, win_rc.top + hit.bottom };
         as_tray_host_zone_set_rect(AS_TRAY_ZONE_BAR, bar_idx, scr);
     }
 
-    if (overflow) {
-        RECT hit = { *right - chev_w, 0, *right, g_bar_h };
+    BOOL show_temp_chev = (g_tray_drag.active && g_tray_drag.from_bar && can_temp_chev);
+    int chev_shift_x = 0;
+    if (g_tray_drag.active && !g_tray_drag.from_bar && g_tray_drag.drop_target == AS_TRAY_DROP_BAR) {
+        chev_shift_x = -slot_w;
+    }
+
+    if (overflow || show_temp_chev) {
+        RECT hit = { *right - chev_w + chev_shift_x, 0, *right + chev_shift_x, g_bar_h };
+        if (hit.left < min_left) {
+            int dx = min_left - hit.left;
+            hit.left += dx;
+            hit.right += dx;
+        }
         *right -= chev_w;
         g_chevron_rect = hit;
+        g_chevron_temp_for_drag = show_temp_chev;
+        AsColor chev_fg = show_temp_chev
+            ? (g_dark ? as_rgba(238, 238, 240, 175) : as_rgba(20, 20, 22, 165))
+            : fg;
         as_visual_render_icon_and_text(g_chevron_visual, px(12), g_bar_h,
-            0xE70D, (float)px(10), fg, px(12), NULL, label_style, 0, FALSE);
+            0xE70D, (float)px(10), chev_fg, px(12), NULL, label_style, 0, FALSE);
         as_visual_set_transform(g_chevron_visual, (float)(hit.left + (chev_w - px(12)) / 2), 0.0f, 1.0f, 1.0f);
-        as_visual_set_hit_box(g_chevron_visual, AS_BAR_TRAY_CHEVRON, hit);
+        as_visual_set_hit_box(g_chevron_visual, overflow ? AS_BAR_TRAY_CHEVRON : -1, hit);
         as_visual_set_visible(g_chevron_visual, TRUE);
-        RECT scr = { win_rc.left + hit.left, win_rc.top + hit.top, win_rc.left + hit.right, win_rc.top + hit.bottom };
-        for (int i = 0; i < squeezed; i++) {
-            as_tray_host_zone_set_rect(AS_TRAY_ZONE_BAR, i, scr);
-        }
-        for (int i = 0; i < hidden_count; i++) {
-            as_tray_host_zone_set_rect(AS_TRAY_ZONE_HIDDEN, i, scr);
+        if (overflow) {
+            RECT scr = { win_rc.left + hit.left, win_rc.top + hit.top, win_rc.left + hit.right, win_rc.top + hit.bottom };
+            for (int i = 0; i < squeezed; i++) {
+                as_tray_host_zone_set_rect(AS_TRAY_ZONE_BAR, i, scr);
+            }
+            for (int i = 0; i < hidden_count; i++) {
+                as_tray_host_zone_set_rect(AS_TRAY_ZONE_HIDDEN, i, scr);
+            }
         }
     }
+
+    /* Dragged icon overlay visual: horizontal follow clamped to [chevron .. rightmost slot], opacity 0.6 */
+    if (g_tray_drag.active && g_tray_drag.show_drag_visual && g_drag_visual && g_tray_drag.drag_key[0]) {
+        const AsBitmap *dbmp = as_tray_host_bitmap_by_key(g_tray_drag.drag_key, icon_px);
+        if (dbmp) {
+            as_visual_render_bitmap(g_drag_visual, dbmp, icon_px, icon_px);
+        } else {
+            as_visual_render_icon_and_text(g_drag_visual, icon_px, g_bar_h,
+                0xE946, (float)px(14), fg, icon_px, NULL, label_style, 0, FALSE);
+        }
+        int clamp_left = (overflow || show_temp_chev) ? g_chevron_rect.left : base_left_of_slots;
+        if (!g_tray_drag.from_bar && shown == 0) clamp_left = base_right - slot_w;
+        int clamp_right = base_right - icon_px;
+        if (clamp_right < clamp_left) clamp_right = clamp_left;
+        int draw_x = g_tray_drag.pointer_client_x - icon_px / 2;
+        if (draw_x < clamp_left) draw_x = clamp_left;
+        if (draw_x > clamp_right) draw_x = clamp_right;
+        float dy = dbmp ? (float)((g_bar_h - icon_px) / 2) : 0.0f;
+        as_visual_set_opacity(g_drag_visual, 0.6f);
+        as_visual_set_transform(g_drag_visual, (float)draw_x, dy, 1.0f, 1.0f);
+        as_visual_set_visible(g_drag_visual, TRUE);
+    }
+
     *right -= px(4);
 
     g_tray_shown = shown;
     g_tray_squeezed = squeezed;
     g_tray_has_overflow = overflow;
+}
+
+void as_menubar_set_animations_enabled(BOOL enabled)
+{
+    g_animations_enabled = enabled ? TRUE : FALSE;
+}
+
+BOOL as_menubar_is_animating(void)
+{
+    return g_tray_animating;
+}
+
+void as_menubar_step(double dt_sec)
+{
+    if (!g_win || !g_tray_animating) return;
+    if (dt_sec < 0.0) dt_sec = 0.0;
+    if (dt_sec > 0.05) dt_sec = 0.05;
+
+    BOOL still_moving = FALSE;
+    for (int s = 0; s < g_tray_shown && s < AS_BAR_TRAY_MAX_SHOWN; s++) {
+        TraySlotAnim *a = &g_tray_anims[s];
+        if (!a->valid || !a->active) continue;
+        a->elapsed += (float)dt_sec;
+        float t = k_tray_shift_duration_sec > 0.0f ? (a->elapsed / k_tray_shift_duration_sec) : 1.0f;
+        if (t >= 1.0f || !g_animations_enabled) {
+            a->cur_x = a->target_x;
+            a->active = FALSE;
+        } else {
+            float e = as_anim_shell_ease(t);
+            a->cur_x = a->start_x + (a->target_x - a->start_x) * e;
+            still_moving = TRUE;
+        }
+        if (g_tray_visuals[s]) {
+            as_visual_set_transform(g_tray_visuals[s], roundf(a->cur_x), a->y, 1.0f, 1.0f);
+        }
+    }
+    g_tray_animating = still_moving;
+    as_window_commit(g_win);
+}
+
+static void rebuild_menubar_visuals(void);
+
+void as_menubar_set_tray_drag(const AsMenubarTrayDragVisual *drag)
+{
+    if (drag) {
+        g_tray_drag = *drag;
+    } else {
+        memset(&g_tray_drag, 0, sizeof(g_tray_drag));
+    }
+    rebuild_menubar_visuals();
+}
+
+void as_menubar_get_tray_drag_geom(AsTrayDragGeom *out_geom)
+{
+    if (!out_geom) return;
+    memset(out_geom, 0, sizeof(*out_geom));
+    if (!g_win) return;
+
+    HWND hwnd = as_window_hwnd(g_win);
+    RECT win_rc = {0};
+    GetWindowRect(hwnd, &win_rc);
+    out_geom->bar_rect = win_rc;
+    out_geom->dpi = g_dpi ? g_dpi : USER_DEFAULT_SCREEN_DPI;
+
+    int shown = g_tray_shown;
+    if (shown > AS_TRAY_DRAG_MAX_BAR_SLOTS) shown = AS_TRAY_DRAG_MAX_BAR_SLOTS;
+    out_geom->bar_slot_count = shown;
+    for (int i = 0; i < shown; i++) {
+        RECT r = g_base_tray_rects_ltr[i];
+        OffsetRect(&r, win_rc.left, win_rc.top);
+        out_geom->bar_slot_rects[i] = r;
+    }
+
+    out_geom->has_chevron = g_base_has_chevron;
+    if (g_base_has_chevron) {
+        RECT cr = g_base_chevron_rect;
+        OffsetRect(&cr, win_rc.left, win_rc.top);
+        out_geom->chevron_rect = cr;
+    }
+
+    if (shown > 0) {
+        out_geom->tray_band_rect.left = g_base_has_chevron
+            ? out_geom->chevron_rect.left
+            : out_geom->bar_slot_rects[0].left;
+        out_geom->tray_band_rect.top = win_rc.top;
+        out_geom->tray_band_rect.right = out_geom->bar_slot_rects[shown - 1].right;
+        out_geom->tray_band_rect.bottom = win_rc.bottom;
+    } else if (g_base_has_chevron) {
+        out_geom->tray_band_rect = out_geom->chevron_rect;
+    }
+}
+
+void as_menubar_get_chevron_screen_rect(RECT *out_rc)
+{
+    if (!out_rc) return;
+    memset(out_rc, 0, sizeof(*out_rc));
+    if (!g_win || (!g_tray_has_overflow && !g_chevron_temp_for_drag && !g_base_has_chevron)) return;
+    RECT win_rc = {0};
+    GetWindowRect(as_window_hwnd(g_win), &win_rc);
+    RECT r = (g_tray_has_overflow || g_chevron_temp_for_drag) ? g_chevron_rect : g_base_chevron_rect;
+    OffsetRect(&r, win_rc.left, win_rc.top);
+    *out_rc = r;
+}
+
+int as_menubar_tray_shown_count(void)
+{
+    return g_tray_shown;
 }
 
 int as_menubar_tray_squeezed_count(void)
@@ -323,6 +653,14 @@ int as_menubar_tray_bar_index(int hit_id)
     int slot = hit_id - AS_BAR_TRAY_BASE;
     if (slot < 0 || slot >= g_tray_shown || slot >= AS_BAR_TRAY_MAX_SHOWN) return -1;
     return g_tray_slot_bar_idx[slot];
+}
+
+int as_menubar_tray_ltr_slot(int hit_id)
+{
+    if (hit_id < AS_BAR_TRAY_BASE) return -1;
+    int slot = hit_id - AS_BAR_TRAY_BASE;
+    if (slot < 0 || slot >= g_tray_shown || slot >= AS_BAR_TRAY_MAX_SHOWN) return -1;
+    return g_tray_shown - 1 - slot;
 }
 
 BOOL as_menubar_tray_has_overflow(void)
@@ -616,8 +954,13 @@ void as_menubar_shutdown(void)
     for (int i = 0; i < AS_BAR_COUNT; i++) g_slot_visuals[i] = NULL;
     for (int i = 0; i < AS_BAR_TRAY_MAX_SHOWN; i++) g_tray_visuals[i] = NULL;
     g_chevron_visual = NULL;
+    g_drag_visual = NULL;
     g_tray_shown = 0;
     g_tray_has_overflow = FALSE;
+    g_chevron_temp_for_drag = FALSE;
+    g_tray_animating = FALSE;
+    memset(&g_tray_drag, 0, sizeof(g_tray_drag));
+    memset(g_tray_anims, 0, sizeof(g_tray_anims));
     g_hovered_slot = -1;
     g_theme_loaded = FALSE;
 }

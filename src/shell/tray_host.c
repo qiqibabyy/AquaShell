@@ -1,5 +1,6 @@
 #include "tray_host.h"
 #include "../core/log.h"
+#include "../ui/tray_drag.h"
 #include "../ui/tray_overflow.h"
 #include <shellapi.h>
 #include <stdio.h>
@@ -109,10 +110,7 @@ static DWORD g_hover_serial;
 static BOOL g_hover_popup_sent;
 static BOOL g_hover_tip_shown;
 static POINT g_hover_last_pt = { -100000, -100000 };
-static DWORD g_last_ldown_serial;
-static DWORD g_last_ldown_tick;
-static POINT g_last_ldown_pt;
-static BOOL g_suppress_next_select;
+static AsTrayClickSynth g_click_synth;
 
 /* ---------------------------------------------------------------------- */
 
@@ -237,6 +235,7 @@ static void free_entry(AsTrayIcon *e)
 static void remove_at(int i)
 {
     if (i < 0 || i >= g_icon_count) return;
+    as_tray_click_clear_serial(&g_click_synth, g_icons[i].serial);
     if (g_icons[i].serial == g_hover_serial) {
         g_hover_serial = 0;
         g_hover_popup_sent = FALSE;
@@ -585,7 +584,22 @@ static void on_hover_timer(void)
     }
 }
 
+void as_tray_host_cancel_hover(void)
+{
+    end_hover();
+}
+
+void as_tray_host_cancel_pending_click(void)
+{
+    as_tray_click_suppress(&g_click_synth);
+}
+
 void as_tray_host_zone_mouse(AsTrayZone zone, int index, UINT msg, POINT pt)
+{
+    as_tray_host_zone_mouse_ex(zone, index, msg, pt, FALSE);
+}
+
+void as_tray_host_zone_mouse_ex(AsTrayZone zone, int index, UINT msg, POINT pt, BOOL alt_down)
 {
     AsTrayIcon *e = zone_entry(zone, index);
     if (!e) return;
@@ -596,45 +610,49 @@ void as_tray_host_zone_mouse(AsTrayZone zone, int index, UINT msg, POINT pt)
     }
     if (g_tray) KillTimer(g_tray, k_timer_hover);
 
-    /* Hand foreground rights to the owner so its window / TrackPopupMenu
-       can come to the front (we just received the user's input). */
-    if (e->pid) AllowSetForegroundWindow(e->pid);
-
     switch (msg) {
-    case WM_LBUTTONDOWN: {
-        DWORD now = GetTickCount();
-        int cx = GetSystemMetrics(SM_CXDOUBLECLK);
-        int cy = GetSystemMetrics(SM_CYDOUBLECLK);
-        BOOL dbl = g_last_ldown_serial == e->serial &&
-            (now - g_last_ldown_tick) <= GetDoubleClickTime() &&
-            abs(pt.x - g_last_ldown_pt.x) <= cx && abs(pt.y - g_last_ldown_pt.y) <= cy;
-        if (dbl) {
-            send_callback(e, WM_LBUTTONDBLCLK, pt);
-            g_suppress_next_select = TRUE;
-            g_last_ldown_serial = 0;
-        } else {
-            send_callback(e, WM_LBUTTONDOWN, pt);
-            g_suppress_next_select = FALSE;
-            g_last_ldown_serial = e->serial;
-            g_last_ldown_tick = now;
-            g_last_ldown_pt = pt;
+    case WM_LBUTTONDOWN:
+        /* Delayed-down: record press only; do NOT forward until WM_LBUTTONUP without drag */
+        as_tray_click_lbutton_down(&g_click_synth, e->serial, e->version, alt_down, pt, GetTickCount64());
+        break;
+    case WM_LBUTTONUP: {
+        LARGE_INTEGER freq, t0, t1;
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&t0);
+
+        AsTrayClickSeq seq;
+        as_tray_click_lbutton_up(&g_click_synth, e->serial, e->version, pt, GetTickCount64(),
+            GetDoubleClickTime(), GetSystemMetrics(SM_CXDOUBLECLK), GetSystemMetrics(SM_CYDOUBLECLK),
+            &seq);
+        if (seq.count > 0) {
+            if (e->pid) AllowSetForegroundWindow(e->pid);
+            for (int i = 0; i < seq.count; i++) {
+                send_callback(e, seq.events[i], pt);
+            }
+            QueryPerformanceCounter(&t1);
+            double elapsed_ms = freq.QuadPart > 0
+                ? ((double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart)
+                : 0.0;
+            char exe8[96];
+            to_utf8(as_tray_exe_basename(e->exe_path), exe8, sizeof(exe8));
+            as_log_info("tray: click-synth exe=%s dbl=%d events=%d latency_ms=%.2f tick=%llu",
+                exe8, seq.is_double_click ? 1 : 0, seq.count, elapsed_ms,
+                (unsigned long long)GetTickCount64());
         }
         break;
     }
-    case WM_LBUTTONUP:
-        send_callback(e, WM_LBUTTONUP, pt);
-        if (e->version >= 3 && !g_suppress_next_select) send_callback(e, NIN_SELECT, pt);
-        g_suppress_next_select = FALSE;
-        break;
     case WM_RBUTTONDOWN:
+        if (e->pid) AllowSetForegroundWindow(e->pid);
         send_callback(e, WM_RBUTTONDOWN, pt);
         break;
     case WM_RBUTTONUP:
+        if (e->pid) AllowSetForegroundWindow(e->pid);
         send_callback(e, WM_RBUTTONUP, pt);
         if (e->version >= 3) send_callback(e, WM_CONTEXTMENU, pt);
         break;
     case WM_MBUTTONDOWN:
     case WM_MBUTTONUP:
+        if (e->pid) AllowSetForegroundWindow(e->pid);
         send_callback(e, msg, pt);
         break;
     default:
@@ -827,6 +845,7 @@ void as_tray_host_stop(void)
 {
     if (!g_tray) return;
     end_hover();
+    as_tray_click_reset(&g_click_synth);
     as_tray_overflow_close();
     as_tray_tip_hide();
     if (g_show_hook) { UnhookWinEvent(g_show_hook); g_show_hook = NULL; }
@@ -960,6 +979,44 @@ void as_tray_host_zone_set_rect(AsTrayZone zone, int index, RECT screen_rc)
 {
     AsTrayIcon *e = zone_entry(zone, index);
     if (e) e->screen_rect = screen_rc;
+}
+
+BOOL as_tray_host_find_by_key(const wchar_t *key, AsTrayZone *out_zone, int *out_index)
+{
+    if (!g_tray || !key || !key[0]) return FALSE;
+    for (int i = 0; i < g_order_bar_count; i++) {
+        int raw = g_order_bar[i];
+        if (raw >= 0 && raw < g_icon_count && _wcsicmp(g_icons[raw].key, key) == 0) {
+            if (out_zone) *out_zone = AS_TRAY_ZONE_BAR;
+            if (out_index) *out_index = i;
+            return TRUE;
+        }
+    }
+    for (int i = 0; i < g_order_hidden_count; i++) {
+        int raw = g_order_hidden[i];
+        if (raw >= 0 && raw < g_icon_count && _wcsicmp(g_icons[raw].key, key) == 0) {
+            if (out_zone) *out_zone = AS_TRAY_ZONE_HIDDEN;
+            if (out_index) *out_index = i;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+const AsTrayIcon *as_tray_host_icon_by_key(const wchar_t *key)
+{
+    AsTrayZone zone;
+    int idx;
+    if (!as_tray_host_find_by_key(key, &zone, &idx)) return NULL;
+    return zone_entry(zone, idx);
+}
+
+const AsBitmap *as_tray_host_bitmap_by_key(const wchar_t *key, int px)
+{
+    AsTrayZone zone;
+    int idx;
+    if (!as_tray_host_find_by_key(key, &zone, &idx)) return NULL;
+    return as_tray_host_zone_bitmap(zone, idx, px);
 }
 
 int as_tray_host_collect_running(AsTrayRunningInfo *out, int cap)
