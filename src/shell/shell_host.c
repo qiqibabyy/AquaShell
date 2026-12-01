@@ -114,6 +114,7 @@ static const GUID k_guid_power_saving_status =
     { 0xE00958C0, 0xC213, 0x4ACE, { 0xAC, 0x77, 0xFE, 0xCC, 0xED, 0x2E, 0xEE, 0xA5 } };
 static HPOWERNOTIFY g_power_saving_notify;
 static RECT g_menu_surface_rect;
+static RECT g_dock_surface_rect;
 
 enum {
     k_cmd_win_base = 100,
@@ -1951,6 +1952,34 @@ static void refresh_menubar_surface(BOOL force_luma)
     }
 }
 
+static int dock_reserve_dp(const AsConfig *cfg)
+{
+    AsDockMetrics m;
+    as_dock_metrics(cfg->dock.icon_size, cfg->dock.padding, cfg->dock.magnification_max_scale, &m);
+    return m.reserve;
+}
+
+static BOOL update_dock_surface(const AsConfig *cfg, RECT dock_band, BOOL force_luma)
+{
+    AsSurfaceEnv env;
+    as_surface_env_query(&env, g_dark);
+    if (!g_self_test_mode) {
+        as_surface_env_request_luma(AS_SURFACE_SLOT_DOCK, dock_band, g_dock, k_msg_surface_luma, force_luma);
+        env.backdrop_luma = as_surface_env_luma(AS_SURFACE_SLOT_DOCK);
+    }
+    g_dock_surface_rect = dock_band;
+    return as_dock_view_set_surface(&cfg->appearance.dock, &env);
+}
+
+static void refresh_dock_surface(BOOL force_luma)
+{
+    const AsConfig *cfg = as_config_store_get();
+    if (!g_dock || IsRectEmpty(&g_dock_surface_rect)) return;
+    if (update_dock_surface(cfg, g_dock_surface_rect, force_luma) && !g_dock_fullscreen) {
+        as_dock_view_commit_surface();
+    }
+}
+
 static void position_bars(void)
 {
     if (!g_menu || !g_dock) return;
@@ -1982,6 +2011,7 @@ static void position_bars(void)
         cfg->dock.magnification_enabled,
         cfg->dock.magnification_max_scale,
         cfg->dock.magnification_range,
+        cfg->dock.padding,
         cfg->dock.show_running_indicator,
         cfg->dock.auto_hide,
         cfg->dock.badges,
@@ -1989,7 +2019,7 @@ static void position_bars(void)
         cfg->dock.badge_bounce);
 
     int menu_h_px = menu_px(cfg->menu_bar.height);
-    int dock_reserve_px = dock_px(cfg->dock.icon_size + 24);
+    int dock_reserve_px = dock_px(dock_reserve_dp(cfg));
 
     RECT menu_rect = menu_desc.work;
     RECT dock_rect = as_taskbar_is_hidden() ? dock_desc.bounds : dock_desc.work;
@@ -2054,6 +2084,9 @@ static void position_bars(void)
         BOOL animate = !cfg->general.disable_animations && sys_anim;
         as_menubar_set_animations_enabled(animate);
         dock_rect = as_monitor_clamp_rect(dock_rect, dock_desc.bounds);
+        RECT dock_band = dock_rect;
+        dock_band.top = dock_band.bottom - dock_reserve_px;
+        update_dock_surface(cfg, dock_band, FALSE);
         as_dock_view_layout(g_dock, &dock_rect, g_dock_dpi, g_dark, animate);
 
         if (cfg->dock.auto_hide) {
@@ -2150,7 +2183,7 @@ static void verify_work_area(void)
         memset(&mi, 0, sizeof(mi));
         mi.cbSize = sizeof(mi);
         if (GetMonitorInfoW(g_dock_monitor, &mi) &&
-            mi.rcWork.bottom > mi.rcMonitor.bottom - dock_px(cfg->dock.icon_size + 24) + 1) {
+            mi.rcWork.bottom > mi.rcMonitor.bottom - dock_px(dock_reserve_dp(cfg)) + 1) {
             bad = TRUE;
         }
     }
@@ -2263,6 +2296,7 @@ static void apply_dock_fullscreen(BOOL fullscreen)
         position_bars();
         if (!g_self_test_mode && g_dock) {
             ShowWindow(g_dock, SW_SHOWNOACTIVATE);
+            as_dock_view_commit_surface();
         }
     }
 }
@@ -2649,21 +2683,31 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
         if (window == g_menu) {
             evaluate_fullscreen_immediate();
             if (!is_all_bars_fullscreen()) position_bars();
-            if (message == WM_SETTINGCHANGE && wparam == SPI_SETDESKWALLPAPER) refresh_menubar_surface(TRUE);
+            if (message == WM_SETTINGCHANGE && wparam == SPI_SETDESKWALLPAPER) {
+                refresh_menubar_surface(TRUE);
+                refresh_dock_surface(TRUE);
+            }
         }
         return 0;
     case WM_DWMCOLORIZATIONCOLORCHANGED:
-        if (window == g_menu) refresh_menubar_surface(FALSE);
+        if (window == g_menu) {
+            refresh_menubar_surface(FALSE);
+            refresh_dock_surface(FALSE);
+        }
         return 0;
     case k_msg_surface_luma:
         if (window == g_menu) refresh_menubar_surface(FALSE);
+        else if (window == g_dock) refresh_dock_surface(FALSE);
         return 0;
     case WM_TIMECHANGE:
     case WM_POWERBROADCAST:
         if (window == g_menu && as_menubar_refresh_clock_and_battery() && !g_menu_fullscreen) {
             as_menubar_commit_updates();
         }
-        if (window == g_menu && message == WM_POWERBROADCAST) refresh_menubar_surface(FALSE);
+        if (window == g_menu && message == WM_POWERBROADCAST) {
+            refresh_menubar_surface(FALSE);
+            refresh_dock_surface(FALSE);
+        }
         return 0;
     case WM_TIMER:
         if (window == g_menu && wparam == k_timer_menu_fs_exit) {
@@ -3737,6 +3781,17 @@ static int run_a2_surface_selftest(HINSTANCE instance)
     return rc;
 }
 
+static int run_a3_dock_surface_selftest(void)
+{
+    MONITORINFO mi = {0};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(primary_shell_monitor(), &mi)) return 180;
+    int rc = as_dock_view_surface_selftest(g_dock, &mi.rcWork);
+    refresh_dock_surface(FALSE);
+    if (!rc) as_log_info("SelfTest A3 dock surface: 6 materials, backdrop tracks plate, fallback, 32/96 icons, 2.5x, highlight");
+    return rc;
+}
+
 /* Milestone 9 SelfTest: Per-bar fullscreen, mixed DPI, unplug fallback, virtual desktop safety & compositor clock pacing */
 static int run_m9_multiscreen_fs_vdesk_selftest(void)
 {
@@ -3875,6 +3930,7 @@ static int run_selftest_assertions(HINSTANCE instance)
     int m4_rc = run_m4_dock_selftest(instance);
     if (m4_rc == 0) m4_rc = run_a1_dock_drop_selftest();
     if (m4_rc == 0) m4_rc = run_a2_surface_selftest(instance);
+    if (m4_rc == 0) m4_rc = run_a3_dock_surface_selftest();
     wchar_t startup_test_dir[AS_PATH_CAP];
     if (as_paths_has_data_override() && (!as_paths_local_dir(startup_test_dir, ARRAYSIZE(startup_test_dir), TRUE) ||
             !as_login_item_selftest(startup_test_dir) || !as_jump_list_selftest(startup_test_dir))) return 117;
@@ -4128,6 +4184,7 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
         }
         if (!g_dock_fullscreen) {
             ShowWindow(g_dock, SW_SHOWNOACTIVATE);
+            as_dock_view_commit_surface();
         }
         double startup_ms = (as_render_qpc_seconds() - boot_t0) * 1000.0;
         as_log_info("AquaShell native core ready in %.0f ms (menuBar=%d, dockIconSize=%d, autoHide=%d, menuDpi=%u, dockDpi=%u)",

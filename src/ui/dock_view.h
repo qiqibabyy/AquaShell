@@ -26,7 +26,15 @@ typedef struct {
 
 BOOL as_dock_view_init(HWND hwnd, const AsDockItem *items, int count);
 void as_dock_view_configure(int icon_size, BOOL mag_enabled, double mag_max_scale, int mag_range,
-    BOOL show_dots, BOOL auto_hide, BOOL badges, AsBadgeStyle badge_style, AsBadgeBounce badge_bounce);
+    AsDockPadding padding, BOOL show_dots, BOOL auto_hide, BOOL badges, AsBadgeStyle badge_style,
+    AsBadgeBounce badge_bounce);
+/* Material for the plate and its backdrop window (A3); returns TRUE when anything changed */
+BOOL as_dock_view_set_surface(const AsSurfaceStyle *style, const AsSurfaceEnv *env);
+void as_dock_view_get_surface(AsSurfaceResolved *out_resolved, int *out_backdrop_state);
+/* Re-applies material and backdrop placement after the Dock window was shown or restyled */
+void as_dock_view_commit_surface(void);
+/* A3 SelfTest; returns 0 on success, otherwise a 180..199 failure code */
+int as_dock_view_surface_selftest(HWND window, const RECT *work);
 void as_dock_view_set_items(const AsDockItem *items, int count);
 void as_dock_view_layout(HWND window, const RECT *work, UINT dpi, BOOL dark, BOOL animations);
 void as_dock_view_refresh_indicators(const AsDockItem *items, int count);

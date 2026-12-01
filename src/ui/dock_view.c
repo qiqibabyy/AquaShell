@@ -1,5 +1,9 @@
 #include "dock_view.h"
+#include "dock_backdrop.h"
+#include "dock_metrics.h"
+#include "surface_style.h"
 #include "../apps/icon_cache.h"
+#include "../core/log.h"
 #include "../core/paths.h"
 #include "../render/render.h"
 #include <math.h>
@@ -14,7 +18,6 @@ enum {
     k_max_leaving = 6,
     k_max_fx = 16,
     k_spacing = 8,
-    k_inset = 8,
     k_trash_gap = 13,
     k_drag_threshold_dp = 6,
     k_remove_distance_dp = 80
@@ -112,6 +115,27 @@ static int g_dot_pad_px;
 static int g_last_tray_w;
 static int g_last_tray_h;
 
+/* Dock size and material (A3) */
+static AsDockPadding g_padding = AS_DOCK_PADDING_STANDARD;
+static AsDockMetrics g_metrics = { 10, 8, 68, 12, 4, 72, 168 };
+static AsSurfaceStyle g_style;
+static AsSurfaceEnv g_env;
+static BOOL g_style_set;
+static BOOL g_composition_failed;
+static AsSurfaceResolved g_res;
+static BOOL g_plate_dirty = TRUE;
+static int g_plate_margin_x;
+static int g_plate_margin_y;
+static BOOL g_topmost_hidden;
+
+/* Liquid-glass pointer highlight */
+static AsVisual *g_spot_visual;
+static int g_spot_d;
+static float g_spot_rendered_hl = -1.0f;
+static float g_spot_x;
+static float g_spot_alpha;
+static BOOL g_spot_enabled;
+
 static float g_scale[k_max_items];
 static float g_target[k_max_items];
 static int g_hovered = -1; /* item index into g_items */
@@ -148,6 +172,35 @@ static RECT g_item_icon_rc[k_max_items];
 static int px(int n)
 {
     return as_dpi_scale(n, g_dpi);
+}
+
+static int inset_px(void)
+{
+    return px(g_metrics.inset);
+}
+
+static void refresh_metrics(void)
+{
+    as_dock_metrics(g_icon_size, g_padding, g_mag_max_scale, &g_metrics);
+}
+
+static void resolve_surface(void)
+{
+    if (!g_style_set) {
+        as_surface_style_defaults(&g_style, TRUE);
+        as_surface_env_defaults(&g_env, g_dark);
+        g_style_set = TRUE;
+    }
+    AsSurfaceEnv env = g_env;
+    env.dark_theme = g_dark;
+    if (g_composition_failed) env.composition_failed = TRUE;
+    as_surface_resolve(&g_style, &env, TRUE, g_dpi, &g_res);
+    g_spot_enabled = g_res.effective == AS_MAT_LIQUID_GLASS && g_style.cursor_highlight && g_res.highlight > 0.0f;
+}
+
+static int plate_radius_px(void)
+{
+    return (int)lroundf(g_res.corner_px);
 }
 
 static AsBitmap *load_asset_bitmap(const wchar_t *name)
@@ -218,6 +271,8 @@ static void remove_fx_at(int idx)
 static void rebake_static_surfaces(void)
 {
     if (!g_win) return;
+    resolve_surface();
+    g_plate_dirty = TRUE;
 
     int sep_h = px(g_icon_size - 8);
     if (sep_h < 12) sep_h = 12;
@@ -231,7 +286,7 @@ static void rebake_static_surfaces(void)
     int dot_d = px(4);
     if (dot_d < 3) dot_d = 3;
     g_dot_pad_px = dot_d + 2;
-    AsColor dot_col = g_dark ? as_rgba(255, 255, 255, 208) : as_rgba(0, 0, 0, 184);
+    AsColor dot_col = g_res.text_is_light ? as_rgba(255, 255, 255, 208) : as_rgba(0, 0, 0, 184);
     for (int i = 0; i < g_item_count; i++) {
         if (g_dot_visuals[i]) {
             as_visual_render_circle(g_dot_visuals[i], dot_d, dot_col);
@@ -269,7 +324,7 @@ static double gap_px(int slot)
 
 static double total_width(BOOL base)
 {
-    double width = 2.0 * (double)px(k_inset);
+    double width = 2.0 * (double)inset_px();
     for (int slot = 0; slot < g_item_count; slot++) {
         int idx = g_order[slot];
         if (g_items[idx].separator_before) width += (double)px(k_trash_gap);
@@ -283,7 +338,7 @@ static double total_width(BOOL base)
 
 static double map_base_pointer(void)
 {
-    double logical = (double)px(k_inset);
+    double logical = (double)inset_px();
     double rendered = logical;
     for (int slot = 0; slot < g_item_count; ++slot) {
         int idx = g_order[slot];
@@ -408,7 +463,7 @@ static void sync_input_region(const RECT *tray_rc, int hide_shift_px)
         };
         rgn_or_rect(rgn, hot, 0);
     } else {
-        if (tray_rc) rgn_or_round_rect(rgn, *tray_rc, px(20));
+        if (tray_rc) rgn_or_round_rect(rgn, *tray_rc, plate_radius_px());
         for (int i = 0; i < g_item_count; i++) {
             rgn_or_rect(rgn, g_item_icon_rc[i], 2);
         }
@@ -509,6 +564,128 @@ static void update_badge_visual(int idx)
     as_visual_set_visible(badge->visual, TRUE);
 }
 
+static void render_plate(int tray_w, int tray_h)
+{
+    if (!g_plate_dirty && tray_w == g_last_tray_w && tray_h == g_last_tray_h) return;
+    BOOL backdrop = g_res.accent_state != 0;
+    int shadow_pad = g_res.shadow_alpha > 0.001f ? px(30) : 0;
+    g_plate_margin_x = 2 + shadow_pad;
+    g_plate_margin_y = shadow_pad;
+    int canvas_w = (tray_w + 2 * g_plate_margin_x + 31) & ~31;
+    int canvas_h = tray_h + 2 * g_plate_margin_y;
+
+    AsPlateSpec plate;
+    memset(&plate, 0, sizeof(plate));
+    plate.radius = g_res.corner_px;
+    plate.fill = g_res.fill;
+    plate.border = g_res.border;
+    plate.border_px = 1.0f;
+    if (backdrop) {
+        /* Anti-aliased edge over the backdrop window's stair-stepped region */
+        plate.border_px = 1.5f;
+        if (plate.border.a == 0) {
+            plate.border = g_res.fill.a ? g_res.fill : g_res.accent_gradient;
+            plate.border.a = 40;
+        }
+    }
+    plate.shadow_alpha = g_res.shadow_alpha;
+    plate.shadow_blur_px = (float)px(24);
+    plate.shadow_offset_y = (float)px(6);
+    plate.noise = g_res.noise;
+    plate.highlight = g_res.highlight;
+    plate.edge = g_res.edge;
+    plate.dp = (float)g_dpi / 96.0f;
+    plate.dark = g_dark;
+    as_visual_render_plate(g_tray_visual, canvas_w, canvas_h, (float)g_plate_margin_x, (float)g_plate_margin_y,
+        (float)tray_w, (float)tray_h, &plate);
+    g_last_tray_w = tray_w;
+    g_last_tray_h = tray_h;
+    g_plate_dirty = FALSE;
+}
+
+static void sync_backdrop(RECT plate_rc)
+{
+    HWND dock = as_window_hwnd(g_win);
+    BOOL want = g_res.accent_state != 0;
+    BOOL visible = want && !g_topmost_hidden && IsWindowVisible(dock) && g_hide_t < 0.999f;
+    OffsetRect(&plate_rc, g_origin.x, g_origin.y);
+    AsBackdropSpec spec = { g_res.accent_state, g_res.accent_gradient, g_dark, AS_CORNER_DO_NOT_ROUND };
+    if (as_dock_backdrop_sync(dock, want, visible, plate_rc, plate_radius_px(), &spec)) return;
+    as_log_warn("Dock backdrop accent rejected; falling back to translucent");
+    g_composition_failed = TRUE;
+    resolve_surface();
+    g_plate_dirty = TRUE;
+    as_dock_backdrop_destroy();
+}
+
+static void layout_spot(RECT plate_rc)
+{
+    if (!g_spot_visual) return;
+    if (!g_spot_enabled || g_spot_alpha <= 0.001f || g_hide_t > 0.05f) {
+        as_visual_set_visible(g_spot_visual, FALSE);
+        return;
+    }
+    int plate_h = plate_rc.bottom - plate_rc.top;
+    int d = (int)lroundf((float)plate_h * 1.6f);
+    if (d != g_spot_d || g_spot_rendered_hl != g_res.highlight) {
+        if (!as_visual_render_specular_spot(g_spot_visual, d, g_res.highlight)) return;
+        g_spot_d = d;
+        g_spot_rendered_hl = g_res.highlight;
+    }
+    float cx = fminf(fmaxf(g_spot_x, (float)plate_rc.left), (float)plate_rc.right);
+    float sx = roundf(cx - (float)d * 0.5f);
+    float sy = roundf((float)(plate_rc.top + plate_rc.bottom) * 0.5f - (float)d * 0.5f);
+    as_visual_set_transform(g_spot_visual, sx, sy, 1.0f, 1.0f);
+    as_visual_set_clip_round(g_spot_visual, TRUE, (float)plate_rc.left - sx, (float)plate_rc.top - sy,
+        (float)plate_rc.right - sx, (float)plate_rc.bottom - sy, g_res.corner_px);
+    as_visual_set_opacity(g_spot_visual, g_spot_alpha);
+    as_visual_set_visible(g_spot_visual, TRUE);
+}
+
+static BOOL spot_wanted(void)
+{
+    return g_spot_enabled && g_hovering && !g_dragging && !g_menu_open && !g_external_drag && g_hide_t < 0.05f;
+}
+
+static BOOL spot_settled(void)
+{
+    float goal = spot_wanted() ? 1.0f : 0.0f;
+    if (fabsf(g_spot_alpha - goal) > 0.001f) return FALSE;
+    return goal == 0.0f || fabsf(g_spot_x - (float)g_pointer_x) < 0.5f;
+}
+
+static void step_spot(float dt, BOOL *inout_moving)
+{
+    if (!g_spot_enabled) {
+        g_spot_alpha = 0.0f;
+        return;
+    }
+    float target = (float)g_pointer_x;
+    float goal = spot_wanted() ? 1.0f : 0.0f;
+    if (g_spot_alpha <= 0.001f && goal > 0.0f) g_spot_x = target;
+    if (!g_animate) {
+        g_spot_x = target;
+        g_spot_alpha = goal;
+        return;
+    }
+    float diff = target - g_spot_x;
+    if (fabsf(diff) < 0.5f) {
+        g_spot_x = target;
+    } else {
+        g_spot_x += diff * (1.0f - expf(-dt / 0.04f));
+        *inout_moving = TRUE;
+    }
+    if (g_spot_alpha < goal) {
+        g_spot_alpha += dt / 0.12f;
+        if (g_spot_alpha >= goal) g_spot_alpha = goal;
+        else *inout_moving = TRUE;
+    } else if (g_spot_alpha > goal) {
+        g_spot_alpha -= dt / 0.30f;
+        if (g_spot_alpha <= goal) g_spot_alpha = goal;
+        else *inout_moving = TRUE;
+    }
+}
+
 static void commit_visual_layout(void)
 {
     if (!g_win || g_dimensions.cx <= 0 || g_dimensions.cy <= 0) return;
@@ -522,9 +699,10 @@ static void commit_visual_layout(void)
         left = candidate < 1.0 ? 1.0 : (candidate > limit ? limit : candidate);
     }
 
-    int tray_h = px(g_icon_size + 20);
-    int bottom_gap = px(4);
+    int tray_h = px(g_metrics.plate_h);
+    int bottom_gap = px(g_metrics.bottom_gap);
     float hide_shift = g_hide_t * (float)(tray_h + bottom_gap + px(8));
+    float plate_shift = roundf(hide_shift);
 
     int bottom = g_dimensions.cy - bottom_gap;
     int tray_top = bottom - tray_h;
@@ -532,23 +710,12 @@ static void commit_visual_layout(void)
     int tray_w = (int)ceil(width);
     if (tray_w < 16) tray_w = 16;
 
-    if (tray_w != g_last_tray_w || tray_h != g_last_tray_h) {
-        int canvas_w = (tray_w + 35) & ~31;
-        AsColor tray_fill = g_dark ? as_rgba(30, 30, 30, 192) : as_rgba(245, 245, 247, 199);
-        AsColor tray_border = g_dark ? as_rgba(255, 255, 255, 56) : as_rgba(0, 0, 0, 28);
-
-        as_visual_render_round_rect_in_canvas(
-            g_tray_visual,
-            canvas_w,
-            tray_h,
-            2.0f, 0.0f, (float)tray_w, (float)tray_h,
-            (float)px(20),
-            tray_fill, tray_border, 1.0f);
-        g_last_tray_w = tray_w;
-        g_last_tray_h = tray_h;
-    }
-
-    as_visual_set_transform(g_tray_visual, (float)left - 2.0f, (float)tray_top + hide_shift, 1.0f, 1.0f);
+    RECT plate_rc = { tray_left, tray_top + (int)plate_shift, tray_left + tray_w, bottom + (int)plate_shift };
+    sync_backdrop(plate_rc);
+    render_plate(tray_w, tray_h);
+    as_visual_set_transform(g_tray_visual, (float)(tray_left - g_plate_margin_x),
+        (float)(tray_top - g_plate_margin_y) + plate_shift, 1.0f, 1.0f);
+    layout_spot(plate_rc);
     if (g_hide_t > 0.5f) {
         as_visual_set_hit_box(g_tray_visual, -1, (RECT){0});
     } else {
@@ -556,8 +723,8 @@ static void commit_visual_layout(void)
             (RECT){ tray_left, tray_top, tray_left + tray_w, bottom });
     }
 
-    int icon_floor = bottom - px(12);
-    double x = left + (double)px(k_inset);
+    int icon_floor = bottom - px(g_metrics.icon_floor);
+    double x = left + (double)inset_px();
     g_pin_tray_rect = (RECT){ tray_left, tray_top, tray_left + tray_w, bottom };
     g_fixed_zone_right = (int)round(x);
     g_files_zone_left = tray_left + tray_w;
@@ -653,7 +820,7 @@ static void commit_visual_layout(void)
 
         if (g_show_dots && it->window != NULL) {
             float dot_x = icon_x - fx_x + (size_f - (float)g_dot_pad_px) * 0.5f;
-            float dot_y = (float)(bottom - px(8) - 1) + hide_shift;
+            float dot_y = (float)(bottom - px(g_metrics.icon_floor - 4) - 1) + hide_shift;
             as_visual_set_opacity(g_dot_visuals[idx], g_fade_alpha[idx]);
             as_visual_set_transform(g_dot_visuals[idx], dot_x, dot_y, 1.0f, 1.0f);
             as_visual_set_visible(g_dot_visuals[idx], TRUE);
@@ -750,6 +917,10 @@ BOOL as_dock_view_init(HWND hwnd, const AsDockItem *dock_items, int count)
 
     g_tray_visual = as_visual_create(g_win);
     if (!g_tray_visual) return FALSE;
+    /* Created right after the plate so it composites above the plate and below the icons */
+    g_spot_visual = as_visual_create(g_win);
+    if (!g_spot_visual) return FALSE;
+    as_visual_set_visible(g_spot_visual, FALSE);
 
     for (int s = 0; s < k_max_separators; s++) {
         g_sep_visuals[s] = as_visual_create(g_win);
@@ -787,19 +958,23 @@ BOOL as_dock_view_init(HWND hwnd, const AsDockItem *dock_items, int count)
 }
 
 void as_dock_view_configure(int icon_size, BOOL mag_enabled, double mag_max_scale, int mag_range,
-    BOOL show_dots, BOOL auto_hide, BOOL badges, AsBadgeStyle badge_style, AsBadgeBounce badge_bounce)
+    AsDockPadding padding, BOOL show_dots, BOOL auto_hide, BOOL badges, AsBadgeStyle badge_style,
+    AsBadgeBounce badge_bounce)
 {
-    int clamped_icon = (icon_size == 36 || icon_size == 64) ? icon_size : 48;
-    double clamped_scale = mag_max_scale < 1.4 ? 1.4 : (mag_max_scale > 2.2 ? 2.2 : mag_max_scale);
+    int clamped_icon = as_dock_icon_size_normalize(icon_size);
+    double clamped_scale = as_dock_mag_scale_normalize(mag_max_scale);
     int clamped_range = mag_range < 1 ? 1 : (mag_range > 3 ? 3 : mag_range);
+    if ((unsigned)padding > AS_DOCK_PADDING_ROOMY) padding = AS_DOCK_PADDING_STANDARD;
 
-    if (g_configured_icon_size != clamped_icon) {
+    if (g_configured_icon_size != clamped_icon || g_padding != padding) {
         g_configured_icon_size = clamped_icon;
         g_icon_size = clamped_icon;
+        g_padding = padding;
         g_theme_dirty = TRUE;
     }
     g_mag_enabled = mag_enabled;
     g_mag_max_scale = clamped_scale;
+    refresh_metrics();
     g_mag_range = clamped_range;
     g_show_dots = show_dots;
     g_show_badges = badges;
@@ -829,6 +1004,7 @@ static void build_item_bitmap_key(const AsDockItem *it, wchar_t *out_key, size_t
 static BOOL check_any_animation_active(void)
 {
     if (g_fx_count > 0) return TRUE;
+    if (g_spot_enabled && !spot_settled()) return TRUE;
     for (int i = 0; i < k_max_leaving; i++) {
         if (g_leaving[i].active) return TRUE;
     }
@@ -982,11 +1158,13 @@ void as_dock_view_layout(HWND window, const RECT *work, UINT new_dpi, BOOL new_d
     g_dpi = effective_dpi;
     g_dark = new_dark;
     g_animate = animations;
+    g_topmost_hidden = FALSE;
 
     int avail = work->right - work->left;
     int fitted_icon = g_configured_icon_size;
     while (fitted_icon > 20) {
         g_icon_size = fitted_icon;
+        refresh_metrics();
         if ((int)total_width(TRUE) <= avail - px(24)) break;
         fitted_icon -= 2;
     }
@@ -994,6 +1172,7 @@ void as_dock_view_layout(HWND window, const RECT *work, UINT new_dpi, BOOL new_d
         g_icon_size = fitted_icon;
         g_theme_dirty = TRUE;
     }
+    refresh_metrics();
     if (px(g_icon_size) * 2 != g_icon_tex_px && g_icon_tex_px != 256) {
         g_theme_dirty = TRUE;
     }
@@ -1001,13 +1180,16 @@ void as_dock_view_layout(HWND window, const RECT *work, UINT new_dpi, BOOL new_d
     int desired = (int)total_width(TRUE) + px(360);
     int width = avail < desired ? avail : desired;
     /* Room for magnified icon + 40% launch bounce + tooltip pill above */
-    int height = px(g_configured_icon_size >= 64 ? 216 : 168);
+    AsDockMetrics configured;
+    as_dock_metrics(g_configured_icon_size, g_padding, g_mag_max_scale, &configured);
+    int height = px(configured.window_h);
     g_origin = (POINT){ work->left + (avail - width) / 2, work->bottom - height };
     g_dimensions = (SIZE){ width, height };
 
     RECT place_rc = { g_origin.x, g_origin.y, g_origin.x + width, g_origin.y + height };
     as_window_place_physical(g_win, place_rc, TRUE);
     commit_visual_layout();
+    as_dock_backdrop_restack(as_window_hwnd(g_win));
 }
 
 int as_dock_view_hit(int x, int y)
@@ -1064,7 +1246,7 @@ static void zone_range(BOOL files_zone, int *out_first, int *out_count)
 static int zone_index_at_base(int client_x, BOOL files_zone)
 {
     double bw = total_width(TRUE);
-    double x = ((double)g_dimensions.cx - bw) * 0.5 + (double)px(k_inset);
+    double x = ((double)g_dimensions.cx - bw) * 0.5 + (double)inset_px();
     int zone_idx = 0;
 
     for (int slot = 0; slot < g_item_count; slot++) {
@@ -1279,8 +1461,8 @@ void as_dock_view_move(HWND window, int x, int y)
             as_dock_view_set_pin_drop_hint(as_dock_view_pin_drop_index((POINT){ x, y }, TRUE));
             return;
         }
-        int tray_h = px(g_icon_size + 20);
-        int tray_top = g_dimensions.cy - px(4) - tray_h;
+        int tray_h = px(g_metrics.plate_h);
+        int tray_top = g_dimensions.cy - px(g_metrics.bottom_gap) - tray_h;
         g_drag_removing = (y < tray_top - px(k_remove_distance_dp));
 
         if (!g_drag_removing) {
@@ -1314,8 +1496,9 @@ void as_dock_view_move(HWND window, int x, int y)
     /* Normal hover magnification (PRD A5) */
     g_hovered = as_dock_view_hit(x, y);
     g_pointer_x = (double)x;
+    if (g_spot_enabled && !g_animate) step_spot(0.0f, NULL);
 
-    double base = (double)px(k_inset);
+    double base = (double)inset_px();
     int hovered_slot = -1;
     for (int slot = 0; slot < g_item_count; slot++) {
         int idx = g_order[slot];
@@ -1342,7 +1525,7 @@ void as_dock_view_move(HWND window, int x, int y)
     double span = (double)(g_mag_range + 1);
     double half_amp = (g_mag_max_scale - 1.0) * 0.5;
 
-    base = (double)px(k_inset);
+    base = (double)inset_px();
     for (int slot = 0; slot < g_item_count; slot++) {
         int idx = g_order[slot];
         if (g_items[idx].separator_before) base += (double)px(k_trash_gap);
@@ -1462,6 +1645,7 @@ void as_dock_view_leave(HWND window)
 
     if (!g_animate) {
         for (int i = 0; i < g_item_count; i++) g_scale[i] = 1.0f;
+        step_spot(0.0f, NULL);
         g_animating = check_any_animation_active();
         commit_visual_layout();
     } else {
@@ -1794,6 +1978,9 @@ BOOL as_dock_view_step(double dt_sec)
     /* 4. Launch bounce & failure shake (PRD A6) */
     step_fx(dt, &moving);
 
+    /* 5. Liquid-glass pointer highlight: 120 ms follow, 300 ms fade-out (A3) */
+    step_spot(dt, &moving);
+
     commit_visual_layout();
     g_animating = moving;
     return moving;
@@ -1813,7 +2000,50 @@ void as_dock_view_set_topmost(BOOL topmost, BOOL hide_when_not_topmost)
     }
     if (g_win) {
         as_window_set_topmost(g_win, topmost, hide_when_not_topmost);
+        g_topmost_hidden = !topmost && hide_when_not_topmost;
+        commit_visual_layout();
+        if (topmost) as_dock_backdrop_restack(as_window_hwnd(g_win));
     }
+}
+
+BOOL as_dock_view_set_surface(const AsSurfaceStyle *style, const AsSurfaceEnv *env)
+{
+    AsSurfaceStyle s;
+    if (style) s = *style;
+    else as_surface_style_defaults(&s, TRUE);
+    as_surface_style_normalize(&s);
+    AsSurfaceEnv e;
+    if (env) e = *env;
+    else as_surface_env_defaults(&e, g_dark);
+
+    BOOL changed = !g_style_set || !as_surface_style_equal(&s, &g_style) || memcmp(&e, &g_env, sizeof(e)) != 0;
+    if (!changed) return FALSE;
+    g_style = s;
+    g_env = e;
+    g_style_set = TRUE;
+    g_composition_failed = FALSE;
+    resolve_surface();
+    g_plate_dirty = TRUE;
+    g_spot_d = 0;
+    g_theme_dirty = TRUE;
+    return TRUE;
+}
+
+void as_dock_view_get_surface(AsSurfaceResolved *out_resolved, int *out_backdrop_state)
+{
+    if (out_resolved) *out_resolved = g_res;
+    if (out_backdrop_state) {
+        RECT rc;
+        HWND bd = as_dock_backdrop_hwnd();
+        *out_backdrop_state = (bd && as_dock_backdrop_rect(&rc)) ? g_res.accent_state : 0;
+    }
+}
+
+void as_dock_view_commit_surface(void)
+{
+    if (!g_win) return;
+    commit_visual_layout();
+    as_dock_backdrop_restack(as_window_hwnd(g_win));
 }
 
 static BOOL selftest_badges(HWND window)
@@ -2000,14 +2230,171 @@ BOOL as_dock_view_selftest(HWND window, const RECT *work)
     return TRUE;
 }
 
+static BOOL selftest_backdrop_matches_plate(void)
+{
+    RECT brc;
+    if (!as_dock_backdrop_rect(&brc)) return FALSE;
+    RECT want = g_pin_tray_rect;
+    OffsetRect(&want, g_origin.x, g_origin.y);
+    return EqualRect(&brc, &want);
+}
+
+static BOOL selftest_region_equals(HWND hwnd, HRGN expected)
+{
+    HRGN cur = CreateRectRgn(0, 0, 0, 0);
+    BOOL same = cur && GetWindowRgn(hwnd, cur) != ERROR && EqualRgn(cur, expected);
+    if (cur) DeleteObject(cur);
+    return same;
+}
+
+static int selftest_first_icon_x(int probe_y)
+{
+    for (int x = 0; x < g_dimensions.cx; x += 2) {
+        if (as_dock_view_hit(x, probe_y) == 0) return x + px(g_icon_size) / 2;
+    }
+    return -1;
+}
+
+/* A3: six Dock materials, backdrop window tracks the plate, fallback, size ranges, pointer highlight */
+int as_dock_view_surface_selftest(HWND window, const RECT *work)
+{
+    static const AsMaterial k_mats[AS_MAT_COUNT] = {
+        AS_MAT_SOLID, AS_MAT_TRANSLUCENT, AS_MAT_BLUR, AS_MAT_ACRYLIC, AS_MAT_LIQUID_GLASS, AS_MAT_CLEAR
+    };
+    static const int k_states[AS_MAT_COUNT] = { 0, 0, 3, 4, 3, 0 };
+    if (!g_win || !work || g_item_count < 2) return 180;
+    HWND dock = as_window_hwnd(g_win);
+    BOOL was_visible = IsWindowVisible(dock);
+    if (!was_visible) ShowWindow(dock, SW_SHOWNOACTIVATE);
+
+    AsSurfaceStyle orig_style = g_style;
+    AsSurfaceEnv orig_env = g_env;
+    BOOL orig_style_set = g_style_set;
+    int orig_icon = g_configured_icon_size;
+    double orig_mag = g_mag_max_scale;
+    AsDockPadding orig_pad = g_padding;
+    UINT dpi = g_dpi;
+    BOOL dark = g_dark;
+    BOOL orig_anim = g_animate;
+    int rc = 0;
+
+    as_dock_view_layout(window, work, dpi, dark, FALSE);
+    HRGN base_rgn = CreateRectRgn(0, 0, 0, 0);
+    if (!base_rgn || GetWindowRgn(dock, base_rgn) == ERROR) rc = 181;
+
+    AsSurfaceEnv env;
+    as_surface_env_defaults(&env, dark);
+    for (int i = 0; i < AS_MAT_COUNT && !rc; i++) {
+        AsSurfaceStyle s;
+        as_surface_style_defaults(&s, TRUE);
+        s.material = k_mats[i];
+        as_dock_view_set_surface(&s, &env);
+        as_dock_view_commit_surface();
+        int state = -1;
+        as_dock_view_get_surface(NULL, &state);
+        BOOL fell_back = g_res.fallback_reason != NULL && g_res.accent_state == 0;
+        int expected = fell_back ? 0 : k_states[i];
+        if (g_res.effective != k_mats[i] && !fell_back) rc = 182;
+        else if (state != expected) rc = 183;
+        else if (expected != 0 && !selftest_backdrop_matches_plate()) rc = 184;
+        else if (expected == 0 && as_dock_backdrop_hwnd() != NULL) rc = 185;
+        else if (!selftest_region_equals(dock, base_rgn)) rc = 186;
+        if (rc) as_log_warn("SelfTest A3 material %d: effective=%d state=%d expected=%d",
+            i, (int)g_res.effective, state, expected);
+    }
+
+    if (!rc) {
+        AsSurfaceStyle s;
+        as_surface_style_defaults(&s, TRUE);
+        s.material = AS_MAT_ACRYLIC;
+        AsSurfaceEnv off = env;
+        off.transparency_enabled = FALSE;
+        as_dock_view_set_surface(&s, &off);
+        as_dock_view_commit_surface();
+        int state = -1;
+        as_dock_view_get_surface(NULL, &state);
+        if (g_res.effective != AS_MAT_SOLID || state != 0 || g_res.fill.a != 255 || !g_res.fallback_reason ||
+            as_dock_backdrop_hwnd() != NULL) rc = 187;
+    }
+
+    if (!rc) {
+        static const struct { int icon; double mag; AsDockPadding pad; } k_sizes[] = {
+            { 32, 1.0, AS_DOCK_PADDING_COMPACT },
+            { 96, 2.5, AS_DOCK_PADDING_ROOMY },
+        };
+        for (size_t k = 0; k < ARRAYSIZE(k_sizes) && !rc; k++) {
+            as_dock_view_configure(k_sizes[k].icon, g_mag_enabled, k_sizes[k].mag, g_mag_range, k_sizes[k].pad,
+                g_show_dots, g_auto_hide, g_show_badges, g_badge_style, g_badge_bounce);
+            as_dock_view_layout(window, work, dpi, dark, FALSE);
+            AsDockMetrics m;
+            as_dock_metrics(k_sizes[k].icon, k_sizes[k].pad, k_sizes[k].mag, &m);
+            int magnified = px(g_metrics.icon_floor) + (int)ceil(px(g_icon_size) * (k_sizes[k].mag + 0.4));
+            if (g_dimensions.cy != px(m.window_h) || g_dimensions.cy < magnified) rc = 188;
+            else if (g_pin_tray_rect.bottom - g_pin_tray_rect.top != px(g_metrics.plate_h)) rc = 189;
+            else if (selftest_first_icon_x(g_dimensions.cy - px(g_metrics.icon_floor) - px(g_icon_size) / 2) < 0) rc = 190;
+            if (rc) as_log_warn("SelfTest A3 size %d@%.1f: height=%d want=%d plate=%ld",
+                k_sizes[k].icon, k_sizes[k].mag, (int)g_dimensions.cy, px(m.window_h),
+                (long)(g_pin_tray_rect.bottom - g_pin_tray_rect.top));
+        }
+        as_dock_view_configure(orig_icon, g_mag_enabled, orig_mag, g_mag_range, orig_pad,
+            g_show_dots, g_auto_hide, g_show_badges, g_badge_style, g_badge_bounce);
+    }
+
+    if (!rc) {
+        AsSurfaceStyle s;
+        as_surface_style_defaults(&s, TRUE);
+        s.material = AS_MAT_LIQUID_GLASS;
+        s.cursor_highlight = TRUE;
+        s.highlight = 70;
+        as_dock_view_set_surface(&s, &env);
+        as_dock_view_layout(window, work, dpi, dark, TRUE);
+        int probe_y = g_dimensions.cy - px(g_metrics.icon_floor) - px(g_icon_size) / 2;
+        int x0 = selftest_first_icon_x(probe_y);
+        if (!g_spot_enabled || x0 < 0) rc = 191;
+        if (!rc) {
+            as_dock_view_move(window, x0, probe_y);
+            for (int f = 0; f < 60 && as_dock_view_is_animating(); f++) as_dock_view_step(0.016);
+            if (fabsf(g_spot_alpha - 1.0f) > 0.001f || fabsf(g_spot_x - (float)g_pointer_x) > 0.5f) rc = 192;
+        }
+        if (!rc) {
+            as_dock_view_leave(window);
+            for (int f = 0; f < 60 && as_dock_view_is_animating(); f++) as_dock_view_step(0.016);
+            if (g_spot_alpha > 0.001f || as_dock_view_is_animating()) rc = 193;
+        }
+        if (!rc) {
+            s.cursor_highlight = FALSE;
+            as_dock_view_set_surface(&s, &env);
+            as_dock_view_commit_surface();
+            if (g_spot_enabled) rc = 194;
+        }
+    }
+
+    if (base_rgn) DeleteObject(base_rgn);
+    g_style_set = FALSE;
+    as_dock_view_set_surface(orig_style_set ? &orig_style : NULL, orig_style_set ? &orig_env : NULL);
+    as_dock_view_layout(window, work, dpi, dark, orig_anim);
+    if (!was_visible) {
+        ShowWindow(dock, SW_HIDE);
+        as_dock_view_commit_surface();
+    }
+    if (rc) as_log_warn("SelfTest A3 dock surface failed rc=%d", rc);
+    return rc;
+}
+
 void as_dock_view_shutdown(void)
 {
     release_item_bitmaps();
+    as_dock_backdrop_destroy();
     if (g_win) {
         as_window_destroy(g_win);
         g_win = NULL;
     }
     g_tray_visual = NULL;
+    g_spot_visual = NULL;
+    g_spot_d = 0;
+    g_spot_alpha = 0.0f;
+    g_plate_dirty = TRUE;
+    g_topmost_hidden = FALSE;
     g_tooltip_visual = NULL;
     g_open_with_visual = NULL;
     g_open_with_size = 0;

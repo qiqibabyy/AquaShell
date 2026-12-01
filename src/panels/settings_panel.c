@@ -939,7 +939,7 @@ static void page_dock(SpState *st)
     }
     if (ui_toggle(st, L"\x653E\x5927\x6548\x679C", L"\x5173\x95ED\x540E\x4EC5\x4FDD\x7559\x8F7B\x5FAE\x7684\x60AC\x505C\x9AD8\x4EAE", &c->dock.magnification_enabled)) sp_commit(st);
     swprintf(v, ARRAYSIZE(v), L"%.1f\x00D7", c->dock.magnification_max_scale);
-    int d = ui_stepper(st, L"\x6700\x5927\x653E\x5927\x500D\x6570", NULL, v, c->dock.magnification_max_scale > 1.45, c->dock.magnification_max_scale < 2.15);
+    int d = ui_stepper(st, L"\x6700\x5927\x653E\x5927\x500D\x6570", NULL, v, c->dock.magnification_max_scale > 1.05, c->dock.magnification_max_scale < 2.45);
     if (d) {
         double nv = c->dock.magnification_max_scale + 0.1 * d;
         c->dock.magnification_max_scale = (double)((int)(nv * 10.0 + 0.5)) / 10.0;

@@ -60,6 +60,7 @@ struct AsVisual {
     IDCompositionVisual *visual;
     IDCompositionScaleTransform *scale_tx;
     IDCompositionEffectGroup *fx_group;
+    IDCompositionRectangleClip *clip;
     IDCompositionSurface *surface;
     int surf_w;
     int surf_h;
@@ -780,23 +781,23 @@ extern "C" BOOL as_window_set_acrylic(AsWindow *win, AsColor tint, BOOL dark_fra
     return as_window_set_backdrop(win, &spec);
 }
 
-extern "C" BOOL as_window_set_backdrop(AsWindow *win, const AsBackdropSpec *spec)
+extern "C" BOOL as_hwnd_set_backdrop(HWND hwnd, const AsBackdropSpec *spec)
 {
-    if (!win || !win->hwnd || !spec) return FALSE;
+    if (!hwnd || !spec) return FALSE;
 
     int dark_val = spec->dark_frame ? 1 : 0;
-    DwmSetWindowAttribute(win->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_val, sizeof(dark_val));
+    DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_val, sizeof(dark_val));
 
     if (spec->corners != AS_CORNER_DEFAULT) {
         int corner_val = (int)spec->corners;
-        DwmSetWindowAttribute(win->hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner_val, sizeof(corner_val));
+        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner_val, sizeof(corner_val));
     }
 
     DWORD border_none = DWMWA_COLOR_NONE;
-    DwmSetWindowAttribute(win->hwnd, DWMWA_BORDER_COLOR, &border_none, sizeof(border_none));
+    DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border_none, sizeof(border_none));
 
     MARGINS margins = { -1, -1, -1, -1 };
-    DwmExtendFrameIntoClientArea(win->hwnd, &margins);
+    DwmExtendFrameIntoClientArea(hwnd, &margins);
 
     int state = (spec->accent_state == 3 || spec->accent_state == 4) ? spec->accent_state : 0;
     BOOL ok = FALSE;
@@ -814,11 +815,18 @@ extern "C" BOOL as_window_set_backdrop(AsWindow *win, const AsBackdropSpec *spec
         data.Attribute = 19; /* WCA_ACCENT_POLICY */
         data.Data = &accent;
         data.SizeOfData = sizeof(accent);
-        ok = g_rc.set_wca_fn(win->hwnd, &data) != FALSE;
+        ok = g_rc.set_wca_fn(hwnd, &data) != FALSE;
     } else if (state == 0) {
         ok = TRUE;
     }
+    return ok;
+}
 
+extern "C" BOOL as_window_set_backdrop(AsWindow *win, const AsBackdropSpec *spec)
+{
+    if (!win || !win->hwnd || !spec) return FALSE;
+    BOOL ok = as_hwnd_set_backdrop(win->hwnd, spec);
+    int state = (spec->accent_state == 3 || spec->accent_state == 4) ? spec->accent_state : 0;
     win->accent_state = ok ? state : 0;
     win->acrylic_enabled = ok && state != 0;
     return ok;
@@ -964,7 +972,9 @@ extern "C" void as_visual_destroy(AsWindow *win, AsVisual *visual)
         visual->visual->SetContent(nullptr);
         visual->visual->SetTransform((IDCompositionTransform *)nullptr);
         visual->visual->SetEffect(nullptr);
+        visual->visual->SetClip((IDCompositionClip *)nullptr);
     }
+    safe_release(visual->clip);
     safe_release(visual->surface);
     safe_release(visual->fx_group);
     safe_release(visual->scale_tx);
@@ -1056,6 +1066,36 @@ extern "C" void as_visual_set_visible(AsVisual *visual, BOOL visible)
         }
     }
     (void)rebuild_root_z_order;
+}
+
+extern "C" void as_visual_set_clip_round(AsVisual *visual, BOOL enabled, float left, float top,
+    float right, float bottom, float radius)
+{
+    if (!visual || !visual->visual || !g_rc.dcomp_device) return;
+    if (!enabled) {
+        if (visual->clip) {
+            visual->visual->SetClip((IDCompositionClip *)nullptr);
+            safe_release(visual->clip);
+        }
+        return;
+    }
+    if (!visual->clip) {
+        if (FAILED(g_rc.dcomp_device->CreateRectangleClip(&visual->clip)) || !visual->clip) return;
+        visual->visual->SetClip(visual->clip);
+    }
+    float r = radius > 0.0f ? radius : 0.0f;
+    visual->clip->SetLeft(left);
+    visual->clip->SetTop(top);
+    visual->clip->SetRight(right);
+    visual->clip->SetBottom(bottom);
+    visual->clip->SetTopLeftRadiusX(r);
+    visual->clip->SetTopLeftRadiusY(r);
+    visual->clip->SetTopRightRadiusX(r);
+    visual->clip->SetTopRightRadiusY(r);
+    visual->clip->SetBottomLeftRadiusX(r);
+    visual->clip->SetBottomLeftRadiusY(r);
+    visual->clip->SetBottomRightRadiusX(r);
+    visual->clip->SetBottomRightRadiusY(r);
 }
 
 extern "C" void as_visual_set_hit_box(AsVisual *visual, int hit_tag, RECT client_hit_rc)
@@ -1482,6 +1522,33 @@ extern "C" BOOL as_visual_render_plate(AsVisual *visual, int canvas_w, int canva
             }
             pen->Release();
         }
+    }
+    return end_surface_draw(visual, dc);
+}
+
+extern "C" BOOL as_visual_render_specular_spot(AsVisual *visual, int diameter_px, float intensity)
+{
+    if (diameter_px <= 0 || !g_rc.d2d_context) return FALSE;
+    float k = intensity < 0.0f ? 0.0f : (intensity > 1.0f ? 1.0f : intensity);
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, diameter_px, diameter_px);
+    if (!dc) return FALSE;
+    float r = (float)diameter_px * 0.5f;
+    D2D1_GRADIENT_STOP stops[3] = {
+        { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.18f * k) },
+        { 0.45f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.07f * k) },
+        { 1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f) }
+    };
+    ID2D1RenderTarget *rt = dc;
+    ID2D1GradientStopCollection *coll = nullptr;
+    ID2D1RadialGradientBrush *brush = nullptr;
+    if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 3, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &coll)) && coll) {
+        D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES rp = D2D1::RadialGradientBrushProperties(
+            D2D1::Point2F(r, r), D2D1::Point2F(0.0f, 0.0f), r, r);
+        if (SUCCEEDED(rt->CreateRadialGradientBrush(&rp, nullptr, coll, &brush)) && brush) {
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(r, r), r, r), brush);
+            brush->Release();
+        }
+        coll->Release();
     }
     return end_surface_draw(visual, dc);
 }

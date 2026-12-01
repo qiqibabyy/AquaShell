@@ -3,6 +3,7 @@
 
 #include "../native/win32_common.h"
 #include "../ui/surface_style.h"
+#include "../ui/dock_metrics.h"
 
 enum {
     AS_CONFIG_SCHEMA_VERSION = 1,
@@ -81,6 +82,7 @@ typedef struct {
     BOOL magnification_enabled;
     double magnification_max_scale;
     int magnification_range;
+    AsDockPadding padding;
     BOOL auto_hide;
     char position[16];
     AsMonitorMode monitor;

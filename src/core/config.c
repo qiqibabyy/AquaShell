@@ -67,6 +67,7 @@ void as_config_init_defaults(AsConfig *cfg)
     copy_ascii(cfg->appearance.accent_color, sizeof(cfg->appearance.accent_color), "system");
 
     cfg->dock.icon_size = 48;
+    cfg->dock.padding = AS_DOCK_PADDING_STANDARD;
     cfg->dock.magnification_enabled = TRUE;
     cfg->dock.magnification_max_scale = 1.8;
     cfg->dock.magnification_range = 2;
@@ -188,8 +189,7 @@ static void normalize_appearance(AsAppearanceConfig *a)
         as_surface_style_normalize(&p->menu_bar);
         as_surface_style_normalize(&p->dock);
         if (!p->id[0]) snprintf(p->id, sizeof(p->id), "u-%d", i + 1);
-        if (p->dock_icon_size < 32) p->dock_icon_size = 32;
-        if (p->dock_icon_size > 96) p->dock_icon_size = 96;
+        p->dock_icon_size = as_dock_icon_size_normalize(p->dock_icon_size);
         if (!isfinite(p->dock_magnification_max_scale) || p->dock_magnification_max_scale < 1.0) {
             p->dock_magnification_max_scale = 1.0;
         } else if (p->dock_magnification_max_scale > 2.5) {
@@ -220,14 +220,9 @@ void as_config_normalize(AsConfig *cfg)
 
     normalize_appearance(&cfg->appearance);
 
-    if (cfg->dock.icon_size != 36 && cfg->dock.icon_size != 48 && cfg->dock.icon_size != 64) {
-        cfg->dock.icon_size = 48;
-    }
-    if (!isfinite(cfg->dock.magnification_max_scale) || cfg->dock.magnification_max_scale < 1.4) {
-        cfg->dock.magnification_max_scale = 1.4;
-    } else if (cfg->dock.magnification_max_scale > 2.2) {
-        cfg->dock.magnification_max_scale = 2.2;
-    }
+    cfg->dock.icon_size = as_dock_icon_size_normalize(cfg->dock.icon_size);
+    cfg->dock.magnification_max_scale = as_dock_mag_scale_normalize(cfg->dock.magnification_max_scale);
+    if ((unsigned)cfg->dock.padding > AS_DOCK_PADDING_ROOMY) cfg->dock.padding = AS_DOCK_PADDING_STANDARD;
     if (cfg->dock.magnification_range < 1) cfg->dock.magnification_range = 1;
     if (cfg->dock.magnification_range > 3) cfg->dock.magnification_range = 3;
 
@@ -839,6 +834,11 @@ static BOOL parse_dock_field(const char *key, JsonReader *r, void *ctx)
     if (ascii_icmp(key, "magnificationEnabled") == 0) return jr_parse_bool(r, &d->magnification_enabled);
     if (ascii_icmp(key, "magnificationMaxScale") == 0) return jr_parse_number(r, &d->magnification_max_scale);
     if (ascii_icmp(key, "magnificationRange") == 0) return jr_parse_int_field(r, &d->magnification_range);
+    if (ascii_icmp(key, "padding") == 0) {
+        if (!jr_parse_string_or_null_utf8(r, buf, sizeof(buf))) return FALSE;
+        d->padding = as_dock_padding_from_name(buf);
+        return TRUE;
+    }
     if (ascii_icmp(key, "autoHide") == 0) return jr_parse_bool(r, &d->auto_hide);
     if (ascii_icmp(key, "jumpLists") == 0) return jr_parse_bool(r, &d->jump_lists);
     if (ascii_icmp(key, "jumpListMaxPerCategory") == 0) return jr_parse_int_field(r, &d->jump_list_max_per_category);
@@ -1443,6 +1443,7 @@ size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t o
     jw_fmt(&w, "    \"magnificationEnabled\": %s,\r\n", cfg->dock.magnification_enabled ? "true" : "false");
     jw_fmt(&w, "    \"magnificationMaxScale\": %.2f,\r\n", cfg->dock.magnification_max_scale);
     jw_fmt(&w, "    \"magnificationRange\": %d,\r\n", cfg->dock.magnification_range);
+    jw_fmt(&w, "    \"padding\": \"%s\",\r\n", as_dock_padding_name(cfg->dock.padding));
     jw_fmt(&w, "    \"autoHide\": %s,\r\n", cfg->dock.auto_hide ? "true" : "false");
     jw_cstr(&w, "    \"position\": "); jw_escaped_utf8(&w, cfg->dock.position); jw_cstr(&w, ",\r\n");
     jw_cstr(&w, "    \"monitor\": "); jw_escaped_utf8(&w, monitor_to_str(cfg->dock.monitor)); jw_cstr(&w, ",\r\n");

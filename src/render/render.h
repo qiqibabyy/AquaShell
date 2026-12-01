@@ -100,6 +100,8 @@ void as_window_place_physical(AsWindow *win, RECT physical_rc, BOOL topmost);
 void as_window_set_topmost(AsWindow *win, BOOL topmost, BOOL hide_when_not_topmost);
 BOOL as_window_set_acrylic(AsWindow *win, AsColor tint, BOOL dark_frame, AsCornerPreference corners);
 BOOL as_window_set_backdrop(AsWindow *win, const AsBackdropSpec *spec);
+/* Same accent/DWM setup for a plain HWND without a composition target (Dock backdrop window) */
+BOOL as_hwnd_set_backdrop(HWND hwnd, const AsBackdropSpec *spec);
 BOOL as_window_has_acrylic(const AsWindow *win);
 int as_window_backdrop_state(const AsWindow *win);
 void as_window_set_root_transform(AsWindow *win, float opacity, float scale, float center_x, float center_y);
@@ -113,6 +115,9 @@ void as_visual_set_transform(AsVisual *visual, float x, float y, float scale_x, 
 void as_visual_set_opacity(AsVisual *visual, float alpha);
 void as_visual_set_visible(AsVisual *visual, BOOL visible);
 void as_visual_set_hit_box(AsVisual *visual, int hit_tag, RECT client_hit_rc);
+/* Rounded clip in the visual's own coordinate space (offset applies to the clip too) */
+void as_visual_set_clip_round(AsVisual *visual, BOOL enabled, float left, float top,
+    float right, float bottom, float radius);
 
 /* Retained surface painting operations (only invoked when visual content changes) */
 BOOL as_visual_measure_text(const wchar_t *text, AsTextStyle style, float max_w, float max_h, SIZE *out_px);
@@ -125,6 +130,8 @@ BOOL as_visual_render_circle(AsVisual *visual, int diameter_px, AsColor fill);
 /* Material plate at (x, y, w, h) on a canvas_w x canvas_h surface; the shadow is drawn in the margin */
 BOOL as_visual_render_plate(AsVisual *visual, int canvas_w, int canvas_h,
     float x, float y, float w, float h, const AsPlateSpec *spec);
+/* Liquid-glass pointer highlight: radial white falloff, moved only via transform/opacity */
+BOOL as_visual_render_specular_spot(AsVisual *visual, int diameter_px, float intensity);
 BOOL as_visual_render_bitmap(AsVisual *visual, const AsBitmap *bmp, int target_w, int target_h);
 BOOL as_visual_render_text(AsVisual *visual, int w, int h, const wchar_t *text, AsTextStyle style);
 /* shadow.a == 0: none; otherwise the text is first drawn 1 px lower in the shadow colour */

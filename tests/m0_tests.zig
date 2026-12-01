@@ -29,6 +29,7 @@ const c = @cImport({
     @cInclude("panels/settings_panel.h");
     @cInclude("status/menu_status.h");
     @cInclude("ui/dock_drop.h");
+    @cInclude("ui/dock_metrics.h");
     @cInclude("ui/surface_style.h");
     @cInclude("ui/tray_drag.h");
     @cInclude("objbase.h");
@@ -224,8 +225,8 @@ test "config.json parser supports comments, trailing commas, clamping, and prese
     try testing.expectEqual(@as(c_uint, c.AS_THEME_DARK), cfg.general.theme);
     try testing.expect(cfg.general.start_on_boot != 0);
     try testing.expect(cfg.general.disable_animations != 0);
-    try testing.expectEqual(@as(c_int, 48), cfg.dock.icon_size);
-    try testing.expectEqual(@as(f64, 2.2), cfg.dock.magnification_max_scale);
+    try testing.expectEqual(@as(c_int, 96), cfg.dock.icon_size);
+    try testing.expectEqual(@as(f64, 2.5), cfg.dock.magnification_max_scale);
     try testing.expectEqual(@as(c_int, 1), cfg.dock.magnification_range);
     try testing.expect(cfg.dock.auto_hide != 0);
     try testing.expectEqual(@as(c_uint, c.AS_MONITOR_CURSOR), cfg.dock.monitor);
@@ -2291,4 +2292,94 @@ test "config appearance parses, clamps, and round-trips" {
     try testing.expect(std.mem.indexOf(u8, out[0..written], "\"appearance\"") != null);
     try testing.expect(std.mem.indexOf(u8, out[0..written], "\"extra") == null);
     try testing.expect(c.as_surface_style_equal(&cfg.appearance.dock, &reparsed.appearance.dock) != 0);
+}
+
+test "A3 dock size ranges normalize to 32..96 even and 1.0..2.5" {
+    try testing.expectEqual(@as(c_int, 34), c.as_dock_icon_size_normalize(33));
+    try testing.expectEqual(@as(c_int, 32), c.as_dock_icon_size_normalize(20));
+    try testing.expectEqual(@as(c_int, 96), c.as_dock_icon_size_normalize(120));
+    try testing.expectEqual(@as(c_int, 48), c.as_dock_icon_size_normalize(48));
+    try testing.expectEqual(@as(f64, 1.8), c.as_dock_mag_scale_normalize(std.math.nan(f64)));
+    try testing.expectEqual(@as(f64, 1.0), c.as_dock_mag_scale_normalize(0.5));
+    try testing.expectEqual(@as(f64, 2.5), c.as_dock_mag_scale_normalize(3.0));
+    try testing.expectEqual(@as(f64, 2.2), c.as_dock_mag_scale_normalize(2.2));
+}
+
+test "A3 dock metrics: standard padding reproduces the legacy layout" {
+    var m: c.AsDockMetrics = undefined;
+    c.as_dock_metrics(48, c.AS_DOCK_PADDING_STANDARD, 1.8, &m);
+    try testing.expectEqual(@as(c_int, 8), m.inset);
+    try testing.expectEqual(@as(c_int, 68), m.plate_h);
+    try testing.expectEqual(@as(c_int, 12), m.icon_floor);
+    try testing.expectEqual(@as(c_int, 4), m.bottom_gap);
+    try testing.expectEqual(@as(c_int, 72), m.reserve);
+    try testing.expectEqual(@as(c_int, 168), m.window_h);
+    c.as_dock_metrics(64, c.AS_DOCK_PADDING_STANDARD, 1.8, &m);
+    try testing.expectEqual(@as(c_int, 84), m.plate_h);
+    try testing.expectEqual(@as(c_int, 88), m.reserve);
+    try testing.expectEqual(@as(c_int, 216), m.window_h);
+    // 4 + 12 + ceil(64 * 2.6) + 40 outgrows the legacy 216
+    c.as_dock_metrics(64, c.AS_DOCK_PADDING_STANDARD, 2.2, &m);
+    try testing.expectEqual(@as(c_int, 223), m.window_h);
+    c.as_dock_metrics(36, c.AS_DOCK_PADDING_STANDARD, 1.8, &m);
+    try testing.expectEqual(@as(c_int, 60), m.reserve);
+}
+
+test "A3 dock metrics: compact, roomy and 96 px at 2.5x" {
+    var m: c.AsDockMetrics = undefined;
+    c.as_dock_metrics(32, c.AS_DOCK_PADDING_COMPACT, 1.0, &m);
+    try testing.expectEqual(@as(c_int, 6), m.pad);
+    try testing.expectEqual(@as(c_int, 4), m.inset);
+    try testing.expectEqual(@as(c_int, 44), m.plate_h);
+    try testing.expectEqual(@as(c_int, 8), m.icon_floor);
+    try testing.expectEqual(@as(c_int, 48), m.reserve);
+    try testing.expectEqual(@as(c_int, 168), m.window_h);
+    c.as_dock_metrics(96, c.AS_DOCK_PADDING_ROOMY, 2.5, &m);
+    try testing.expectEqual(@as(c_int, 14), m.pad);
+    try testing.expectEqual(@as(c_int, 124), m.plate_h);
+    try testing.expectEqual(@as(c_int, 128), m.reserve);
+    // 4 gap + 16 floor + ceil(96 * 2.9) + 40 tooltip
+    try testing.expectEqual(@as(c_int, 339), m.window_h);
+    c.as_dock_metrics(200, @as(c.AsDockPadding, 9), 99.0, &m);
+    try testing.expectEqual(@as(c_int, 10), m.pad);
+    try testing.expectEqual(@as(c_int, 116), m.plate_h);
+}
+
+test "A3 dock padding names parse case-insensitively and round-trip through config" {
+    try testing.expectEqual(@as(c_uint, c.AS_DOCK_PADDING_ROOMY), c.as_dock_padding_from_name("Roomy"));
+    try testing.expectEqual(@as(c_uint, c.AS_DOCK_PADDING_COMPACT), c.as_dock_padding_from_name("compact"));
+    try testing.expectEqual(@as(c_uint, c.AS_DOCK_PADDING_STANDARD), c.as_dock_padding_from_name("huge"));
+    try testing.expectEqual(@as(c_uint, c.AS_DOCK_PADDING_STANDARD), c.as_dock_padding_from_name(null));
+    try testing.expectEqualStrings("roomy", std.mem.sliceTo(c.as_dock_padding_name(c.AS_DOCK_PADDING_ROOMY), 0));
+
+    const alloc = testing.allocator;
+    const cfg = try alloc.create(c.AsConfig);
+    defer alloc.destroy(cfg);
+    const reparsed = try alloc.create(c.AsConfig);
+    defer alloc.destroy(reparsed);
+    c.as_config_init_defaults(cfg);
+    try testing.expectEqual(@as(c_uint, c.AS_DOCK_PADDING_STANDARD), cfg.dock.padding);
+
+    const sample =
+        \\{ "dock": { "iconSize": 33, "magnificationMaxScale": 1.0, "padding": "ROOMY" } }
+    ;
+    try testing.expect(c.as_config_parse_json(sample.ptr, sample.len, cfg) != 0);
+    try testing.expectEqual(@as(c_int, 34), cfg.dock.icon_size);
+    try testing.expectEqual(@as(f64, 1.0), cfg.dock.magnification_max_scale);
+    try testing.expectEqual(@as(c_uint, c.AS_DOCK_PADDING_ROOMY), cfg.dock.padding);
+
+    const needed = c.as_config_serialize_json(cfg, null, 0);
+    const out = try alloc.alloc(u8, needed + 16);
+    defer alloc.free(out);
+    const written = c.as_config_serialize_json(cfg, out.ptr, out.len);
+    try testing.expect(std.mem.indexOf(u8, out[0..written], "\"padding\": \"roomy\"") != null);
+    try testing.expect(c.as_config_parse_json(out.ptr, written, reparsed) != 0);
+    try testing.expectEqual(@as(c_uint, c.AS_DOCK_PADDING_ROOMY), reparsed.dock.padding);
+    try testing.expectEqual(@as(c_int, 34), reparsed.dock.icon_size);
+
+    const bogus =
+        \\{ "dock": { "padding": "huge" } }
+    ;
+    try testing.expect(c.as_config_parse_json(bogus.ptr, bogus.len, reparsed) != 0);
+    try testing.expectEqual(@as(c_uint, c.AS_DOCK_PADDING_STANDARD), reparsed.dock.padding);
 }
