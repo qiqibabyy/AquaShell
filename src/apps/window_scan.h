@@ -3,6 +3,7 @@
 
 #include "../native/win32_common.h"
 #include "../core/config.h"
+#include "attention.h"
 
 enum {
     AS_MAX_DOCK_ITEMS = 64,
@@ -37,6 +38,9 @@ typedef struct {
     BOOL is_trash;
     BOOL trash_full;
     BOOL separator_before;
+    int badge_count;       /* > 0: number to show; 0: none */
+    BOOL badge_dot;        /* attention without a number */
+    UINT badge_gen;        /* attention generation the badge was computed from */
 } AsDockItem;
 
 typedef enum {
@@ -74,6 +78,16 @@ typedef struct {
 } AsFrontAppInfo;
 
 AsDockChange as_apps_refresh_dock_items(const AsDockItem **out_items, int *out_count);
+/* Recompute only the attention badges of the current items (no window scan) */
+AsDockChange as_apps_refresh_badges(const AsDockItem **out_items, int *out_count);
+void as_apps_dock_item_identity(const AsDockItem *item, AsAppIdentity *out);
+
+/* App identity for attention signals */
+BOOL as_apps_identity_for_window(HWND hwnd, AsAppIdentity *out);
+/* AUMID of a tray icon owner (window property, then packaged process); uncached */
+void as_apps_tray_owner_aumid(HWND owner, DWORD pid, wchar_t *out, size_t cap);
+/* TRUE for a visible, user-facing top-level window (not a hidden tray owner / menu host) */
+BOOL as_apps_is_user_window(HWND hwnd);
 BOOL as_apps_refresh_active_name(wchar_t *buf, size_t cap);
 void as_apps_get_front_app_info(AsFrontAppInfo *out);
 void as_apps_minimize_all_tracked(void);

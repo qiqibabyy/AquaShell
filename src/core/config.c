@@ -71,6 +71,20 @@ void as_config_init_defaults(AsConfig *cfg)
     cfg->dock.show_recycle_bin = TRUE;
     cfg->dock.show_unpinned_running_apps = TRUE;
     cfg->dock.click_minimizes_if_frontmost = FALSE;
+    cfg->dock.badge_source_tray = TRUE;
+    cfg->dock.badge_source_flash = TRUE;
+    cfg->dock.badge_source_overlay = TRUE;
+    cfg->dock.badge_source_title = TRUE;
+    {
+        static const wchar_t *k_title_apps[] = {
+            L"msedge.exe", L"chrome.exe", L"outlook.exe", L"teams.exe", L"thunderbird.exe"
+        };
+        cfg->dock.badge_title_app_count = (int)ARRAYSIZE(k_title_apps);
+        for (int i = 0; i < (int)ARRAYSIZE(k_title_apps); i++) {
+            lstrcpynW(cfg->dock.badge_title_apps[i], k_title_apps[i], ARRAYSIZE(cfg->dock.badge_title_apps[i]));
+        }
+    }
+    cfg->dock.badge_alias_count = 0;
 
     cfg->dock.pinned_count = 3;
     lstrcpynW(cfg->dock.pinned[0].id, L"app.launchpad", ARRAYSIZE(cfg->dock.pinned[0].id));
@@ -711,6 +725,30 @@ static BOOL parse_pinned_array(JsonReader *r, AsDockConfig *dock)
     return FALSE;
 }
 
+static BOOL parse_wide_string_array(JsonReader *r, wchar_t *items, size_t stride_wchars, int max_items, int *out_count);
+
+static BOOL parse_badge_sources_field(const char *key, JsonReader *r, void *ctx)
+{
+    AsDockConfig *d = (AsDockConfig *)ctx;
+    if (ascii_icmp(key, "tray") == 0) return jr_parse_bool(r, &d->badge_source_tray);
+    if (ascii_icmp(key, "flash") == 0) return jr_parse_bool(r, &d->badge_source_flash);
+    if (ascii_icmp(key, "overlay") == 0) return jr_parse_bool(r, &d->badge_source_overlay);
+    if (ascii_icmp(key, "title") == 0) return jr_parse_bool(r, &d->badge_source_title);
+    return jr_skip_value(r);
+}
+
+static BOOL parse_badge_alias_field(const char *key, JsonReader *r, void *ctx)
+{
+    AsDockConfig *d = (AsDockConfig *)ctx;
+    wchar_t to[64] = {0};
+    if (!jr_parse_string_or_null_wide(r, to, ARRAYSIZE(to))) return FALSE;
+    if (!key[0] || !to[0] || d->badge_alias_count >= AS_MAX_BADGE_ALIASES) return TRUE;
+    int i = d->badge_alias_count++;
+    copy_wide_from_utf8(d->badge_alias_from[i], ARRAYSIZE(d->badge_alias_from[i]), key);
+    lstrcpynW(d->badge_alias_to[i], to, ARRAYSIZE(d->badge_alias_to[i]));
+    return TRUE;
+}
+
 static BOOL parse_dock_field(const char *key, JsonReader *r, void *ctx)
 {
     AsDockConfig *d = (AsDockConfig *)ctx;
@@ -731,6 +769,15 @@ static BOOL parse_dock_field(const char *key, JsonReader *r, void *ctx)
     if (ascii_icmp(key, "showUnpinnedRunningApps") == 0) return jr_parse_bool(r, &d->show_unpinned_running_apps);
     if (ascii_icmp(key, "clickMinimizesIfFrontmost") == 0) return jr_parse_bool(r, &d->click_minimizes_if_frontmost);
     if (ascii_icmp(key, "pinned") == 0) return parse_pinned_array(r, d);
+    if (ascii_icmp(key, "badgeSources") == 0) return jr_parse_object(r, parse_badge_sources_field, d);
+    if (ascii_icmp(key, "badgeTitleApps") == 0) {
+        return parse_wide_string_array(r, &d->badge_title_apps[0][0], ARRAYSIZE(d->badge_title_apps[0]),
+            AS_MAX_BADGE_TITLE_APPS, &d->badge_title_app_count);
+    }
+    if (ascii_icmp(key, "badgeAliases") == 0) {
+        d->badge_alias_count = 0;
+        return jr_parse_object(r, parse_badge_alias_field, d);
+    }
     return jr_skip_value(r);
 }
 
@@ -894,6 +941,10 @@ static BOOL parse_menubar_field(const char *key, JsonReader *r, void *ctx)
     if (ascii_icmp(key, "trayLayout") == 0) return parse_tray_layout_array(r, m);
     if (ascii_icmp(key, "trayNewIconPlacement") == 0) {
         return jr_parse_string_or_null_utf8(r, m->tray_new_icon_placement, sizeof(m->tray_new_icon_placement));
+    }
+    if (ascii_icmp(key, "trayAttentionIgnore") == 0) {
+        return parse_wide_string_array(r, &m->tray_attention_ignore[0][0], ARRAYSIZE(m->tray_attention_ignore[0]),
+            AS_MAX_TRAY_ATTENTION_IGNORE, &m->tray_attention_ignore_count);
     }
     if (ascii_icmp(key, "items") == 0) return parse_ascii_string_array(r, m->items, AS_MAX_MENUBAR_ITEMS, &m->item_count);
     return jr_skip_value(r);
@@ -1142,6 +1193,23 @@ size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t o
     jw_fmt(&w, "    \"showRecycleBin\": %s,\r\n", cfg->dock.show_recycle_bin ? "true" : "false");
     jw_fmt(&w, "    \"showUnpinnedRunningApps\": %s,\r\n", cfg->dock.show_unpinned_running_apps ? "true" : "false");
     jw_fmt(&w, "    \"clickMinimizesIfFrontmost\": %s,\r\n", cfg->dock.click_minimizes_if_frontmost ? "true" : "false");
+    jw_fmt(&w, "    \"badgeSources\": { \"tray\": %s, \"flash\": %s, \"overlay\": %s, \"title\": %s },\r\n",
+        cfg->dock.badge_source_tray ? "true" : "false", cfg->dock.badge_source_flash ? "true" : "false",
+        cfg->dock.badge_source_overlay ? "true" : "false", cfg->dock.badge_source_title ? "true" : "false");
+    jw_cstr(&w, "    \"badgeTitleApps\": [");
+    for (int i = 0; i < cfg->dock.badge_title_app_count; i++) {
+        if (i > 0) jw_cstr(&w, ", ");
+        jw_escaped_wide(&w, cfg->dock.badge_title_apps[i]);
+    }
+    jw_cstr(&w, "],\r\n");
+    jw_cstr(&w, "    \"badgeAliases\": {");
+    for (int i = 0; i < cfg->dock.badge_alias_count; i++) {
+        jw_cstr(&w, i == 0 ? " " : ", ");
+        jw_escaped_wide(&w, cfg->dock.badge_alias_from[i]);
+        jw_cstr(&w, ": ");
+        jw_escaped_wide(&w, cfg->dock.badge_alias_to[i]);
+    }
+    jw_cstr(&w, cfg->dock.badge_alias_count > 0 ? " },\r\n" : "},\r\n");
     jw_cstr(&w, "    \"pinned\": [");
     for (int i = 0; i < cfg->dock.pinned_count; i++) {
         const AsPinnedApp *p = &cfg->dock.pinned[i];
@@ -1168,6 +1236,12 @@ size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t o
     jw_fmt(&w, "    \"showSeconds\": %s,\r\n", cfg->menu_bar.show_seconds ? "true" : "false");
     jw_fmt(&w, "    \"trayIcons\": %s,\r\n", cfg->menu_bar.tray_icons ? "true" : "false");
     jw_cstr(&w, "    \"trayNewIconPlacement\": "); jw_escaped_utf8(&w, cfg->menu_bar.tray_new_icon_placement); jw_cstr(&w, ",\r\n");
+    jw_cstr(&w, "    \"trayAttentionIgnore\": [");
+    for (int i = 0; i < cfg->menu_bar.tray_attention_ignore_count; i++) {
+        if (i > 0) jw_cstr(&w, ", ");
+        jw_escaped_wide(&w, cfg->menu_bar.tray_attention_ignore[i]);
+    }
+    jw_cstr(&w, "],\r\n");
     jw_cstr(&w, "    \"trayLayout\": [");
     for (int i = 0; i < cfg->menu_bar.tray_layout_count; i++) {
         const AsTrayLayoutItem *t = &cfg->menu_bar.tray_layout[i];

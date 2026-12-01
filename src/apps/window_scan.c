@@ -117,6 +117,19 @@ static int g_prev_win_count[AS_MAX_DOCK_ITEMS];
 static BOOL g_prev_other_desk[AS_MAX_DOCK_ITEMS];
 static int g_item_count = 0;
 static BOOL g_prev_trash_full = FALSE;
+static int g_prev_badge_count[AS_MAX_DOCK_ITEMS];
+static BOOL g_prev_badge_dot[AS_MAX_DOCK_ITEMS];
+
+static void ensure_proc_aumid_fn(void)
+{
+    static BOOL s_tried;
+    if (g_get_proc_aumid || s_tried) return;
+    s_tried = TRUE;
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (k32) {
+        g_get_proc_aumid = (PFN_GetApplicationUserModelId)(void *)GetProcAddress(k32, "GetApplicationUserModelId");
+    }
+}
 
 BOOL as_apps_should_keep_cloaked_window(DWORD cloaked_flags, BOOL has_desktop_id,
     BOOL is_empty_guid, BOOL on_current_desktop)
@@ -194,10 +207,7 @@ BOOL as_apps_tracker_init(HWND notify_hwnd, UINT msg_windows_dirty, UINT msg_for
     g_msg_windows_dirty = msg_windows_dirty;
     g_msg_foreground_dirty = msg_foreground_dirty;
 
-    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-    if (k32) {
-        g_get_proc_aumid = (PFN_GetApplicationUserModelId)(void *)GetProcAddress(k32, "GetApplicationUserModelId");
-    }
+    ensure_proc_aumid_fn();
 
     if (!g_vdm) {
         CoCreateInstance(&k_clsid_vdm, NULL, CLSCTX_INPROC_SERVER, &k_iid_vdm, (void **)&g_vdm);
@@ -260,6 +270,7 @@ static BOOL CALLBACK find_core_window_cb(HWND child, LPARAM lparam)
 
 static const ProcCacheEntry *lookup_or_add_proc_info(DWORD pid)
 {
+    ensure_proc_aumid_fn();
     for (int i = 0; i < g_proc_cache_count; i++) {
         if (g_proc_cache[i].pid == pid) {
             g_proc_cache[i].alive = TRUE;
@@ -774,6 +785,50 @@ void as_apps_invalidate_pin_cache(void)
     g_pin_match_cache_count = 0;
 }
 
+void as_apps_dock_item_identity(const AsDockItem *item, AsAppIdentity *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!item) return;
+    if (item->aumid && item->aumid[0]) lstrcpynW(out->aumid, item->aumid, ARRAYSIZE(out->aumid));
+    if (item->exe_path && item->exe_path[0]) lstrcpynW(out->exe_path, item->exe_path, ARRAYSIZE(out->exe_path));
+}
+
+static BOOL compute_badges(int count)
+{
+    BOOL changed = FALSE;
+    UINT gen = as_attention_generation();
+    for (int i = 0; i < count && i < AS_MAX_DOCK_ITEMS; i++) {
+        AsDockItem *it = &g_items[i];
+        int badge = 0;
+        BOOL dot = FALSE;
+        if (!it->is_internal && !it->is_trash) {
+            AsAppIdentity id;
+            as_apps_dock_item_identity(it, &id);
+            AsAttentionState st;
+            if ((id.aumid[0] || id.exe_path[0]) && as_attention_get_for_identity(&id, &st)) {
+                if (st.count > 0) badge = st.count;
+                else dot = TRUE;
+            }
+        }
+        it->badge_count = badge;
+        it->badge_dot = dot;
+        it->badge_gen = gen;
+        if (badge != g_prev_badge_count[i] || dot != g_prev_badge_dot[i]) changed = TRUE;
+        g_prev_badge_count[i] = badge;
+        g_prev_badge_dot[i] = dot;
+    }
+    return changed;
+}
+
+AsDockChange as_apps_refresh_badges(const AsDockItem **out_items, int *out_count)
+{
+    BOOL changed = compute_badges(g_item_count);
+    if (out_items) *out_items = g_items;
+    if (out_count) *out_count = g_item_count;
+    return changed ? AS_DOCK_INDICATORS_CHANGED : AS_DOCK_UNCHANGED;
+}
+
 AsDockChange as_apps_refresh_dock_items(const AsDockItem **out_items, int *out_count)
 {
     refresh_tracked_windows();
@@ -1086,7 +1141,7 @@ AsDockChange as_apps_refresh_dock_items(const AsDockItem **out_items, int *out_c
 
     /* Determine whether layout (item keys/order/trash icon) or running indicators changed */
     BOOL layout_changed = (next_count != g_item_count) || (trash_full != g_prev_trash_full);
-    BOOL indicators_changed = FALSE;
+    BOOL indicators_changed = compute_badges(next_count);
 
     for (int i = 0; i < next_count; i++) {
         if (!layout_changed && _wcsicmp(new_keys[i], g_prev_keys[i]) != 0) {
@@ -1242,6 +1297,73 @@ void as_apps_get_front_app_info(AsFrontAppInfo *out)
             out->sibling_windows[out->sibling_count++] = w;
         }
     }
+}
+
+BOOL as_apps_identity_for_window(HWND hwnd, AsAppIdentity *out)
+{
+    if (!out) return FALSE;
+    memset(out, 0, sizeof(*out));
+    if (!hwnd || !IsWindow(hwnd)) return FALSE;
+    HWND root = GetAncestor(hwnd, GA_ROOTOWNER);
+    if (!root) root = hwnd;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(root, &pid);
+    if (!pid || pid == GetCurrentProcessId()) return FALSE;
+
+    DWORD app_pid = pid;
+    wchar_t cls[96] = {0};
+    GetClassNameW(root, cls, ARRAYSIZE(cls));
+    if (wcscmp(cls, L"ApplicationFrameWindow") == 0) {
+        CoreWindowSearch search = { pid, 0 };
+        EnumChildWindows(root, find_core_window_cb, (LPARAM)&search);
+        if (search.core_pid != 0) app_pid = search.core_pid;
+    }
+
+    const ProcCacheEntry *pc = lookup_or_add_proc_info(app_pid);
+    const wchar_t *wnd_aumid = lookup_window_aumid(root);
+    const wchar_t *aumid = wnd_aumid ? wnd_aumid : ((pc && pc->aumid[0]) ? pc->aumid : NULL);
+    if (aumid) lstrcpynW(out->aumid, aumid, ARRAYSIZE(out->aumid));
+    if (pc && pc->exe_path[0]) lstrcpynW(out->exe_path, pc->exe_path, ARRAYSIZE(out->exe_path));
+    out->pid = app_pid;
+    return TRUE;
+}
+
+void as_apps_tray_owner_aumid(HWND owner, DWORD pid, wchar_t *out, size_t cap)
+{
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (owner && IsWindow(owner)) {
+        IPropertyStore *store = NULL;
+        if (SUCCEEDED(SHGetPropertyStoreForWindow(owner, &IID_IPropertyStore, (void **)&store)) && store) {
+            PROPVARIANT pv;
+            PropVariantInit(&pv);
+            if (SUCCEEDED(store->lpVtbl->GetValue(store, &k_pkey_aumid, &pv))) {
+                if (pv.vt == VT_LPWSTR && pv.pwszVal && pv.pwszVal[0]) lstrcpynW(out, pv.pwszVal, (int)cap);
+                PropVariantClear(&pv);
+            }
+            store->lpVtbl->Release(store);
+        }
+    }
+    if (out[0] || !pid) return;
+    ensure_proc_aumid_fn();
+    if (!g_get_proc_aumid) return;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) return;
+    UINT32 len = (UINT32)cap;
+    if (g_get_proc_aumid(proc, &len, out) != ERROR_SUCCESS) out[0] = 0;
+    CloseHandle(proc);
+}
+
+BOOL as_apps_is_user_window(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) return FALSE;
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ((ex & WS_EX_TOOLWINDOW) && !(ex & WS_EX_APPWINDOW)) return FALSE;
+    wchar_t cls[96] = {0};
+    if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) <= 0) return FALSE;
+    if (wcscmp(cls, L"#32768") == 0 || is_ignored_window_class(cls)) return FALSE;
+    return TRUE;
 }
 
 void as_apps_minimize_all_tracked(void)

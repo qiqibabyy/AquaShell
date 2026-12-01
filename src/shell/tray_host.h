@@ -40,6 +40,9 @@ typedef struct {
     wchar_t tip[128];
     wchar_t exe_path[AS_PATH_CAP];
     wchar_t key[160];      /* stable tray key: lower(exe)|g:{GUID} or |u:uid */
+    wchar_t aumid[160];    /* owner window / packaged-process AUMID, may be empty */
+    UINT32 icon_hash;      /* content hash of the current icon (attention blink detection) */
+    BOOL icon_blank;
     RECT screen_rect;      /* last on-screen placement (menu bar / overflow) */
     AsBitmap *bmp;
     int bmp_px;

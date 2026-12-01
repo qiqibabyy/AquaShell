@@ -31,6 +31,8 @@
 #include "../ui/menubar_view.h"
 #include "../ui/tray_overflow.h"
 #include "tray_host.h"
+#include "taskband_relay.h"
+#include "../apps/attention.h"
 #include <windowsx.h>
 #include <psapi.h>
 #include <shlobj.h>
@@ -67,6 +69,8 @@ enum {
     k_timer_boot_trim = 16,
     k_timer_taskbar_suppress = 17,
     k_timer_tray_drag_poll = 18,
+    k_timer_attention = 19,
+    k_attention_tick_ms = 250,
     k_fullscreen_exit_delay_ms = 300,
     k_config_debounce_ms = 750,
     k_config_reload_settle_ms = 150,
@@ -85,7 +89,8 @@ enum {
     k_msg_file_index_done = WM_APP + 9,
     /* WM_APP + 10 is AS_MSG_SHELL_EXEC_CMD; WM_APP + 13..17 are Settings -> Core (settings_panel.h) */
     k_msg_repair_done = WM_APP + 18,
-    k_msg_tray_changed = WM_APP + 19
+    k_msg_tray_changed = WM_APP + 19,
+    k_msg_attention_changed = WM_APP + 20
 };
 
 enum {
@@ -137,6 +142,12 @@ static HINSTANCE g_instance;
 static HWND g_menu;
 static HWND g_dock;
 static HWINEVENTHOOK g_location_hook;
+static UINT g_shellhook_msg;
+static BOOL g_shellhook_registered;
+static BOOL g_attention_posted;
+static BOOL g_attention_timer_on;
+static UINT g_attention_seen_gen;
+static void configure_attention(void);
 static BOOL g_window_debounce_armed;
 static HANDLE g_config_watch_handle = INVALID_HANDLE_VALUE;
 static UINT g_bar_notification;
@@ -1711,6 +1722,7 @@ static void apply_reloaded_config(void)
         }
     }
 
+    configure_attention();
     sync_tray_host();
 
     if (!is_all_bars_fullscreen()) {
@@ -1861,6 +1873,190 @@ static void sync_dock_windows_now(void)
     check_bounces_after_refresh();
 }
 
+/* ---- New-message attention (shared by the tray and the Dock) ---- */
+
+static void configure_attention(void)
+{
+    const AsConfig *cfg = as_config_store_get();
+    UINT mask = 0;
+    if (cfg->dock.badge_source_tray) mask |= AS_ATT_SRC_TRAY;
+    if (cfg->dock.badge_source_flash) mask |= AS_ATT_SRC_FLASH;
+    if (cfg->dock.badge_source_overlay) mask |= AS_ATT_SRC_OVERLAY;
+    if (cfg->dock.badge_source_title) mask |= AS_ATT_SRC_TITLE;
+    as_attention_configure(mask, cfg->dock.badge_alias_from, cfg->dock.badge_alias_to, cfg->dock.badge_alias_count,
+        cfg->menu_bar.tray_attention_ignore, cfg->menu_bar.tray_attention_ignore_count);
+}
+
+static void post_attention_changed(void)
+{
+    if (!g_menu || g_attention_posted) return;
+    g_attention_posted = PostMessageW(g_menu, k_msg_attention_changed, 0, 0);
+}
+
+static void ensure_attention_timer(void)
+{
+    if (!g_menu) return;
+    BOOL need = as_attention_needs_tick(GetTickCount64());
+    if (need && !g_attention_timer_on) {
+        g_attention_timer_on = SetTimer(g_menu, k_timer_attention, k_attention_tick_ms, NULL) != 0;
+    } else if (!need && g_attention_timer_on) {
+        KillTimer(g_menu, k_timer_attention);
+        g_attention_timer_on = FALSE;
+    }
+}
+
+static void exe_basename_utf8(const wchar_t *path, char *out, int cap)
+{
+    const wchar_t *base = path ? path : L"";
+    for (const wchar_t *p = base; *p; p++) {
+        if (*p == L'\\' || *p == L'/') base = p + 1;
+    }
+    out[0] = 0;
+    WideCharToMultiByte(CP_UTF8, 0, base, -1, out, cap, NULL, NULL);
+    out[cap - 1] = 0;
+}
+
+/* Log once per app when a signal has no Dock icon to show on (helps badgeAliases) */
+static void log_unmatched_attention(void)
+{
+    static wchar_t s_logged[16][64];
+    static int s_logged_count;
+    AsAttentionEntryInfo entries[32];
+    int n = as_attention_snapshot(entries, ARRAYSIZE(entries));
+    if (n > (int)ARRAYSIZE(entries)) n = (int)ARRAYSIZE(entries);
+    for (int i = 0; i < n; i++) {
+        BOOL matched = FALSE;
+        for (int k = 0; k < g_item_count && !matched; k++) {
+            if (g_items[k].is_internal || g_items[k].is_trash) continue;
+            AsAppIdentity item_id;
+            as_apps_dock_item_identity(&g_items[k], &item_id);
+            matched = (entries[i].source == AS_ATT_SRC_TRAY)
+                ? as_attention_match(&entries[i].id, &item_id)
+                : as_attention_match_strict(&entries[i].id, &item_id);
+        }
+        if (matched) continue;
+        const wchar_t *base = wcsrchr(entries[i].id.exe_path, L'\\');
+        base = base ? base + 1 : entries[i].id.exe_path;
+        BOOL already = FALSE;
+        for (int k = 0; k < s_logged_count; k++) if (_wcsicmp(s_logged[k], base) == 0) { already = TRUE; break; }
+        if (already) continue;
+        if (s_logged_count < (int)ARRAYSIZE(s_logged)) lstrcpynW(s_logged[s_logged_count++], base, 64);
+        char exe8[96];
+        exe_basename_utf8(entries[i].id.exe_path, exe8, sizeof(exe8));
+        as_log_info("attention: no dock match for %s", exe8[0] ? exe8 : "-");
+    }
+}
+
+static void on_attention_changed(void)
+{
+    g_attention_posted = FALSE;
+    ensure_attention_timer();
+    UINT gen = as_attention_generation();
+    if (gen == g_attention_seen_gen) return;
+    g_attention_seen_gen = gen;
+    if (g_dock_fullscreen || as_dock_view_is_dragging()) return;
+    AsDockChange change = as_apps_refresh_badges(&g_items, &g_item_count);
+    if (change == AS_DOCK_INDICATORS_CHANGED) {
+        as_dock_view_refresh_indicators(g_items, g_item_count);
+        for (int i = 0; i < g_item_count; i++) {
+            if (g_items[i].badge_count <= 0 && !g_items[i].badge_dot) continue;
+            char exe8[96];
+            exe_basename_utf8(g_items[i].exe_path, exe8, sizeof(exe8));
+            as_log_info("attention: dock badge [%d] exe=%s count=%d dot=%d", i, exe8[0] ? exe8 : "-",
+                g_items[i].badge_count, g_items[i].badge_dot ? 1 : 0);
+        }
+    }
+    log_unmatched_attention();
+}
+
+static void attention_check_foreground(void)
+{
+    HWND fg = GetForegroundWindow();
+    if (!fg) return;
+    HWND root = GetAncestor(fg, GA_ROOTOWNER);
+    if (!root) root = fg;
+    /* A tray click that only pops a menu activates a hidden owner window: not "opened" */
+    if (!as_apps_is_user_window(root)) return;
+    AsAppIdentity id;
+    if (!as_apps_identity_for_window(root, &id)) return;
+    if (as_attention_on_foreground(&id, GetTickCount64())) post_attention_changed();
+}
+
+static BOOL title_badges_enabled_for(const AsAppIdentity *id)
+{
+    const AsConfig *cfg = as_config_store_get();
+    if (!cfg->dock.badge_source_title || !id->exe_path[0]) return FALSE;
+    const wchar_t *base = wcsrchr(id->exe_path, L'\\');
+    base = base ? base + 1 : id->exe_path;
+    for (int i = 0; i < cfg->dock.badge_title_app_count; i++) {
+        if (_wcsicmp(base, cfg->dock.badge_title_apps[i]) == 0) return TRUE;
+    }
+    return FALSE;
+}
+
+static void attention_check_title(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd) || GetAncestor(hwnd, GA_ROOT) != hwnd) return;
+    AsAppIdentity id;
+    if (!as_apps_identity_for_window(hwnd, &id) || !title_badges_enabled_for(&id)) return;
+    wchar_t title[256];
+    title[0] = 0;
+    GetWindowTextW(hwnd, title, ARRAYSIZE(title));
+    if (as_attention_on_title(hwnd, &id, title, GetTickCount64())) post_attention_changed();
+}
+
+#ifndef HSHELL_RUDEAPPACTIVATED
+#define HSHELL_RUDEAPPACTIVATED 0x8004
+#endif
+#ifndef HSHELL_FLASH
+#define HSHELL_FLASH 0x8006
+#endif
+
+static void on_shell_hook(WPARAM code, HWND hwnd)
+{
+    switch (code) {
+    case HSHELL_FLASH: {
+        if (!hwnd || !IsWindow(hwnd)) break;
+        HWND root = GetAncestor(hwnd, GA_ROOTOWNER);
+        if (!root) root = hwnd;
+        HWND fg = GetForegroundWindow();
+        HWND fg_root = fg ? GetAncestor(fg, GA_ROOTOWNER) : NULL;
+        if (fg == hwnd || fg == root || fg_root == root) break;
+        AsAppIdentity id;
+        if (!as_apps_identity_for_window(root, &id)) break;
+        if (as_attention_on_flash(root, &id, GetTickCount64())) post_attention_changed();
+        break;
+    }
+    case HSHELL_WINDOWACTIVATED:
+    case HSHELL_RUDEAPPACTIVATED:
+        attention_check_foreground();
+        break;
+    case HSHELL_WINDOWDESTROYED:
+        if (as_attention_on_window_destroyed(hwnd)) post_attention_changed();
+        break;
+    case HSHELL_WINDOWCREATED:
+    case HSHELL_REDRAW:
+        attention_check_title(hwnd);
+        break;
+    default:
+        break;
+    }
+}
+
+static void on_taskband_overlay(HWND app, BOOL icon_present)
+{
+    AsAppIdentity id;
+    if (!as_apps_identity_for_window(app, &id)) return;
+    if (as_attention_on_overlay(app, &id, icon_present, GetTickCount64())) post_attention_changed();
+}
+
+static void on_taskband_overlay_desc(HWND app, const wchar_t *desc)
+{
+    AsAppIdentity id;
+    if (!as_apps_identity_for_window(app, &id)) return;
+    if (as_attention_on_overlay_desc(app, &id, desc, GetTickCount64())) post_attention_changed();
+}
+
 static void CALLBACK on_location_event(HWINEVENTHOOK hook, DWORD event, HWND window,
     LONG object, LONG child, DWORD thread, DWORD time)
 {
@@ -1882,6 +2078,10 @@ static DWORD WINAPI shell_repair_thread(LPVOID param)
 
 static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
 {
+    if (g_shellhook_msg && message == g_shellhook_msg && window == g_menu) {
+        on_shell_hook(wparam, (HWND)lparam);
+        return 0;
+    }
     if (g_taskbar_created && message == g_taskbar_created && window == g_menu) {
         as_taskbar_on_taskbar_created();
         /* A real TaskbarCreated (Explorer restart) wipes every AppBar; re-register
@@ -2099,6 +2299,11 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             show_hotkey_conflict_notice();
             return 0;
         }
+        if (window == g_menu && wparam == k_timer_attention) {
+            if (as_attention_tick(GetTickCount64())) on_attention_changed();
+            else ensure_attention_timer();
+            return 0;
+        }
         if (window == g_menu && wparam == k_timer_taskbar_suppress) {
             as_taskbar_suppress_tick();
             as_tray_host_keep_first();
@@ -2150,8 +2355,12 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             }
         }
         return 0;
+    case k_msg_attention_changed:
+        if (window == g_menu) on_attention_changed();
+        return 0;
     case k_msg_foreground_changed:
         refresh_foreground_app();
+        attention_check_foreground();
         /* PRD 5.6: Immediate fullscreen suppression on foreground switch (no extra queue hop) */
         evaluate_fullscreen_immediate();
         return 0;
@@ -2276,6 +2485,8 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
     case k_msg_tray_changed:
         if (window == g_menu) {
             as_tray_host_ack_changed();
+            if (as_attention_generation() != g_attention_seen_gen) on_attention_changed();
+            else ensure_attention_timer();
             sync_tray_layout(TRUE);
             if (g_tray_drag.phase != AS_TRAY_DRAG_IDLE &&
                 !as_tray_host_icon_by_key(g_tray_drag.drag_key)) {
@@ -3106,9 +3317,16 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
     if (!is_all_bars_fullscreen()) {
         position_bars();
     }
+    configure_attention();
+    as_taskband_relay_set_handlers(on_taskband_overlay, on_taskband_overlay_desc);
     sync_tray_host();
 
     as_apps_tracker_init(g_menu, k_msg_windows_dirty, k_msg_foreground_changed);
+    if (!g_self_test_mode) {
+        g_shellhook_msg = RegisterWindowMessageW(L"SHELLHOOK");
+        g_shellhook_registered = g_shellhook_msg && RegisterShellHookWindow(g_menu);
+        as_log_info("attention: shell hook registered=%d", g_shellhook_registered ? 1 : 0);
+    }
     /* Fullscreen detection uses ABN_FULLSCREENAPP + EVENT_SYSTEM_FOREGROUND + EVENT_SYSTEM_MOVESIZEEND
        (plus 1s safety tick), avoiding the global EVENT_OBJECT_LOCATIONCHANGE IPC wakeup storm. */
     g_location_hook = SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND,
@@ -3292,6 +3510,14 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
         FindCloseChangeNotification(start_watch_user);
     }
 
+    if (g_shellhook_registered && g_menu) {
+        DeregisterShellHookWindow(g_menu);
+        g_shellhook_registered = FALSE;
+    }
+    if (g_attention_timer_on && g_menu) {
+        KillTimer(g_menu, k_timer_attention);
+        g_attention_timer_on = FALSE;
+    }
     shutdown_clean_guard();
     as_dock_drop_revoke(g_dock);
     if (g_location_hook) { UnhookWinEvent(g_location_hook); g_location_hook = NULL; }

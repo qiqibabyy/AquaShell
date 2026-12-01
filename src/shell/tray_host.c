@@ -1,4 +1,7 @@
 #include "tray_host.h"
+#include "taskband_relay.h"
+#include "../apps/attention.h"
+#include "../apps/window_scan.h"
 #include "../core/log.h"
 #include "../ui/tray_drag.h"
 #include "../ui/tray_overflow.h"
@@ -235,6 +238,7 @@ static void free_entry(AsTrayIcon *e)
 static void remove_at(int i)
 {
     if (i < 0 || i >= g_icon_count) return;
+    as_attention_on_tray_removed(g_icons[i].serial);
     as_tray_click_clear_serial(&g_click_synth, g_icons[i].serial);
     if (g_icons[i].serial == g_hover_serial) {
         g_hover_serial = 0;
@@ -361,16 +365,122 @@ void as_tray_host_keep_first(void)
 /* ---------------------------------------------------------------------- */
 /* NOTIFYICON protocol                                                     */
 
+static BOOL read_bitmap_bits(HDC dc, HBITMAP bmp, int w, int h, DWORD *px)
+{
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    return GetDIBits(dc, bmp, 0, (UINT)h, px, &bi, DIB_RGB_COLORS) == h;
+}
+
+/* Content hash (FNV-1a over visible pixels) and "fully transparent" flag */
+static void icon_signature(HICON icon, UINT32 *out_hash, BOOL *out_blank)
+{
+    *out_hash = 0;
+    *out_blank = TRUE;
+    if (!icon) return;
+    ICONINFO ii;
+    if (!GetIconInfo(icon, &ii)) return;
+    BITMAP bm;
+    memset(&bm, 0, sizeof(bm));
+    HBITMAP probe = ii.hbmColor ? ii.hbmColor : ii.hbmMask;
+    int w = 0, h = 0;
+    if (probe && GetObjectW(probe, sizeof(bm), &bm)) {
+        w = bm.bmWidth;
+        h = ii.hbmColor ? bm.bmHeight : bm.bmHeight / 2;
+    }
+    if (w > 0 && h > 0 && w <= 256 && h <= 256) {
+        DWORD *color = (DWORD *)calloc((size_t)w * (size_t)h, sizeof(DWORD));
+        DWORD *mask = (DWORD *)calloc((size_t)w * (size_t)h * 2, sizeof(DWORD));
+        HDC dc = GetDC(NULL);
+        if (color && mask && dc) {
+            BOOL have_color = ii.hbmColor && read_bitmap_bits(dc, ii.hbmColor, w, h, color);
+            BOOL have_mask = ii.hbmMask && read_bitmap_bits(dc, ii.hbmMask, w, ii.hbmColor ? h : h * 2, mask);
+            BOOL has_alpha = FALSE;
+            if (have_color) {
+                for (int i = 0; i < w * h; i++) if (color[i] >> 24) { has_alpha = TRUE; break; }
+            }
+            UINT32 hash = 2166136261u;
+            BOOL any_visible = FALSE;
+            for (int i = 0; i < w * h; i++) {
+                DWORD v;
+                BOOL visible;
+                if (have_color && has_alpha) {
+                    visible = (color[i] >> 24) > 16;
+                    v = visible ? color[i] : 0;
+                } else if (have_color) {
+                    visible = !have_mask || (mask[i] & 0x00FFFFFF) != 0x00FFFFFF;
+                    v = visible ? (color[i] & 0x00FFFFFF) : 0;
+                } else {
+                    /* Monochrome: AND mask on top, XOR mask below */
+                    DWORD and_px = have_mask ? (mask[i] & 0x00FFFFFF) : 0x00FFFFFF;
+                    DWORD xor_px = have_mask ? (mask[w * h + i] & 0x00FFFFFF) : 0;
+                    visible = and_px != 0x00FFFFFF || xor_px != 0;
+                    v = visible ? (and_px ^ xor_px) | 1u : 0;
+                }
+                if (visible) any_visible = TRUE;
+                for (int b = 0; b < 4; b++) {
+                    hash ^= (v >> (b * 8)) & 0xFFu;
+                    hash *= 16777619u;
+                }
+            }
+            *out_hash = hash ^ ((UINT32)w << 16) ^ (UINT32)h;
+            *out_blank = !any_visible;
+        }
+        if (dc) ReleaseDC(NULL, dc);
+        free(color);
+        free(mask);
+    }
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+}
+
+static HICON g_blank_icon;
+
+static HICON blank_icon(void)
+{
+    if (g_blank_icon) return g_blank_icon;
+    BYTE and_bits[16 * 16 / 8];
+    BYTE xor_bits[16 * 16 / 8];
+    memset(and_bits, 0xFF, sizeof(and_bits));
+    memset(xor_bits, 0, sizeof(xor_bits));
+    g_blank_icon = CreateIcon(GetModuleHandleW(NULL), 16, 16, 1, 1, and_bits, xor_bits);
+    return g_blank_icon;
+}
+
+static void feed_attention(AsTrayIcon *e)
+{
+    if (!e->key[0]) return;
+    AsAppIdentity id;
+    memset(&id, 0, sizeof(id));
+    lstrcpynW(id.aumid, e->aumid, ARRAYSIZE(id.aumid));
+    lstrcpynW(id.exe_path, e->exe_path, ARRAYSIZE(id.exe_path));
+    id.pid = e->pid;
+    /* An icon that hides itself counts as a blank frame (some apps blink via NIS_HIDDEN) */
+    BOOL blank = e->hidden || e->icon_blank;
+    as_attention_on_tray_icon(e->serial, e->key, &id, blank ? 0 : e->icon_hash, blank, GetTickCount64());
+}
+
 static void apply_fields(AsTrayIcon *e, const AsNotifyIconData32 *nid, size_t nid_bytes)
 {
     UINT flags = nid->uFlags;
+    BOOL was_hidden = e->hidden;
+    BOOL icon_changed = FALSE;
     if (flags & NIF_MESSAGE) e->callback_msg = nid->uCallbackMessage;
     if (flags & NIF_ICON) {
         HICON src = (HICON)handle_from32(nid->hIcon);
-        HICON copy = src ? CopyIcon(src) : NULL;
+        /* Explorer keeps the slot when a shown icon is set to NULL (WeChat blinks this way) */
+        HICON copy = src ? CopyIcon(src) : (e->icon && blank_icon() ? CopyIcon(g_blank_icon) : NULL);
         if (e->icon) DestroyIcon(e->icon);
         e->icon = copy;
         e->icon_gen++;
+        icon_signature(e->icon, &e->icon_hash, &e->icon_blank);
+        icon_changed = TRUE;
     }
     if (flags & NIF_TIP) {
         size_t tip_chars = ARRAYSIZE(nid->szTip);
@@ -387,6 +497,7 @@ static void apply_fields(AsTrayIcon *e, const AsNotifyIconData32 *nid, size_t ni
         if (nid->dwStateMask & NIS_HIDDEN) e->hidden = (nid->dwState & NIS_HIDDEN) != 0;
     }
     if (flags & NIF_SHOWTIP) e->show_tip = TRUE;
+    if (icon_changed || was_hidden != e->hidden) feed_attention(e);
 }
 
 static LRESULT handle_notify_copydata(const COPYDATASTRUCT *cds)
@@ -425,6 +536,7 @@ static LRESULT handle_notify_copydata(const COPYDATASTRUCT *cds)
             if (use_guid) e->guid = nid.guidItem;
             GetWindowThreadProcessId(owner, &e->pid);
             exe_path_for_pid(e->pid, e->exe_path, ARRAYSIZE(e->exe_path));
+            as_apps_tray_owner_aumid(owner, e->pid, e->aumid, ARRAYSIZE(e->aumid));
             {
                 const wchar_t *existing[AS_TRAY_MAX_ICONS];
                 int existing_n = g_icon_count - 1;
@@ -833,6 +945,7 @@ BOOL as_tray_host_start(HINSTANCE instance, HWND notify_hwnd, UINT notify_msg)
     as_log_info("tray: host started (first_in_zorder=%d explorer_tray=%p)", first ? 1 : 0, (void *)g_last_explorer_tray);
 
     install_explorer_hook(g_last_explorer_tray);
+    as_taskband_relay_start(instance, g_tray, g_last_explorer_tray);
 
     broadcast_taskbar_created();
     g_startup_rounds = 2;
@@ -853,12 +966,17 @@ void as_tray_host_stop(void)
     g_tray = NULL;
     g_tray_notify = NULL;
     RemovePropW(tray, L"AquaShell.TrayHost");
+    as_taskband_relay_stop(tray);
     DestroyWindow(tray);
-    for (int i = 0; i < g_icon_count; i++) free_entry(&g_icons[i]);
+    for (int i = 0; i < g_icon_count; i++) {
+        as_attention_on_tray_removed(g_icons[i].serial);
+        free_entry(&g_icons[i]);
+    }
     memset(g_icons, 0, sizeof(g_icons));
     g_icon_count = 0;
     g_order_bar_count = 0;
     g_order_hidden_count = 0;
+    if (g_blank_icon) { DestroyIcon(g_blank_icon); g_blank_icon = NULL; }
     /* Ask apps to (re-)register with Explorer's tray; it already mirrors
        everything we received, so this only repairs anything missed. */
     broadcast_taskbar_created();
@@ -893,6 +1011,8 @@ void as_tray_host_tick(void)
     } else if (!explorer) {
         g_last_explorer_tray = NULL;
     }
+    /* Explorer's taskband can appear after its tray window (Explorer restart) */
+    as_taskband_relay_set_explorer_tray(explorer);
 }
 
 void as_tray_host_set_bar_rect(RECT physical_rc)

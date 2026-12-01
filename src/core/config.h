@@ -8,6 +8,9 @@ enum {
     AS_MAX_PINNED_APPS = 48,
     AS_MAX_MENUBAR_ITEMS = 12,
     AS_MAX_TRAY_LAYOUT = 128,
+    AS_MAX_TRAY_ATTENTION_IGNORE = 32,
+    AS_MAX_BADGE_TITLE_APPS = 16,
+    AS_MAX_BADGE_ALIASES = 16,
     AS_MAX_SPOTLIGHT_PATHS = 16,
     AS_MAX_RECENT_APPS = 20,
     AS_CONFIG_EXTRA_JSON_CAP = 8192
@@ -60,6 +63,16 @@ typedef struct {
     BOOL click_minimizes_if_frontmost;
     AsPinnedApp pinned[AS_MAX_PINNED_APPS];
     int pinned_count;
+    /* New-message attention signals (dock.badgeSources), shared by tray and Dock */
+    BOOL badge_source_tray;
+    BOOL badge_source_flash;
+    BOOL badge_source_overlay;
+    BOOL badge_source_title;
+    wchar_t badge_title_apps[AS_MAX_BADGE_TITLE_APPS][64]; /* exe basenames */
+    int badge_title_app_count;
+    wchar_t badge_alias_from[AS_MAX_BADGE_ALIASES][64];    /* helper exe basename */
+    wchar_t badge_alias_to[AS_MAX_BADGE_ALIASES][64];      /* main exe basename */
+    int badge_alias_count;
 } AsDockConfig;
 
 typedef struct {
@@ -80,6 +93,8 @@ typedef struct {
     AsTrayLayoutItem tray_layout[AS_MAX_TRAY_LAYOUT];
     int tray_layout_count;
     char tray_new_icon_placement[16]; /* "visibleLeft" | "hidden" */
+    wchar_t tray_attention_ignore[AS_MAX_TRAY_ATTENTION_IGNORE][160]; /* tray keys */
+    int tray_attention_ignore_count;
     char items[AS_MAX_MENUBAR_ITEMS][24];
     int item_count;
 } AsMenuBarConfig;
