@@ -63,6 +63,7 @@ AsBitmap *as_bitmap_load_shell_sta(const wchar_t *shell_or_exe, const wchar_t *f
 BOOL as_bitmap_save_png_file_sta(const AsBitmap *bmp, const wchar_t *path);
 /* Snapshot an HICON (e.g. a tray icon) into a premultiplied bitmap; target_px <= 0 keeps native size */
 AsBitmap *as_bitmap_from_hicon(HICON icon, int target_px);
+AsBitmap *as_bitmap_from_hbitmap_sta(HBITMAP bitmap, int target_px);
 void as_bitmap_destroy(AsBitmap *bmp);
 SIZE as_bitmap_size(const AsBitmap *bmp);
 

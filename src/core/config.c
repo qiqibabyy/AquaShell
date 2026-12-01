@@ -68,6 +68,8 @@ void as_config_init_defaults(AsConfig *cfg)
     copy_ascii(cfg->dock.position, sizeof(cfg->dock.position), "bottom");
     cfg->dock.monitor = AS_MONITOR_PRIMARY;
     cfg->dock.show_running_indicator = TRUE;
+    cfg->dock.jump_lists = TRUE;
+    cfg->dock.jump_list_max_per_category = 10;
     cfg->dock.show_recycle_bin = TRUE;
     cfg->dock.show_unpinned_running_apps = TRUE;
     cfg->dock.click_minimizes_if_frontmost = FALSE;
@@ -172,6 +174,10 @@ void as_config_normalize(AsConfig *cfg)
     if (cfg->dock.magnification_range > 3) cfg->dock.magnification_range = 3;
 
     copy_ascii(cfg->dock.position, sizeof(cfg->dock.position), "bottom");
+    if ((unsigned)cfg->dock.jump_list_method > AS_JUMP_LIST_FILES) cfg->dock.jump_list_method = AS_JUMP_LIST_AUTO;
+    if (cfg->dock.jump_list_max_per_category < 1 || cfg->dock.jump_list_max_per_category > 10) {
+        cfg->dock.jump_list_max_per_category = 10;
+    }
     if (cfg->dock.monitor != AS_MONITOR_PRIMARY && cfg->dock.monitor != AS_MONITOR_CURSOR) {
         cfg->dock.monitor = AS_MONITOR_PRIMARY;
     }
@@ -758,6 +764,14 @@ static BOOL parse_dock_field(const char *key, JsonReader *r, void *ctx)
     if (ascii_icmp(key, "magnificationMaxScale") == 0) return jr_parse_number(r, &d->magnification_max_scale);
     if (ascii_icmp(key, "magnificationRange") == 0) return jr_parse_int_field(r, &d->magnification_range);
     if (ascii_icmp(key, "autoHide") == 0) return jr_parse_bool(r, &d->auto_hide);
+    if (ascii_icmp(key, "jumpLists") == 0) return jr_parse_bool(r, &d->jump_lists);
+    if (ascii_icmp(key, "jumpListMaxPerCategory") == 0) return jr_parse_int_field(r, &d->jump_list_max_per_category);
+    if (ascii_icmp(key, "jumpListMethod") == 0) {
+        if (!jr_parse_string_or_null_utf8(r, buf, sizeof(buf))) return FALSE;
+        d->jump_list_method = ascii_icmp(buf, "com") == 0 ? AS_JUMP_LIST_COM :
+            (ascii_icmp(buf, "files") == 0 ? AS_JUMP_LIST_FILES : AS_JUMP_LIST_AUTO);
+        return TRUE;
+    }
     if (ascii_icmp(key, "position") == 0) return jr_parse_string_or_null_utf8(r, d->position, sizeof(d->position));
     if (ascii_icmp(key, "monitor") == 0) {
         if (!jr_parse_string_or_null_utf8(r, buf, sizeof(buf))) return FALSE;
@@ -1190,6 +1204,10 @@ size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t o
     jw_cstr(&w, "    \"position\": "); jw_escaped_utf8(&w, cfg->dock.position); jw_cstr(&w, ",\r\n");
     jw_cstr(&w, "    \"monitor\": "); jw_escaped_utf8(&w, monitor_to_str(cfg->dock.monitor)); jw_cstr(&w, ",\r\n");
     jw_fmt(&w, "    \"showRunningIndicator\": %s,\r\n", cfg->dock.show_running_indicator ? "true" : "false");
+    jw_fmt(&w, "    \"jumpLists\": %s,\r\n", cfg->dock.jump_lists ? "true" : "false");
+    jw_fmt(&w, "    \"jumpListMethod\": \"%s\",\r\n", cfg->dock.jump_list_method == AS_JUMP_LIST_COM ? "com" :
+        (cfg->dock.jump_list_method == AS_JUMP_LIST_FILES ? "files" : "auto"));
+    jw_fmt(&w, "    \"jumpListMaxPerCategory\": %d,\r\n", cfg->dock.jump_list_max_per_category);
     jw_fmt(&w, "    \"showRecycleBin\": %s,\r\n", cfg->dock.show_recycle_bin ? "true" : "false");
     jw_fmt(&w, "    \"showUnpinnedRunningApps\": %s,\r\n", cfg->dock.show_unpinned_running_apps ? "true" : "false");
     jw_fmt(&w, "    \"clickMinimizesIfFrontmost\": %s,\r\n", cfg->dock.click_minimizes_if_frontmost ? "true" : "false");

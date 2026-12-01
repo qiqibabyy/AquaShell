@@ -53,6 +53,8 @@ static int g_submenu_count;
 static AsPopupSelectCallback g_on_select;
 static AsPopupDismissCallback g_on_dismiss;
 static void *g_ctx;
+static POINT g_anchor;
+static BOOL g_above, g_center_x;
 
 static int px(int logical) { return as_dpi_scale(logical, g_dpi); }
 
@@ -296,7 +298,12 @@ static void open_submenu(int i, BOOL via_keyboard)
 
 static void activate_row(Popup *p, int i)
 {
-    if (!row_visible(p, i) || !selectable(&p->rows[i])) return;
+    if (!row_visible(p, i)) return;
+    if (!selectable(&p->rows[i])) {
+        int unavailable = p->rows[i].entry.unavailable_command_id;
+        if (unavailable > 0) destroy_menu(TRUE, unavailable);
+        return;
+    }
     if (p == &g_root && find_submenu(p->rows[i].entry.submenu_id)) {
         open_submenu(i, TRUE);
     } else if (p->rows[i].entry.command_id > 0) {
@@ -581,6 +588,9 @@ BOOL as_popup_menu_show_with_submenus(HINSTANCE instance, HWND owner,
         return FALSE;
     }
     g_keyboard = &g_root;
+    g_anchor = anchor;
+    g_above = above;
+    g_center_x = center_x;
     g_on_select = select;
     g_on_dismiss = dismiss;
     g_ctx = ctx;
@@ -595,6 +605,52 @@ BOOL as_popup_menu_show(HINSTANCE instance, HWND owner, const AsMenuEntry *entri
 {
     return as_popup_menu_show_with_submenus(instance, owner, entries, count, NULL, 0, anchor,
         above, center_x, dpi, dark, select, dismiss, ctx);
+}
+
+BOOL as_popup_menu_replace_entries(const AsMenuEntry *entries, int count)
+{
+    if (!g_root.hwnd || !entries || count <= 0 || g_closing) return FALSE;
+    Popup *old = (Popup *)malloc(sizeof(*old));
+    if (!old) return FALSE;
+    int submenu = g_child.hwnd ? g_root.rows[g_submenu_parent].entry.submenu_id : 0;
+    BOOL was_child = g_keyboard == &g_child;
+    close_child();
+    as_tray_tip_hide();
+    if (g_root.hovered >= 0) KillTimer(g_root.hwnd, k_timer_tooltip);
+    *old = g_root;
+    SetWindowLongPtrW(old->hwnd, GWLP_USERDATA, (LONG_PTR)old);
+    HWND owner = GetWindow(old->hwnd, GW_OWNER);
+    memset(&g_root, 0, sizeof(g_root));
+    if (!create_popup(&g_root, owner, entries, count, g_anchor, g_above, g_center_x, NULL)) {
+        free_popup(&g_root);
+        g_root = *old;
+        SetWindowLongPtrW(old->hwnd, GWLP_USERDATA, (LONG_PTR)&g_root);
+        free(old);
+        return FALSE;
+    }
+    if (old->hovered >= 0) {
+        const AsMenuEntry *selected = &old->rows[old->hovered].entry;
+        for (int i = 0; i < g_root.count; i++) {
+            const AsMenuEntry *next = &g_root.rows[i].entry;
+            if (!selectable(&g_root.rows[i]) || next->command_id != selected->command_id ||
+                next->submenu_id != selected->submenu_id || wcscmp(next->text, selected->text)) continue;
+            if (!row_visible(&g_root, i)) {
+                g_root.first = min(i, g_root.last_first);
+                update_rows(&g_root);
+            }
+            set_hover(&g_root, i);
+            break;
+        }
+    }
+    g_keyboard = &g_root;
+    ShowWindow(g_root.hwnd, SW_SHOW);
+    SetForegroundWindow(g_root.hwnd);
+    free_popup(old);
+    free(old);
+    if (submenu && g_root.hovered >= 0 && g_root.rows[g_root.hovered].entry.submenu_id == submenu) {
+        open_submenu(g_root.hovered, was_child);
+    }
+    return TRUE;
 }
 
 void as_popup_menu_close(void)
@@ -646,6 +702,14 @@ BOOL as_popup_menu_selftest(HINSTANCE instance, HWND owner, UINT dpi, BOOL dark)
     handle_key(VK_DOWN);
     BOOL ok = g_root.count == AS_MAX_POPUP_MENU_ITEMS && g_root.hovered == 1 &&
         g_root.rows[1].icon && g_root.height <= g_work.bottom - g_work.top - px(32);
+    AsMenuEntry *replacement = (AsMenuEntry *)calloc(AS_MAX_POPUP_MENU_ITEMS, sizeof(*replacement));
+    if (replacement) {
+        for (int i = 0; i < g_root.count; i++) replacement[i] = g_root.rows[i].entry;
+        ok = as_popup_menu_replace_entries(replacement, AS_MAX_POPUP_MENU_ITEMS) && g_root.hovered == 1 && ok;
+        free(replacement);
+    } else {
+        ok = FALSE;
+    }
     handle_key(VK_DOWN);
     ok = ok && g_root.hovered == 4 && g_root.rows[4].clipped;
     if (row_visible(&g_root, 4)) {

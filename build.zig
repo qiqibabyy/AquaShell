@@ -107,6 +107,8 @@ pub fn build(b: *std.Build) void {
             "src/render/render_backend.cpp",
             "src/render/tsf_input.cpp",
             "src/shell/virtual_desktop.cpp",
+            "src/apps/jumplist.cpp",
+            "src/apps/login_items.cpp",
             "src/status/system_controls.cpp",
         },
         .flags = cpp_flags,
@@ -139,6 +141,7 @@ pub fn build(b: *std.Build) void {
         "windowscodecs",
         "imm32",
         "comdlg32",
+        "shlwapi",
     };
     for (system_libs) |lib| {
         app_mod.linkSystemLibrary(lib, .{});

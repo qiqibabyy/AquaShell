@@ -27,6 +27,12 @@ typedef enum {
     AS_MONITOR_CURSOR = 1
 } AsMonitorMode;
 
+typedef enum {
+    AS_JUMP_LIST_AUTO = 0,
+    AS_JUMP_LIST_COM,
+    AS_JUMP_LIST_FILES
+} AsJumpListMethod;
+
 typedef struct {
     wchar_t id[260];
     wchar_t name[128];
@@ -61,6 +67,9 @@ typedef struct {
     BOOL show_recycle_bin;
     BOOL show_unpinned_running_apps;
     BOOL click_minimizes_if_frontmost;
+    BOOL jump_lists;
+    AsJumpListMethod jump_list_method;
+    int jump_list_max_per_category;
     AsPinnedApp pinned[AS_MAX_PINNED_APPS];
     int pinned_count;
     /* New-message attention signals (dock.badgeSources), shared by tray and Dock */

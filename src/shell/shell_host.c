@@ -14,6 +14,8 @@
 #include "../apps/icon_cache.h"
 #include "../apps/window_scan.h"
 #include "../apps/dock_actions.h"
+#include "../apps/jumplist.h"
+#include "../apps/login_items.h"
 #include "../panels/panel_launcher.h"
 #include "../panels/control_center.h"
 #include "../panels/calendar_panel.h"
@@ -72,6 +74,7 @@ enum {
     k_timer_attention = 19,
     k_timer_pin_notice = 20,
     k_timer_pin_preview = 21,
+    k_timer_jump_notice = 22,
     k_attention_tick_ms = 250,
     k_fullscreen_exit_delay_ms = 300,
     k_config_debounce_ms = 750,
@@ -92,7 +95,9 @@ enum {
     /* WM_APP + 10 is AS_MSG_SHELL_EXEC_CMD; WM_APP + 13..17 are Settings -> Core (settings_panel.h) */
     k_msg_repair_done = WM_APP + 18,
     k_msg_tray_changed = WM_APP + 19,
-    k_msg_attention_changed = WM_APP + 20
+    k_msg_attention_changed = WM_APP + 20,
+    k_msg_jump_ready = WM_APP + 21,
+    k_msg_jump_result = WM_APP + 22
 };
 
 enum {
@@ -122,7 +127,10 @@ enum {
     k_cmd_show_desktop = 224,
     k_cmd_open_explorer = 225,
     k_cmd_tray_toggle_hide = 226,
-    k_cmd_tray_settings = 227
+    k_cmd_tray_settings = 227,
+    k_cmd_login_item = 228,
+    k_cmd_jump_unavailable = 229,
+    k_cmd_jump_base = 400
 };
 
 typedef struct {
@@ -138,6 +146,9 @@ typedef struct {
     wchar_t reveal_path[AS_PATH_CAP];
     HWND windows[AS_MAX_ITEM_WINDOWS];
     int window_count;
+    POINT anchor;
+    AsLoginItem login;
+    AsLoginState login_state;
 } MenuContextSnapshot;
 
 static HINSTANCE g_instance;
@@ -175,6 +186,10 @@ static AsDockClickState g_click_state;
 static LaunchBounceEntry g_bounces[16];
 static int g_bounce_count;
 static MenuContextSnapshot g_menu_ctx;
+static AsMenuEntry g_dock_menu_base[AS_MAX_POPUP_MENU_ITEMS];
+static int g_dock_menu_count;
+static UINT_PTR g_jump_token;
+static AsJumpList *g_dock_jumps;
 static AsFrontAppInfo g_front_menu_ctx;
 static HMONITOR g_menubar_monitor;
 static HMONITOR g_dock_monitor;
@@ -878,8 +893,16 @@ static void on_dock_menu_dismiss(void *ctx)
 {
     (void)ctx;
     g_popup_open = FALSE;
+    ++g_jump_token;
     as_dock_view_set_menu_open(FALSE);
     arm_autohide_if_needed();
+}
+
+static void show_jump_notice(const wchar_t *text)
+{
+    if (g_dock_fullscreen || !g_dock) return;
+    as_tray_drag_pill_show(text, g_menu_ctx.anchor, FALSE);
+    SetTimer(g_dock, k_timer_jump_notice, 2400, NULL);
 }
 
 static void on_bar_menu_dismiss(void *ctx)
@@ -891,6 +914,12 @@ static void on_bar_menu_dismiss(void *ctx)
 static void on_popup_menu_select(int command_id, void *ctx)
 {
     (void)ctx;
+    if (command_id >= k_cmd_jump_base && command_id < k_cmd_jump_base + AS_JUMP_MAX_ENTRIES) {
+        if (!as_jump_list_execute_async(g_dock_jumps, command_id - k_cmd_jump_base, g_menu, k_msg_jump_result)) {
+            show_jump_notice(L"\u9879\u76EE\u4E0D\u53EF\u7528");
+        }
+        return;
+    }
     if (command_id >= k_cmd_win_base && command_id < k_cmd_win_base + AS_MAX_ITEM_WINDOWS) {
         int wi = command_id - k_cmd_win_base;
         if (wi >= 0 && wi < g_menu_ctx.window_count) {
@@ -915,6 +944,18 @@ static void on_popup_menu_select(int command_id, void *ctx)
         if (g_menu_ctx.reveal_path[0]) {
             as_launcher_reveal_in_explorer(g_menu_ctx.reveal_path);
         }
+        break;
+    case k_cmd_login_item: {
+        AsLoginState state = as_login_item_query(&g_menu_ctx.login);
+        if (state == AS_LOGIN_EXTERNAL) {
+            show_jump_notice(L"\u8BF7\u5728 Windows \u8BBE\u7F6E \u2192 \u5E94\u7528 \u2192 \u542F\u52A8\u4E2D\u5173\u95ED");
+        } else if (!as_login_item_set(&g_menu_ctx.login, state == AS_LOGIN_OFF)) {
+            show_jump_notice(L"\u65E0\u6CD5\u66F4\u6539\u767B\u5F55\u542F\u52A8\u9879");
+        }
+        break;
+    }
+    case k_cmd_jump_unavailable:
+        show_jump_notice(L"\u9879\u76EE\u4E0D\u53EF\u7528");
         break;
     case k_cmd_quit_app:
         /* Polite WM_CLOSE only; NEVER TerminateProcess (PRD A7 / A-AC7) */
@@ -1064,10 +1105,41 @@ static void add_menu_sep(AsMenuEntry *arr, int *count, int max_n)
     e->separator = TRUE;
 }
 
+static int compose_dock_menu(AsMenuEntry *out, const AsJumpList *jump)
+{
+    int count = 0;
+    unsigned previous = UINT_MAX;
+    int limit = AS_MAX_POPUP_MENU_ITEMS - g_dock_menu_count - 1;
+    for (int i = 0; i < as_jump_list_count(jump); i++) {
+        const AsJumpEntry *entry = as_jump_list_entry(jump, i);
+        if (count + (entry->group != previous ? 2 : 1) > limit) break;
+        if (entry->separator) {
+            if (entry->group == previous) add_menu_sep(out, &count, limit);
+            continue;
+        }
+        if (entry->group != previous) {
+            add_menu_item(out, &count, limit, as_jump_list_group(jump, entry->group), 0, FALSE, FALSE, FALSE);
+            out[count - 1].header = TRUE;
+            previous = entry->group;
+        }
+        add_menu_item(out, &count, limit, entry->label, k_cmd_jump_base + i, entry->available, FALSE, FALSE);
+        out[count - 1].icon = entry->icon;
+        lstrcpynW(out[count - 1].tooltip, entry->tooltip, ARRAYSIZE(out[count - 1].tooltip));
+        if (!entry->available) out[count - 1].unavailable_command_id = k_cmd_jump_unavailable;
+    }
+    if (count) add_menu_sep(out, &count, AS_MAX_POPUP_MENU_ITEMS);
+    memcpy(out + count, g_dock_menu_base, (size_t)g_dock_menu_count * sizeof(*out));
+    return count + g_dock_menu_count;
+}
+
 static void show_dock_context_menu(int dock_index, POINT fallback_screen)
 {
+    as_popup_menu_close();
+    as_jump_list_release(g_dock_jumps);
+    g_dock_jumps = NULL;
+    ++g_jump_token;
     AsMenuEntry entries[AS_MAX_POPUP_MENU_ITEMS];
-    AsMenuEntry options[2];
+    AsMenuEntry options[3];
     enum { k_submenu_options = 1 };
     int option_count = 0;
     int count = 0;
@@ -1110,24 +1182,32 @@ static void show_dock_context_menu(int dock_index, POINT fallback_screen)
             const wchar_t *open_hint = (item->window_count == 1 && item->on_other_desktop)
                 ? L"\x5176\x4ED6\x684C\x9762" /* 其他桌面 */
                 : NULL;
-            add_menu_item_ex(entries, &count, ARRAYSIZE(entries), open_lbl, open_hint,
-                k_cmd_open_or_show, TRUE, FALSE, FALSE, FALSE);
-            add_menu_sep(entries, &count, ARRAYSIZE(entries));
-
             add_menu_item(options, &option_count, ARRAYSIZE(options),
                 L"\u5728 Dock \u4E2D\u4FDD\u7559", item->is_pinned ? k_cmd_unpin : k_cmd_pin,
                 TRUE, item->is_pinned, FALSE);
 
             if (!item->is_internal) {
+                AsLoginItem *login = &g_menu_ctx.login;
+                lstrcpynW(login->target, item->target ? item->target : L"", ARRAYSIZE(login->target));
+                lstrcpynW(login->exe, item->exe_path ? item->exe_path : L"", ARRAYSIZE(login->exe));
+                lstrcpynW(login->args, item->args ? item->args : L"", ARRAYSIZE(login->args));
+                lstrcpynW(login->working_dir, item->working_dir ? item->working_dir : L"", ARRAYSIZE(login->working_dir));
+                lstrcpynW(login->aumid, item->aumid ? item->aumid : L"", ARRAYSIZE(login->aumid));
+                g_menu_ctx.login_state = as_login_item_query(login);
+                add_menu_item(options, &option_count, ARRAYSIZE(options),
+                    L"\u767B\u5F55\u65F6\u6253\u5F00", k_cmd_login_item, g_menu_ctx.login_state != AS_LOGIN_UNAVAILABLE,
+                    g_menu_ctx.login_state == AS_LOGIN_OWNED || g_menu_ctx.login_state == AS_LOGIN_EXTERNAL, FALSE);
                 BOOL has_reveal = as_apps_find_reveal_path(item, g_menu_ctx.reveal_path, ARRAYSIZE(g_menu_ctx.reveal_path));
                 add_menu_item(options, &option_count, ARRAYSIZE(options),
                     L"\x5728\x8D44\x6E90\x7BA1\x7406\x5668\x4E2D\x663E\x793A", k_cmd_reveal, has_reveal, FALSE, FALSE);
             }
             add_menu_item(entries, &count, ARRAYSIZE(entries), L"\u9009\u9879", 0, TRUE, FALSE, FALSE);
             entries[count - 1].submenu_id = k_submenu_options;
+            add_menu_sep(entries, &count, ARRAYSIZE(entries));
+            add_menu_item_ex(entries, &count, ARRAYSIZE(entries), open_lbl, open_hint,
+                k_cmd_open_or_show, TRUE, FALSE, FALSE, FALSE);
 
             if (item->window_count > 0) {
-                add_menu_sep(entries, &count, ARRAYSIZE(entries));
                 BOOL is_explorer = as_apps_item_is_explorer(item);
                 const wchar_t *quit_lbl = is_explorer
                     ? L"\x5173\x95ED\x6240\x6709\x7A97\x53E3"
@@ -1144,6 +1224,25 @@ static void show_dock_context_menu(int dock_index, POINT fallback_screen)
     }
 
     cancel_autohide_timer();
+    g_menu_ctx.anchor = anchor;
+    const AsDockConfig *dock_cfg = &as_config_store_get()->dock;
+    if (dock_cfg->jump_lists && dock_index >= 0 && dock_index < g_item_count) {
+        const AsDockItem *item = &g_items[dock_index];
+        if (!item->is_internal && !item->is_trash && (item->is_pinned || item->window_count > 0)) {
+            AsAppIdentity identity = {0};
+            if (!item->window || !as_apps_identity_for_window(item->window, &identity)) {
+                as_apps_dock_item_identity(item, &identity);
+            }
+            const wchar_t *id = identity.aumid[0] ? identity.aumid : item->aumid;
+            const wchar_t *exe = identity.exe_path[0] ? identity.exe_path : item->exe_path;
+            g_dock_jumps = as_jump_list_request(g_menu, k_msg_jump_ready, g_jump_token,
+                id, exe, item->shortcut_path, dock_cfg->jump_list_method,
+                dock_cfg->jump_list_max_per_category, g_dock_dpi);
+        }
+    }
+    g_dock_menu_count = count;
+    memcpy(g_dock_menu_base, entries, (size_t)count * sizeof(*entries));
+    if (g_dock_jumps) count = compose_dock_menu(entries, g_dock_jumps);
     g_popup_open = TRUE;
     as_dock_view_set_menu_open(TRUE);
     const AsMenuSubmenu submenu = { k_submenu_options, options, option_count };
@@ -2440,6 +2539,11 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             arm_autohide_if_needed();
             return 0;
         }
+        if (window == g_dock && wparam == k_timer_jump_notice) {
+            KillTimer(g_dock, k_timer_jump_notice);
+            as_tray_drag_pill_hide();
+            return 0;
+        }
         if (window == g_dock && wparam == k_timer_pin_preview) {
             KillTimer(g_dock, k_timer_pin_preview);
             as_dock_view_set_pin_drop_hint(-1);
@@ -2528,6 +2632,24 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
         free(key);
         return 0;
     }
+    case k_msg_jump_ready:
+        if (window == g_menu && g_popup_open && as_popup_menu_is_open() && (UINT_PTR)wparam == g_jump_token) {
+            AsJumpList *next = as_jump_list_lookup((UINT_PTR)wparam);
+            if (next && (as_jump_list_count(next) || as_jump_list_count(g_dock_jumps))) {
+                AsMenuEntry rows[AS_MAX_POPUP_MENU_ITEMS];
+                int n = compose_dock_menu(rows, next);
+                if (as_popup_menu_replace_entries(rows, n)) {
+                    as_jump_list_release(g_dock_jumps);
+                    g_dock_jumps = next;
+                    next = NULL;
+                }
+            }
+            as_jump_list_release(next);
+        }
+        return 0;
+    case k_msg_jump_result:
+        if (window == g_menu && !wparam) show_jump_notice(L"\u9879\u76EE\u4E0D\u53EF\u7528");
+        return 0;
     case k_msg_trash_emptied:
         if (!g_dock_fullscreen) {
             sync_dock_windows_now();
@@ -3277,6 +3399,9 @@ static int run_selftest_assertions(HINSTANCE instance)
     if (m3_rc != 0) return m3_rc;
 
     int m4_rc = run_m4_dock_selftest(instance);
+    wchar_t startup_test_dir[AS_PATH_CAP];
+    if (as_paths_has_data_override() && (!as_paths_local_dir(startup_test_dir, ARRAYSIZE(startup_test_dir), TRUE) ||
+            !as_login_item_selftest(startup_test_dir) || !as_jump_list_selftest(startup_test_dir))) return 117;
     if (m4_rc != 0) return m4_rc;
 
     /* Milestone 5: Native Control Center, Calendar, Ethernet/Audio status & MenuBar order */
@@ -3678,6 +3803,9 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
     g_dock = NULL;
     g_menu = NULL;
 
+    as_jump_list_release(g_dock_jumps);
+    g_dock_jumps = NULL;
+    as_jump_list_clear();
     as_render_shutdown();
     return exit_code;
 }

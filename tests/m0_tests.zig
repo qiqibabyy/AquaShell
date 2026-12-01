@@ -1665,6 +1665,25 @@ test "attention service: tray + dock share state, activation and clear rules" {
     c.as_attention_reset();
 }
 
+test "Dock Jump List configuration defaults and round trips" {
+    const cfg = try testing.allocator.create(c.AsConfig);
+    defer testing.allocator.destroy(cfg);
+    const empty = "{}";
+    try testing.expect(c.as_config_parse_json(empty.ptr, empty.len, cfg) != 0);
+    try testing.expect(cfg.dock.jump_lists != 0);
+    try testing.expectEqual(@as(c_uint, c.AS_JUMP_LIST_AUTO), cfg.dock.jump_list_method);
+    try testing.expectEqual(@as(c_int, 10), cfg.dock.jump_list_max_per_category);
+    const custom = "{\"dock\":{\"jumpLists\":false,\"jumpListMethod\":\"files\",\"jumpListMaxPerCategory\":4}}";
+    try testing.expect(c.as_config_parse_json(custom.ptr, custom.len, cfg) != 0);
+    const out = try testing.allocator.alloc(u8, c.as_config_serialize_json(cfg, null, 0) + 1);
+    defer testing.allocator.free(out);
+    const written = c.as_config_serialize_json(cfg, out.ptr, out.len);
+    try testing.expect(c.as_config_parse_json(out.ptr, written, cfg) != 0);
+    try testing.expect(cfg.dock.jump_lists == 0);
+    try testing.expectEqual(@as(c_uint, c.AS_JUMP_LIST_FILES), cfg.dock.jump_list_method);
+    try testing.expectEqual(@as(c_int, 4), cfg.dock.jump_list_max_per_category);
+}
+
 test "config JSON round-trip preserves badge sources, title apps, aliases, and tray attention ignore" {
     const alloc = testing.allocator;
     const cfg = try alloc.create(c.AsConfig);

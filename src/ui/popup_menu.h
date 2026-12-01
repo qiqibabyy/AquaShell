@@ -22,6 +22,7 @@ typedef struct {
     const AsBitmap *icon;
     int submenu_id;
     wchar_t tooltip[260];
+    int unavailable_command_id;
 } AsMenuEntry;
 
 typedef struct {
@@ -47,6 +48,9 @@ BOOL as_popup_menu_show_with_submenus(HINSTANCE instance, HWND owner,
     const AsMenuEntry *entries, int count, const AsMenuSubmenu *submenus, int submenu_count,
     POINT anchor_phys, BOOL above, BOOL center_x, UINT dpi, BOOL dark,
     AsPopupSelectCallback on_select, AsPopupDismissCallback on_dismiss, void *ctx);
+
+/* Replace the root rows without dismissing the menu or replacing its callbacks. */
+BOOL as_popup_menu_replace_entries(const AsMenuEntry *entries, int count);
 
 void as_popup_menu_close(void);
 BOOL as_popup_menu_is_open(void);

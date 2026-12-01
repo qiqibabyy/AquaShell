@@ -577,6 +577,21 @@ extern "C" BOOL as_bitmap_save_png_file(const AsBitmap *bmp, const wchar_t *path
     return bitmap_save_png_with_wic(g_rc.wic_factory, bmp, path);
 }
 
+extern "C" AsBitmap *as_bitmap_from_hbitmap_sta(HBITMAP bitmap, int target_px)
+{
+    IWICImagingFactory *wic = nullptr;
+    if (!bitmap || FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+            __uuidof(IWICImagingFactory), (void **)&wic))) return nullptr;
+    IWICBitmap *source = nullptr;
+    AsBitmap *result = nullptr;
+    if (SUCCEEDED(wic->CreateBitmapFromHBITMAP(bitmap, nullptr, WICBitmapUsePremultipliedAlpha, &source))) {
+        result = bitmap_from_wic_source_ex(wic, source, target_px);
+        source->Release();
+    }
+    wic->Release();
+    return result;
+}
+
 extern "C" AsBitmap *as_bitmap_load_file_sta(const wchar_t *path)
 {
     IWICImagingFactory *wic = nullptr;
