@@ -995,7 +995,7 @@ void ui_list_begin(SpState *st, SpList *l, int key, int count, int split, const 
     l->row_h = S(st, 52);
     l->section_h = (l->split < count && split_label) ? S(st, 30) : 0;
     l->move_from = l->move_to = -1;
-    l->remove = l->activate = -1;
+    l->remove = l->activate = l->switched = -1;
     if (st->list_sel[key] >= count) st->list_sel[key] = -1;
     l->selected = st->list_sel[key];
     SpDrag *dg = &st->drag;
@@ -1082,6 +1082,12 @@ void ui_list_row_ex(SpState *st, SpList *l, int index, const SpListRowSpec *row)
         ui_focus_shape(st, rx - S(st, 3), ry - S(st, 3), rr * 2 + S(st, 6), rr * 2 + S(st, 6), rr + S(st, 3));
     }
     int rm_id = row->locked ? -1 : st->last_id;
+    float sw = S(st, 38), sh = S(st, 22);
+    float sx = st->x0 + st->w - S(st, 14) - sw, sy = y + (h - sh) / 2;
+    if (row->visibility_switch) {
+        if (ui_item(st, sx, sy, sw, sh, NULL) && row->switch_enabled) l->switched = index;
+        ui_focus_shape(st, sx - S(st, 3), sy - S(st, 3), sw + S(st, 6), sh + S(st, 6), sh / 2 + S(st, 3));
+    }
     BOOL hover = FALSE;
     BOOL clicked = ui_item(st, st->x0, y, st->w, h, &hover);
     int row_id = st->last_id;
@@ -1148,8 +1154,15 @@ void ui_list_row_ex(SpState *st, SpList *l, int index, const SpListRowSpec *row)
     }
     if (sel) as_canvas_round_rect(st->canvas, st->x0 + S(st, 4), y + S(st, 2), st->w - S(st, 8), h - S(st, 4), S(st, 8), st->pal.accent_soft, SP_NONE, 0);
     else row_hover(st, y - S(st, 1), h + S(st, 2), ht * 0.6f);
-    paint_list_body(st, l, y, row->icon, row->glyph, row->tile, row->warn, row->locked, row->title, row->sub, sub_color,
-        ht, row->locked ? 0 : rr * 2 + S(st, 8));
+    float right_pad = row->visibility_switch ? sw + S(st, 10) : (row->locked ? 0 : rr * 2 + S(st, 8));
+    paint_list_body(st, l, y, row->icon, row->glyph, row->tile, row->warn, row->locked && !row->visibility_switch,
+        row->title, row->sub, sub_color, ht, right_pad);
+    if (row->visibility_switch) {
+        AsColor track = row->visible && row->switch_enabled ? st->pal.accent : st->pal.track;
+        as_canvas_round_rect(st->canvas, sx, sy, sw, sh, sh / 2, track, SP_NONE, 0);
+        float cx = sx + (row->visible ? sw - sh / 2 : sh / 2);
+        as_canvas_fill_ellipse(st->canvas, cx, sy + sh / 2, sh / 2 - S(st, 2), sh / 2 - S(st, 2), st->pal.knob);
+    }
     if (!row->locked && (ht > 0.0f || st->focus_id == rm_id)) {
         float a = st->focus_id == rm_id ? 1.0f : ht;
         AsColor fill = rm_hover ? st->pal.danger : sp_alpha(st->pal.sub, 0.16f * a);
@@ -1182,6 +1195,7 @@ BOOL ui_list_end(SpState *st, SpList *l, const wchar_t *extra_label, BOOL can_ad
     }
     st->y = l->top + list_h;
     st->row_in_group++;
+    if (l->hide_footer) return l->move_from >= 0 || l->switched >= 0;
 
     /* footer: + and - on the left, an optional text action on the right */
     float fh = S(st, 40);

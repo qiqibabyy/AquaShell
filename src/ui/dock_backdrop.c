@@ -2,15 +2,7 @@
 #include <dwmapi.h>
 #include <string.h>
 
-static const wchar_t k_backdrop_class[] = L"AquaShell.DockBackdrop";
-
-static HWND g_hwnd;
-static RECT g_rect;
-static int g_radius = -1;
-static BOOL g_shown;
-static int g_state = -1;
-static AsColor g_gradient;
-static BOOL g_dark;
+static const wchar_t k_backdrop_class[] = L"AquaShell.RoundedBackdrop";
 
 static LRESULT CALLBACK backdrop_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 {
@@ -34,9 +26,9 @@ static LRESULT CALLBACK backdrop_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
     }
 }
 
-static BOOL ensure_window(void)
+static BOOL ensure_window(AsRoundedBackdrop *bg)
 {
-    if (g_hwnd && IsWindow(g_hwnd)) return TRUE;
+    if (bg->hwnd && IsWindow(bg->hwnd)) return TRUE;
     HINSTANCE inst = GetModuleHandleW(NULL);
     WNDCLASSW wc = {0};
     wc.hInstance = inst;
@@ -45,14 +37,14 @@ static BOOL ensure_window(void)
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
     if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return FALSE;
     /* Not owned by the Dock: an owned window always stays above its owner. */
-    g_hwnd = CreateWindowExW(
+    bg->hwnd = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
         k_backdrop_class, L"", WS_POPUP, 0, 0, 1, 1, NULL, NULL, inst, NULL);
-    g_rect = (RECT){0};
-    g_radius = -1;
-    g_shown = FALSE;
-    g_state = -1;
-    return g_hwnd != NULL;
+    bg->rect = (RECT){0};
+    bg->radius = -1;
+    bg->shown = FALSE;
+    bg->accent_state = -1;
+    return bg->hwnd != NULL;
 }
 
 static BOOL same_color(AsColor a, AsColor b)
@@ -67,7 +59,7 @@ static HRGN plate_region(int w, int h, int radius)
     return dia > 0 ? CreateRoundRectRgn(1, 1, w, h, dia, dia) : CreateRectRgn(1, 1, w - 1, h - 1);
 }
 
-static void apply_region(int w, int h, int radius)
+static void apply_region(AsRoundedBackdrop *bg, int w, int h, int radius)
 {
     /* DWM clips the accent blur only to the blur-behind region, and only while the frame is not
        extended into the client area; the window region alone leaves square corners. */
@@ -78,80 +70,75 @@ static void apply_region(int w, int h, int radius)
         bb.dwFlags = DWM_BB_ENABLE | DWM_BB_BLURREGION;
         bb.fEnable = TRUE;
         bb.hRgnBlur = blur;
-        DwmEnableBlurBehindWindow(g_hwnd, &bb);
+        DwmEnableBlurBehindWindow(bg->hwnd, &bb);
         DeleteObject(blur);
     }
     HRGN rgn = plate_region(w, h, radius);
-    if (rgn && !SetWindowRgn(g_hwnd, rgn, FALSE)) DeleteObject(rgn);
+    if (rgn && !SetWindowRgn(bg->hwnd, rgn, FALSE)) DeleteObject(rgn);
 }
 
-BOOL as_dock_backdrop_sync(HWND dock, BOOL want, BOOL visible, RECT screen_rc, int radius_px,
-    const AsBackdropSpec *spec)
+BOOL as_rounded_backdrop_sync(AsRoundedBackdrop *bg, HWND front, BOOL want, BOOL visible, RECT screen_rc,
+    int radius_px, const AsBackdropSpec *spec)
 {
     if (!want || !spec) {
-        as_dock_backdrop_destroy();
+        as_rounded_backdrop_destroy(bg);
         return TRUE;
     }
-    if (!ensure_window()) return FALSE;
+    if (!visible && !bg->hwnd) return TRUE;
+    if (!ensure_window(bg)) return FALSE;
 
     BOOL ok = TRUE;
-    if (g_state != spec->accent_state || g_dark != spec->dark_frame || !same_color(g_gradient, spec->gradient)) {
+    if (bg->accent_state != spec->accent_state || bg->dark != spec->dark_frame || !same_color(bg->gradient, spec->gradient)) {
         /* Acrylic ignores every clip DWM offers, so the plate always uses the rounded blur; the Dock's
            DComp plate adds the acrylic tint and grain on top. */
-        ok = as_hwnd_set_accent(g_hwnd, 3, spec->gradient);
-        g_state = ok ? spec->accent_state : -1;
-        g_gradient = spec->gradient;
-        g_dark = spec->dark_frame;
+        ok = as_hwnd_set_accent(bg->hwnd, 3, spec->gradient);
+        bg->accent_state = ok ? spec->accent_state : -1;
+        bg->gradient = spec->gradient;
+        bg->dark = spec->dark_frame;
     }
 
     int w = screen_rc.right - screen_rc.left;
     int h = screen_rc.bottom - screen_rc.top;
     BOOL show = visible && ok && w > 2 && h > 2;
     if (show) {
-        BOOL moved = !EqualRect(&g_rect, &screen_rc);
-        BOOL resized = (g_rect.right - g_rect.left) != w || (g_rect.bottom - g_rect.top) != h || g_radius != radius_px;
-        if (resized) apply_region(w, h, radius_px);
-        if (!g_shown) {
-            SetWindowPos(g_hwnd, dock ? dock : HWND_TOPMOST, screen_rc.left, screen_rc.top, w, h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            g_shown = TRUE;
+        BOOL moved = !EqualRect(&bg->rect, &screen_rc);
+        BOOL resized = (bg->rect.right - bg->rect.left) != w || (bg->rect.bottom - bg->rect.top) != h || bg->radius != radius_px;
+        if (resized) apply_region(bg, w, h, radius_px);
+        if (!bg->shown) {
+            if (!SetWindowPos(bg->hwnd, front ? front : HWND_TOPMOST, screen_rc.left, screen_rc.top, w, h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW)) return FALSE;
+            bg->shown = TRUE;
         } else if (moved) {
-            SetWindowPos(g_hwnd, NULL, screen_rc.left, screen_rc.top, w, h,
-                SWP_NOACTIVATE | SWP_NOZORDER);
+            if (!SetWindowPos(bg->hwnd, NULL, screen_rc.left, screen_rc.top, w, h,
+                    SWP_NOACTIVATE | SWP_NOZORDER)) return FALSE;
         }
-        g_rect = screen_rc;
-        g_radius = radius_px;
-    } else if (g_shown) {
-        ShowWindow(g_hwnd, SW_HIDE);
-        g_shown = FALSE;
+        bg->rect = screen_rc;
+        bg->radius = radius_px;
+    } else if (bg->shown) {
+        ShowWindow(bg->hwnd, SW_HIDE);
+        bg->shown = FALSE;
     }
     return ok;
 }
 
-void as_dock_backdrop_restack(HWND dock)
+void as_rounded_backdrop_restack(AsRoundedBackdrop *bg, HWND front)
 {
-    if (!g_hwnd || !g_shown || !dock) return;
-    SetWindowPos(g_hwnd, dock, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (!bg->hwnd || !bg->shown || !front) return;
+    SetWindowPos(bg->hwnd, front, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
-void as_dock_backdrop_destroy(void)
+void as_rounded_backdrop_destroy(AsRoundedBackdrop *bg)
 {
-    if (g_hwnd) DestroyWindow(g_hwnd);
-    g_hwnd = NULL;
-    g_rect = (RECT){0};
-    g_radius = -1;
-    g_shown = FALSE;
-    g_state = -1;
+    if (bg->hwnd) DestroyWindow(bg->hwnd);
+    bg->hwnd = NULL;
+    bg->rect = (RECT){0};
+    bg->radius = -1;
+    bg->shown = FALSE;
+    bg->accent_state = -1;
 }
 
-HWND as_dock_backdrop_hwnd(void)
+BOOL as_rounded_backdrop_rect(const AsRoundedBackdrop *bg, RECT *out_screen_rc)
 {
-    return g_hwnd;
-}
-
-BOOL as_dock_backdrop_rect(RECT *out_screen_rc)
-{
-    if (!g_hwnd || !g_shown) return FALSE;
-    if (out_screen_rc) *out_screen_rc = g_rect;
-    return TRUE;
+    if (!bg->hwnd || !bg->shown || !IsWindowVisible(bg->hwnd)) return FALSE;
+    return out_screen_rc ? GetWindowRect(bg->hwnd, out_screen_rc) : TRUE;
 }

@@ -121,6 +121,7 @@ typedef struct {
 typedef struct {
     BOOL enabled;
     int height;
+    BOOL floating;
     AsMonitorMode monitor;
     wchar_t clock_format[64];
     BOOL show_seconds;

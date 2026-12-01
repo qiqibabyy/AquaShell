@@ -2607,3 +2607,24 @@ test "A5 versioned live appearance preview rejects malformed payloads" {
     p.dock_scale = std.math.nan(f64);
     try testing.expect(c.as_settings_preview_decode(&p, @sizeOf(c.AsAppearancePreview), &decoded) == 0);
 }
+
+test "A6 floating menu bar is opt-in and its settings round-trip" {
+    const cfg = try testing.allocator.create(c.AsConfig);
+    defer testing.allocator.destroy(cfg);
+    const empty = "{}";
+    try testing.expect(c.as_config_parse_json(empty.ptr, empty.len, cfg) != 0);
+    try testing.expectEqual(@as(c_int, 0), cfg.menu_bar.floating);
+    const floating =
+        \\{"menuBar":{"style":"floating","height":40},"appearance":{"menuBar":{"cornerRadius":12}}}
+    ;
+    try testing.expect(c.as_config_parse_json(floating.ptr, floating.len, cfg) != 0);
+    try testing.expect(cfg.menu_bar.floating != 0);
+    try testing.expectEqual(@as(c_int, 40), cfg.menu_bar.height);
+    const n = c.as_config_serialize_json(cfg, null, 0);
+    const buf = try testing.allocator.alloc(u8, n + 1);
+    defer testing.allocator.free(buf);
+    try testing.expectEqual(n, c.as_config_serialize_json(cfg, buf.ptr, buf.len));
+    try testing.expect(c.as_config_parse_json(buf.ptr, n, cfg) != 0);
+    try testing.expect(cfg.menu_bar.floating != 0);
+    try testing.expectEqual(@as(c_int, 12), cfg.appearance.menu_bar.corner_radius);
+}

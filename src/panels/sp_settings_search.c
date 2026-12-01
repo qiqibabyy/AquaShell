@@ -52,6 +52,7 @@ void sp_settings_search_focus(SpState *st, BOOL focus)
 {
     if (focus == st->search_focused) return;
     st->search_focused = focus;
+    if (focus && !st->selftest && !st->settings_search_tsf) sp_settings_search_init(st);
     st->search_select_all = FALSE;
     if (st->hwnd) {
         as_tsf_on_focus(st->settings_search_tsf, focus && GetFocus() == st->hwnd);

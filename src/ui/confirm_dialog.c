@@ -62,7 +62,7 @@ static void paint_buttons(void)
     as_visual_set_transform(g_cancel_vis, (float)g_cancel_rc.left, (float)g_cancel_rc.top, 1.0f, 1.0f);
     as_visual_set_hit_box(g_cancel_vis, k_hit_cancel, g_cancel_rc);
 
-    /* Confirm button (danger red or macOS accent blue) */
+    /* Confirm button uses the selected accent, with red reserved for destructive actions. */
     BOOL ok_hov = (g_hovered_btn == k_hit_ok);
     AsColor ok_bg;
     if (g_danger) {
@@ -77,9 +77,11 @@ static void paint_buttons(void)
             ok_bg.b += (255 - ok_bg.b) / 8;
         }
     }
+    AsColor white = as_rgba(255, 255, 255, 255);
+    AsColor black = as_rgba(0, 0, 0, 255);
     AsTextStyle ok_style = {
         L"Microsoft YaHei UI", (float)px(13), 600,
-        as_rgba(255, 255, 255, 255),
+        as_color_contrast_ratio(white, ok_bg) >= 4.5f ? white : black,
         AS_TEXT_ALIGN_CENTER, TRUE
     };
     as_visual_render_round_button(g_ok_vis, ow, oh, g_ok_text, ok_style, radius, ok_bg, as_rgba(0, 0, 0, 0));

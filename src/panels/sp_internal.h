@@ -202,6 +202,7 @@ void sp_invalidate(SpState *st);
 void sp_notice(SpState *st, const wchar_t *text);
 void sp_commit(SpState *st);
 void sp_preview_change(SpState *st, unsigned flags, BOOL final);
+void sp_preview_cancel(SpState *st);
 void sp_set_page(SpState *st, AsSettingsPage page);
 void sp_preview_wallpaper_request(SpState *st, BOOL refresh);
 void sp_preview_wallpaper_close(SpState *st);

@@ -79,6 +79,8 @@ enum {
     k_timer_jump_notice = 22,
     k_timer_drop_open_with = 23,
     k_timer_appearance_preview = 24,
+    k_timer_performance_begin = 25,
+    k_timer_performance_end = 26,
     k_attention_tick_ms = 250,
     k_drop_open_with_delay_ms = 300,
     k_drop_leave_hide_ms = 600,
@@ -1932,6 +1934,8 @@ static BOOL resolve_effective_dark_theme(const AsConfig *cfg)
     return !light_theme;
 }
 
+static uint64_t g_sample_start_commits;
+static ULONGLONG g_sample_start_tick;
 static AsAppearancePreview g_appearance_preview;
 
 static BOOL has_preview(unsigned flag)
@@ -2054,6 +2058,8 @@ static void position_bars(void)
         cfg->dock.badge_bounce);
 
     int menu_h_px = menu_px(effective_menu_height(cfg));
+    int menu_gap = cfg->menu_bar.floating ? menu_px(8) : 0;
+    as_menubar_set_floating(cfg->menu_bar.floating);
     int dock_reserve_px = dock_px(dock_reserve_dp(cfg));
 
     RECT menu_rect = menu_desc.work;
@@ -2064,7 +2070,7 @@ static void position_bars(void)
         if (!g_menu_fullscreen) {
             if (cfg->menu_bar.enabled) {
                 if (menu_mon_changed) as_appbar_remove_window(g_menu);
-                menu_rect = as_appbar_reserve(g_menu, g_bar_notification, ABE_TOP, menu_desc.bounds, menu_h_px, &top_ok);
+                menu_rect = as_appbar_reserve(g_menu, g_bar_notification, ABE_TOP, menu_desc.bounds, menu_h_px + menu_gap, &top_ok);
             } else {
                 as_appbar_remove_window(g_menu);
             }
@@ -2098,7 +2104,8 @@ static void position_bars(void)
 
     if (!g_menu_fullscreen) {
         if (cfg->menu_bar.enabled) {
-            RECT menu_phys = { menu_rect.left, menu_rect.top, menu_rect.right, menu_rect.top + menu_h_px };
+            RECT menu_phys = {menu_rect.left + menu_gap, menu_rect.top + menu_gap,
+                menu_rect.right - menu_gap, menu_rect.top + menu_gap + menu_h_px};
             menu_phys = as_monitor_clamp_rect(menu_phys, menu_desc.bounds);
             as_menubar_refresh_clock_and_battery();
             as_tray_ui_set_theme(g_dark, g_menu_dpi);
@@ -2107,8 +2114,10 @@ static void position_bars(void)
             as_menubar_layout(menu_phys, g_menu_dpi, g_dark, TRUE);
             if (!g_self_test_mode && !IsWindowVisible(g_menu)) {
                 ShowWindow(g_menu, SW_SHOWNOACTIVATE);
+                if (cfg->menu_bar.floating) as_menubar_commit_updates();
             }
         } else if (!g_self_test_mode) {
+            as_menubar_hide_backdrop();
             ShowWindow(g_menu, SW_HIDE);
         }
     }
@@ -2210,7 +2219,7 @@ static void verify_work_area(void)
         memset(&mi, 0, sizeof(mi));
         mi.cbSize = sizeof(mi);
         if (GetMonitorInfoW(g_menubar_monitor, &mi) &&
-            mi.rcWork.top < mi.rcMonitor.top + menu_px(effective_menu_height(cfg)) - 1) {
+            mi.rcWork.top < mi.rcMonitor.top + menu_px(effective_menu_height(cfg)) + (cfg->menu_bar.floating ? menu_px(8) : 0) - 1) {
             bad = TRUE;
         }
     }
@@ -2250,12 +2259,10 @@ static unsigned clear_appearance_preview(void)
     return flags;
 }
 
-static LRESULT handle_appearance_preview(HWND sender, const COPYDATASTRUCT *copy)
+static BOOL valid_settings_sender(HWND sender)
 {
-    if (!sender || sender != FindWindowW(AS_SETTINGS_PANEL_CLASS, NULL)) return 0;
-    AsAppearancePreview preview;
-    if (!as_settings_preview_decode(copy->lpData, copy->cbData, &preview)) return 0;
-
+    wchar_t cls[64];
+    if (!sender || !GetClassNameW(sender, cls, ARRAYSIZE(cls)) || wcscmp(cls, AS_SETTINGS_PANEL_CLASS) != 0) return FALSE;
     DWORD pid = 0;
     GetWindowThreadProcessId(sender, &pid);
     wchar_t own[AS_PATH_CAP], remote[AS_PATH_CAP];
@@ -2264,8 +2271,23 @@ static LRESULT handle_appearance_preview(HWND sender, const COPYDATASTRUCT *copy
     if (!process) return 0;
     BOOL valid = QueryFullProcessImageNameW(process, 0, remote, &remote_len);
     CloseHandle(process);
-    if (!valid || !own_len || own_len >= ARRAYSIZE(own) || _wcsicmp(own, remote) != 0) return 0;
+    return valid && own_len && own_len < ARRAYSIZE(own) && _wcsicmp(own, remote) == 0;
+}
 
+static LRESULT handle_settings_tray_icon(HWND sender, const COPYDATASTRUCT *copy)
+{
+    AsSettingsTrayIconRequest req;
+    if (copy->cbData != sizeof(req) || !copy->lpData || !valid_settings_sender(sender)) return 0;
+    memcpy(&req, copy->lpData, sizeof(req));
+    if (!req.key[0] || req.key[ARRAYSIZE(req.key) - 1]) return 0;
+    const AsTrayIcon *entry = as_tray_host_icon_by_key(req.key);
+    return entry ? (LRESULT)(ULONG_PTR)as_tray_host_display_icon(entry) : 0;
+}
+
+static LRESULT handle_appearance_preview(HWND sender, const COPYDATASTRUCT *copy)
+{
+    AsAppearancePreview preview;
+    if (!as_settings_preview_decode(copy->lpData, copy->cbData, &preview) || !valid_settings_sender(sender)) return 0;
     unsigned flags = g_appearance_preview.flags | preview.flags;
     BOOL changed = memcmp(&g_appearance_preview, &preview, sizeof(preview)) != 0;
     g_appearance_preview = preview;
@@ -2676,6 +2698,12 @@ static DWORD WINAPI shell_repair_thread(LPVOID param)
     return 0;
 }
 
+static void restore_surface_positions_after_explorer(void)
+{
+    as_appbar_remove_all();
+    if (!is_all_bars_fullscreen()) position_bars();
+}
+
 static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
 {
     if (g_shellhook_msg && message == g_shellhook_msg && window == g_menu) {
@@ -2688,8 +2716,7 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
            the menu bar / Dock. Ignore the ones AquaShell's tray host broadcasts. */
         if (!as_tray_host_own_broadcast_active() && !g_self_test_mode) {
             as_log_info("TaskbarCreated: re-registering menu bar / Dock AppBars");
-            as_appbar_remove_all();
-            if (!is_all_bars_fullscreen()) position_bars();
+            restore_surface_positions_after_explorer();
         }
         return 0;
     }
@@ -2709,6 +2736,7 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
         if (window == g_menu && lparam) {
             const COPYDATASTRUCT *copy = (const COPYDATASTRUCT *)lparam;
             if (copy->dwData == AS_APPEARANCE_COPYDATA) return handle_appearance_preview((HWND)wparam, copy);
+            if (copy->dwData == AS_TRAY_ICON_COPYDATA) return handle_settings_tray_icon((HWND)wparam, copy);
             return handle_launchpad_dock_request((HWND)wparam, copy);
         }
         return 0;
@@ -2806,6 +2834,23 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             if (!detect_monitor_fullscreen(g_dock_monitor, &g_abn_dock_fs_hint)) {
                 apply_dock_fullscreen(FALSE);
             }
+            return 0;
+        }
+        if (window == g_menu && wparam == k_timer_performance_begin) {
+            KillTimer(g_menu, k_timer_performance_begin);
+            g_sample_start_commits = as_render_get_stats().window_commits;
+            g_sample_start_tick = GetTickCount64();
+            as_log_info("A6 performance sample started");
+            SetTimer(g_menu, k_timer_performance_end, 60000, NULL);
+            return 0;
+        }
+        if (window == g_menu && wparam == k_timer_performance_end) {
+            KillTimer(g_menu, k_timer_performance_end);
+            AsRenderStats stats = as_render_get_stats();
+            as_log_info("A6 performance sample: durationMs=%llu windowCommits=%llu liveWindows=%d liveVisuals=%d liveBitmaps=%d",
+                (unsigned long long)(GetTickCount64() - g_sample_start_tick),
+                (unsigned long long)(stats.window_commits - g_sample_start_commits),
+                stats.live_windows, stats.live_visuals, stats.live_bitmaps);
             return 0;
         }
         if (window == g_menu && wparam == k_timer_appearance_preview) {
@@ -3878,6 +3923,91 @@ static int run_a3_dock_surface_selftest(void)
     return rc;
 }
 
+static int run_a6_appearance_regression(HINSTANCE instance)
+{
+    if (!as_tray_host_update_selftest()) return 202;
+    WNDCLASSW fixture = {0};
+    fixture.lpfnWndProc = DefWindowProcW;
+    fixture.hInstance = instance;
+    fixture.lpszClassName = AS_SETTINGS_PANEL_CLASS;
+    if (!RegisterClassW(&fixture)) return 190;
+    HWND sender = CreateWindowW(AS_SETTINGS_PANEL_CLASS, L"A6 preview fixture", WS_POPUP, 0, 0, 1, 1,
+        NULL, NULL, instance, NULL);
+    if (!sender) {
+        UnregisterClassW(AS_SETTINGS_PANEL_CLASS, instance);
+        return 190;
+    }
+
+    int rc = 0;
+    AsConfig *cfg = as_config_store_begin_edit();
+    AsAppearancePreview p;
+    as_settings_preview_capture(cfg, AS_PREVIEW_DOCK | AS_PREVIEW_MENU | AS_PREVIEW_SIZE, &p);
+    p.menu_bar.material = p.dock.material = AS_MAT_SOLID;
+    p.menu_bar.opacity = p.dock.opacity = 94;
+    p.menu_height = 39;
+    p.dock_size = 52;
+    COPYDATASTRUCT data = {AS_APPEARANCE_COPYDATA, sizeof(p), &p};
+    AsSurfaceResolved res;
+    if (!SendMessageW(g_menu, WM_COPYDATA, (WPARAM)sender, (LPARAM)&data)) rc = 191;
+    as_dock_view_get_surface(&res, NULL);
+    if (!rc && (res.effective != AS_MAT_SOLID || effective_dock_size(cfg) != 52 ||
+            effective_menu_height(cfg) != 39 || cfg->dock.icon_size == 52)) rc = 192;
+    SendMessageW(g_menu, WM_TIMER, k_timer_appearance_preview, 0);
+    if (!rc && (has_preview(AS_PREVIEW_DOCK) || effective_dock_size(cfg) != cfg->dock.icon_size ||
+            effective_menu_height(cfg) != cfg->menu_bar.height)) rc = 193;
+    DestroyWindow(sender);
+    UnregisterClassW(AS_SETTINGS_PANEL_CLASS, instance);
+    if (rc) return rc;
+
+    AsSurfaceStyle saved = cfg->appearance.menu_bar;
+    BOOL original_floating = cfg->menu_bar.floating;
+    cfg->menu_bar.floating = TRUE;
+    cfg->appearance.menu_bar.material = AS_MAT_ACRYLIC;
+    cfg->appearance.menu_bar.corner_radius = 12;
+    cfg->appearance.menu_bar.shadow = 35;
+    int normal_windows = as_render_get_stats().live_windows;
+    position_bars();
+    ShowWindow(g_menu, SW_SHOWNOACTIVATE);
+    as_menubar_commit_updates();
+    RECT actual, backdrop;
+    int state = 0;
+    as_menubar_get_surface(&res, &state);
+    if (res.shadow_alpha > 0.001f && as_render_get_stats().live_windows != normal_windows + 1) rc = 201;
+    if (!GetWindowRect(g_menu, &actual) || actual.left != g_menu_surface_rect.left ||
+        actual.top != g_menu_surface_rect.top || actual.bottom - actual.top != menu_px(cfg->menu_bar.height)) rc = 194;
+    if (!rc && res.accent_state && (!state || !as_menubar_backdrop_rect(&backdrop) ||
+            !EqualRect(&actual, &backdrop))) rc = 195;
+    apply_menu_fullscreen(TRUE);
+    if (!rc && (as_menubar_backdrop_rect(NULL) || IsWindowVisible(g_menu))) rc = 196;
+    apply_menu_fullscreen(FALSE);
+    ShowWindow(g_menu, SW_SHOWNOACTIVATE);
+    as_menubar_commit_updates();
+    if (!rc && res.accent_state && (!as_menubar_backdrop_rect(&backdrop) || !EqualRect(&actual, &backdrop))) rc = 197;
+
+    if (!rc && res.accent_state) {
+        as_menubar_hide_backdrop();
+        restore_surface_positions_after_explorer();
+        if (!as_menubar_backdrop_rect(&backdrop) || !EqualRect(&actual, &backdrop)) rc = 199;
+    }
+    if (!rc && res.accent_state) {
+        const UINT dpi[] = {96, 144};
+        for (size_t i = 0; i < ARRAYSIZE(dpi); i++) {
+            RECT changed = actual;
+            changed.left += as_dpi_scale(8, dpi[i]);
+            changed.bottom = actual.top + as_dpi_scale(28, dpi[i]);
+            as_menubar_layout(changed, dpi[i], g_dark, TRUE);
+            if (!as_menubar_backdrop_rect(&backdrop) || !EqualRect(&changed, &backdrop)) { rc = 200; break; }
+        }
+    }
+
+    cfg->menu_bar.floating = original_floating;
+    cfg->appearance.menu_bar = saved;
+    position_bars();
+    if (!original_floating && !rc && as_menubar_backdrop_rect(NULL)) rc = 198;
+    if (!rc) as_log_info("SelfTest A6: preview apply/timeout, floating backdrop bounds, fullscreen hide/restore, mixed DPI and Explorer recovery");
+    return rc;
+}
+
 /* Milestone 9 SelfTest: Per-bar fullscreen, mixed DPI, unplug fallback, virtual desktop safety & compositor clock pacing */
 static int run_m9_multiscreen_fs_vdesk_selftest(void)
 {
@@ -4077,6 +4207,9 @@ static int run_selftest_assertions(HINSTANCE instance)
     int m9_rc = run_m9_multiscreen_fs_vdesk_selftest();
     if (m9_rc != 0) return m9_rc;
 
+    int appearance_rc = run_a6_appearance_regression(instance);
+    if (appearance_rc) return appearance_rc;
+
     int stress_rc = run_dcomp_leak_stress_1000(instance);
     if (stress_rc != 0) return stress_rc;
 
@@ -4272,6 +4405,8 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
             ShowWindow(g_dock, SW_SHOWNOACTIVATE);
             as_dock_view_commit_surface();
         }
+        if (GetEnvironmentVariableW(L"AQUASHELL_PERFORMANCE_PROBE", NULL, 0))
+            SetTimer(g_menu, k_timer_performance_begin, 8000, NULL);
         double startup_ms = (as_render_qpc_seconds() - boot_t0) * 1000.0;
         as_log_info("AquaShell native core ready in %.0f ms (menuBar=%d, dockIconSize=%d, autoHide=%d, menuDpi=%u, dockDpi=%u)",
             startup_ms,

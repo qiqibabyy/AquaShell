@@ -4,15 +4,21 @@
 #include "../native/win32_common.h"
 #include "../render/render.h"
 
-/* Blur-behind window under the Dock plate (plan A). The Dock HWND spans the whole
-   bottom of the screen, so the accent lives on this plate-sized window instead.
-   want == FALSE destroys the window. Returns FALSE when the accent was rejected. */
-BOOL as_dock_backdrop_sync(HWND dock, BOOL want, BOOL visible, RECT screen_rc, int radius_px,
-    const AsBackdropSpec *spec);
-/* Puts the backdrop directly below the Dock again (after the Dock re-asserted HWND_TOPMOST). */
-void as_dock_backdrop_restack(HWND dock);
-void as_dock_backdrop_destroy(void);
-HWND as_dock_backdrop_hwnd(void);
-BOOL as_dock_backdrop_rect(RECT *out_screen_rc);
+typedef struct {
+    HWND hwnd;
+    RECT rect;
+    int radius;
+    BOOL shown;
+    int accent_state;
+    AsColor gradient;
+    BOOL dark;
+} AsRoundedBackdrop;
+
+/* A click-through, clipped blur window directly below a shell surface. Zero-initialize before use. */
+BOOL as_rounded_backdrop_sync(AsRoundedBackdrop *bg, HWND front, BOOL want, BOOL visible, RECT screen_rc,
+    int radius_px, const AsBackdropSpec *spec);
+void as_rounded_backdrop_restack(AsRoundedBackdrop *bg, HWND front);
+void as_rounded_backdrop_destroy(AsRoundedBackdrop *bg);
+BOOL as_rounded_backdrop_rect(const AsRoundedBackdrop *bg, RECT *out_screen_rc);
 
 #endif

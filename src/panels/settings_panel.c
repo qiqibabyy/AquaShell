@@ -159,13 +159,53 @@ static BOOL sp_reload_runtime(SpState *st)
     return TRUE;
 }
 
-void sp_commit(SpState *st)
+static void clear_settings_preview(SpState *st)
 {
     st->preview_flags = 0;
     if (st->hwnd) {
         KillTimer(st->hwnd, k_sp_timer_preview_send);
         KillTimer(st->hwnd, k_sp_timer_preview_commit);
     }
+}
+
+/* A Dock or tray operation can save while a slider is being held. Merge the
+   fields owned by the gesture into the newest profile before committing it. */
+static void merge_preview_edits(SpState *st, unsigned flags)
+{
+    wchar_t path[AS_PATH_CAP];
+    FILETIME write_time;
+    if (!as_paths_config_file(path, ARRAYSIZE(path)) || !file_mtime(path, &write_time) ||
+        CompareFileTime(&write_time, &st->cfg_mtime) == 0) return;
+    AsConfig *latest = (AsConfig *)malloc(sizeof(*latest));
+    if (!latest) return;
+    if (as_config_load(path, latest)) {
+        const AsConfig *edited = &st->cfg;
+        if (flags & AS_PREVIEW_MENU) latest->appearance.menu_bar = edited->appearance.menu_bar;
+        if (flags & AS_PREVIEW_DOCK) latest->appearance.dock = edited->appearance.dock;
+        if (flags & AS_PREVIEW_SIZE) {
+            if (flags & AS_PREVIEW_MENU) latest->menu_bar.height = edited->menu_bar.height;
+            if (flags & AS_PREVIEW_DOCK) {
+                latest->dock.icon_size = edited->dock.icon_size;
+                latest->dock.padding = edited->dock.padding;
+                latest->dock.magnification_max_scale = edited->dock.magnification_max_scale;
+            }
+        } else {
+            latest->appearance.linked = edited->appearance.linked;
+            latest->appearance.recent_color_count = edited->appearance.recent_color_count;
+            memcpy(latest->appearance.recent_colors, edited->appearance.recent_colors,
+                sizeof(latest->appearance.recent_colors));
+        }
+        memcpy(latest->appearance.preset, edited->appearance.preset, sizeof(latest->appearance.preset));
+        st->cfg = *latest;
+    }
+    free(latest);
+}
+
+void sp_commit(SpState *st)
+{
+    unsigned flags = st->preview_flags;
+    clear_settings_preview(st);
+    if (flags && !st->selftest) merge_preview_edits(st, flags);
     as_config_normalize(&st->cfg);
     if (st->selftest) return;
     sp_icons_request(st);
@@ -193,13 +233,13 @@ static void send_appearance_preview(SpState *st)
 
 void sp_preview_change(SpState *st, unsigned flags, BOOL final)
 {
-    memcpy(st->cfg.appearance.preset, "custom", sizeof("custom"));
+    st->preview_flags |= flags;
     if (final) {
+        memcpy(st->cfg.appearance.preset, "custom", sizeof("custom"));
         sp_commit(st);
         return;
     }
     if (st->selftest) return;
-    st->preview_flags |= flags;
     ULONGLONG since = GetTickCount64() - st->preview_sent;
     if (since >= 16) {
         KillTimer(st->hwnd, k_sp_timer_preview_send);
@@ -208,6 +248,12 @@ void sp_preview_change(SpState *st, unsigned flags, BOOL final)
         SetTimer(st->hwnd, k_sp_timer_preview_send, (UINT)(16 - since), NULL);
     }
     SetTimer(st->hwnd, k_sp_timer_preview_commit, 600, NULL);
+}
+
+void sp_preview_cancel(SpState *st)
+{
+    send_appearance_preview(st);
+    clear_settings_preview(st);
 }
 
 BOOL sp_post_core(SpState *st, UINT msg, WPARAM wp)
@@ -940,6 +986,8 @@ static LRESULT CALLBACK sp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         st->dpi = HIWORD(wparam);
         const RECT *r = (const RECT *)lparam;
         SetWindowPos(hwnd, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        sp_icons_request(st);
+        if (st->page == AS_SETTINGS_PAGE_APPEARANCE) sp_preview_wallpaper_request(st, FALSE);
         sp_invalidate(st);
         return 0;
     }
@@ -1081,7 +1129,7 @@ static LRESULT CALLBACK sp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
             send_appearance_preview(st);
         } else if (wparam == k_sp_timer_preview_commit && st->preview_flags) {
             if (st->drag.id || st->picker.open) send_appearance_preview(st);
-            else sp_commit(st);
+            else sp_preview_change(st, st->preview_flags, TRUE);
         } else if (wparam == k_sp_timer_search_flash) {
             if (GetTickCount64() >= st->search_flash_until) KillTimer(hwnd, k_sp_timer_search_flash);
             sp_invalidate(st);
@@ -1111,7 +1159,7 @@ static LRESULT CALLBACK sp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
                 sp_picker_close(st, TRUE);
                 ui_pass(st, UI_MEASURE);
             }
-            if (st->preview_flags) sp_commit(st);
+            if (st->preview_flags) sp_preview_change(st, st->preview_flags, TRUE);
         }
         if (st->capture) sp_capture_end(st);
         DestroyWindow(hwnd);
@@ -1225,10 +1273,12 @@ int as_panel_settings_run(HINSTANCE instance, const char *initial_page)
         PostMessageW(existing, AS_MSG_SETTINGS_SHOW_PAGE, (WPARAM)(INT_PTR)idx, 0);
         return 0;
     }
+    ULONGLONG opening = GetTickCount64();
     if (!as_render_init()) return 1;
 
     SpState *st = sp_state_new(instance);
     if (!st) { as_render_shutdown(); return 1; }
+    st->start_tick = opening;
     st->page = as_settings_parse_page(initial_page);
     as_config_init_defaults(&st->cfg);
     sp_load_config(st);
@@ -1245,7 +1295,6 @@ int as_panel_settings_run(HINSTANCE instance, const char *initial_page)
         return 1;
     }
     SetTimer(st->hwnd, k_sp_timer_poll, 1000, NULL);
-    sp_settings_search_init(st);
     sp_register_pin_drop(st);
     sp_icons_request(st);
     if (st->page == AS_SETTINGS_PAGE_APPEARANCE) sp_preview_wallpaper_request(st, FALSE);
@@ -1422,7 +1471,7 @@ static BOOL test_capture_settings(SpState *st)
     sp_load_logo(st);
     HBITMAP thumbnail = as_surface_wallpaper_thumbnail(MonitorFromWindow(st->hwnd, MONITOR_DEFAULTTOPRIMARY));
     if (thumbnail) {
-        AsBitmap *bmp = as_bitmap_from_hbitmap_sta(thumbnail, 0);
+        AsBitmap *bmp = as_bitmap_from_opaque_hbitmap_sta(thumbnail);
         st->wallpaper = as_bitmap_blur(bmp, 4);
         as_bitmap_destroy(bmp);
         DeleteObject(thumbnail);

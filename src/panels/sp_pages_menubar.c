@@ -26,6 +26,12 @@ void page_menubar(SpState *st)
     if (ui_buttons(st, appearance, 1, 0, 0) == 0) sp_set_page(st, AS_SETTINGS_PAGE_APPEARANCE);
     ui_group_begin(st);
     if (ui_toggle(st, L"\u663e\u793a\u83dc\u5355\u680f", NULL, &c->menu_bar.enabled)) sp_commit(st);
+    static const wchar_t *const shapes[] = {L"\u8d34\u9876", L"\u60ac\u6d6e"};
+    int shape = c->menu_bar.floating ? 1 : 0;
+    if (ui_segmented(st, L"\u83dc\u5355\u680f\u5f62\u6001", NULL, shapes, ARRAYSIZE(shapes), &shape)) {
+        c->menu_bar.floating = shape == 1;
+        sp_commit(st);
+    }
     double height = c->menu_bar.height;
     int change = ui_slider(st, L"\u9ad8\u5ea6", NULL, &height, 24, 40, 1, fmt_height, 0, 0);
     if (change != SP_SLIDE_NONE) {
@@ -86,6 +92,7 @@ void page_menubar(SpState *st)
         SpList list;
         int count = c->menu_bar.tray_layout_count;
         ui_list_begin(st, &list, 2, count, count, NULL);
+        list.hide_footer = TRUE;
         for (int i = 0; i < count; i++) {
             const AsTrayLayoutItem *it = &c->menu_bar.tray_layout[i];
             BOOL running = st->rt_ok && as_tray_layout_is_key_in_list(st->rt.running_tray_keys, it->key);
@@ -98,6 +105,9 @@ void page_menubar(SpState *st)
                 (running ? L"\u8fd0\u884c\u4e2d \u00b7 \u5df2\u663e\u793a" : L"\u672a\u8fd0\u884c \u00b7 \u5df2\u663e\u793a");
             row.sub_color = running && !it->hidden ? st->pal.ok : SP_NONE;
             row.locked = TRUE;
+            row.visibility_switch = TRUE;
+            row.visible = !it->hidden;
+            row.switch_enabled = c->menu_bar.tray_icons;
             ui_list_row_ex(st, &list, i, &row);
         }
         ui_list_end(st, &list, NULL, FALSE);
@@ -105,11 +115,9 @@ void page_menubar(SpState *st)
             as_tray_layout_move(&c->menu_bar, list.move_from, list.move_to - list.move_from);
             sp_commit(st);
         }
-        static const wchar_t *const actions[] = {L"\u5207\u6362\u6240\u9009\u56fe\u6807\u7684\u663e\u793a\u72b6\u6001"};
-        unsigned disabled = !c->menu_bar.tray_icons || list.selected < 0 ? 1u : 0u;
-        if (ui_buttons(st, actions, 1, 0, disabled) == 0) {
-            AsTrayLayoutItem *it = &c->menu_bar.tray_layout[list.selected];
-            as_tray_layout_set_hidden(&c->menu_bar, list.selected, !it->hidden);
+        if (list.switched >= 0) {
+            AsTrayLayoutItem *it = &c->menu_bar.tray_layout[list.switched];
+            as_tray_layout_set_hidden(&c->menu_bar, list.switched, !it->hidden);
             sp_commit(st);
         }
     }

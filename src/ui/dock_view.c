@@ -59,6 +59,7 @@ typedef struct {
     float x, y, icon_size, opacity;
 } DockBadge;
 
+static AsRoundedBackdrop g_backdrop;
 static AsWindow *g_win;
 static AsVisual *g_tray_visual;
 static AsVisual *g_sep_visuals[k_max_separators];
@@ -612,12 +613,12 @@ static void sync_backdrop(RECT plate_rc)
     BOOL visible = want && !g_topmost_hidden && IsWindowVisible(dock) && g_hide_t < 0.999f;
     OffsetRect(&plate_rc, g_origin.x, g_origin.y);
     AsBackdropSpec spec = { g_res.accent_state, g_res.accent_gradient, g_dark, AS_CORNER_DO_NOT_ROUND };
-    if (as_dock_backdrop_sync(dock, want, visible, plate_rc, plate_radius_px(), &spec)) return;
+    if (as_rounded_backdrop_sync(&g_backdrop, dock, want, visible, plate_rc, plate_radius_px(), &spec)) return;
     as_log_warn("Dock backdrop accent rejected; falling back to translucent");
     g_composition_failed = TRUE;
     resolve_surface();
     g_plate_dirty = TRUE;
-    as_dock_backdrop_destroy();
+    as_rounded_backdrop_destroy(&g_backdrop);
 }
 
 static void layout_spot(RECT plate_rc)
@@ -1191,7 +1192,7 @@ void as_dock_view_layout(HWND window, const RECT *work, UINT new_dpi, BOOL new_d
     RECT place_rc = { g_origin.x, g_origin.y, g_origin.x + width, g_origin.y + height };
     as_window_place_physical(g_win, place_rc, TRUE);
     commit_visual_layout();
-    as_dock_backdrop_restack(as_window_hwnd(g_win));
+    as_rounded_backdrop_restack(&g_backdrop, as_window_hwnd(g_win));
 }
 
 int as_dock_view_hit(int x, int y)
@@ -2004,7 +2005,7 @@ void as_dock_view_set_topmost(BOOL topmost, BOOL hide_when_not_topmost)
         as_window_set_topmost(g_win, topmost, hide_when_not_topmost);
         g_topmost_hidden = !topmost && hide_when_not_topmost;
         commit_visual_layout();
-        if (topmost) as_dock_backdrop_restack(as_window_hwnd(g_win));
+        if (topmost) as_rounded_backdrop_restack(&g_backdrop, as_window_hwnd(g_win));
     }
 }
 
@@ -2036,8 +2037,8 @@ void as_dock_view_get_surface(AsSurfaceResolved *out_resolved, int *out_backdrop
     if (out_resolved) *out_resolved = g_res;
     if (out_backdrop_state) {
         RECT rc;
-        HWND bd = as_dock_backdrop_hwnd();
-        *out_backdrop_state = (bd && as_dock_backdrop_rect(&rc)) ? g_res.accent_state : 0;
+        HWND bd = g_backdrop.hwnd;
+        *out_backdrop_state = (bd && as_rounded_backdrop_rect(&g_backdrop, &rc)) ? g_res.accent_state : 0;
     }
 }
 
@@ -2045,7 +2046,7 @@ void as_dock_view_commit_surface(void)
 {
     if (!g_win) return;
     commit_visual_layout();
-    as_dock_backdrop_restack(as_window_hwnd(g_win));
+    as_rounded_backdrop_restack(&g_backdrop, as_window_hwnd(g_win));
 }
 
 static BOOL selftest_badges(HWND window)
@@ -2235,7 +2236,7 @@ BOOL as_dock_view_selftest(HWND window, const RECT *work)
 static BOOL selftest_backdrop_matches_plate(void)
 {
     RECT brc;
-    if (!as_dock_backdrop_rect(&brc)) return FALSE;
+    if (!as_rounded_backdrop_rect(&g_backdrop, &brc)) return FALSE;
     RECT want = g_pin_tray_rect;
     OffsetRect(&want, g_origin.x, g_origin.y);
     return EqualRect(&brc, &want);
@@ -2299,7 +2300,7 @@ int as_dock_view_surface_selftest(HWND window, const RECT *work)
         if (g_res.effective != k_mats[i] && !fell_back) rc = 182;
         else if (state != expected) rc = 183;
         else if (expected != 0 && !selftest_backdrop_matches_plate()) rc = 184;
-        else if (expected == 0 && as_dock_backdrop_hwnd() != NULL) rc = 185;
+        else if (expected == 0 && g_backdrop.hwnd != NULL) rc = 185;
         else if (!selftest_region_equals(dock, base_rgn)) rc = 186;
         if (rc) as_log_warn("SelfTest A3 material %d: effective=%d state=%d expected=%d",
             i, (int)g_res.effective, state, expected);
@@ -2316,7 +2317,7 @@ int as_dock_view_surface_selftest(HWND window, const RECT *work)
         int state = -1;
         as_dock_view_get_surface(NULL, &state);
         if (g_res.effective != AS_MAT_SOLID || state != 0 || g_res.fill.a != 255 || !g_res.fallback_reason ||
-            as_dock_backdrop_hwnd() != NULL) rc = 187;
+            g_backdrop.hwnd != NULL) rc = 187;
     }
 
     if (!rc) {
@@ -2386,7 +2387,7 @@ int as_dock_view_surface_selftest(HWND window, const RECT *work)
 void as_dock_view_shutdown(void)
 {
     release_item_bitmaps();
-    as_dock_backdrop_destroy();
+    as_rounded_backdrop_destroy(&g_backdrop);
     if (g_win) {
         as_window_destroy(g_win);
         g_win = NULL;

@@ -102,5 +102,6 @@ int  as_tray_host_collect_running(AsTrayRunningInfo *out, int cap);
 void as_tray_host_format_running_keys(wchar_t *out, size_t cap);
 
 void as_tray_host_log_icons(const char *reason);
+BOOL as_tray_host_update_selftest(void);
 
 #endif

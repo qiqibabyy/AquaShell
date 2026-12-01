@@ -27,6 +27,9 @@ enum {
 BOOL as_menubar_init(HWND hwnd);
 void as_menubar_configure(BOOL show_seconds);
 void as_menubar_configure_from_config(const AsMenuBarConfig *cfg);
+void as_menubar_set_floating(BOOL floating);
+void as_menubar_hide_backdrop(void);
+BOOL as_menubar_backdrop_rect(RECT *out_screen_rect);
 void as_menubar_layout(RECT physical_rc, UINT dpi, BOOL dark, BOOL topmost);
 void as_menubar_set_topmost(BOOL topmost, BOOL hide_when_not_topmost);
 void as_menubar_set_active_app(const wchar_t *name);

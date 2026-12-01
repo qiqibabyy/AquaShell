@@ -35,6 +35,8 @@ enum {
 };
 
 #define AS_APPEARANCE_COPYDATA 0x41535056u
+#define AS_TRAY_ICON_COPYDATA 0x41535449u
+typedef struct { wchar_t key[160]; } AsSettingsTrayIconRequest;
 enum { AS_PREVIEW_MENU = 1, AS_PREVIEW_DOCK = 2, AS_PREVIEW_SIZE = 4 };
 typedef struct {
     uint32_t version, flags;

@@ -1,4 +1,5 @@
 #include "sp_widgets.h"
+#include "sp_color_picker.h"
 #include "../ui/surface_env.h"
 #include <commdlg.h>
 #include <shellapi.h>
@@ -205,6 +206,7 @@ void page_appearance(SpState *st)
     if (style->material != AS_MAT_CLEAR) {
         BOOL final = FALSE;
         AsColor custom = style->tint_custom;
+        BOOL cancelled = st->picker.owner == k_style_picker && st->picker.result == SP_PICK_CANCEL;
         int next = ui_swatches(st, L"\u8272\u8c03", NULL, k_style_picker, style_swatch(st, style), &custom,
             SP_SW_AUTO | SP_SW_ACCENT | SP_SW_CUSTOM, &final);
         if (next != SP_SWATCH_NONE) {
@@ -212,6 +214,7 @@ void page_appearance(SpState *st)
                 (next == SP_SWATCH_ACCENT ? AS_TINT_ACCENT : AS_TINT_CUSTOM);
             style->tint_custom = next >= 0 ? sp_swatch_color(next, st->dark) : custom;
             update_style(st, style, final);
+            if (cancelled) sp_preview_cancel(st);
         }
         style_slider(st, style, &style->opacity, L"\u4e0d\u900f\u660e\u5ea6", 100, fmt_percent);
     }
@@ -226,7 +229,7 @@ void page_appearance(SpState *st)
     if (style->material != AS_MAT_CLEAR) {
         ui_caption(st, L"\u5f62\u72b6\u4e0e\u8d28\u611f");
         ui_group_begin(st);
-        if (st->appearance_target || a->linked)
+        if (st->appearance_target || a->linked || cfg->menu_bar.floating)
             style_slider(st, style, &style->corner_radius, L"\u5706\u89d2", 32, fmt_dp);
         if (ui_toggle(st, L"\u63cf\u8fb9", NULL, &style->border)) update_style(st, style, TRUE);
         SpReveal reveal;
@@ -234,7 +237,8 @@ void page_appearance(SpState *st)
             style_slider(st, style, &style->border_opacity, L"\u63cf\u8fb9\u4e0d\u900f\u660e\u5ea6", 100, fmt_percent);
             ui_reveal_end(st, &reveal);
         }
-        style_slider(st, style, &style->shadow, L"\u9634\u5f71", 100, fmt_percent);
+        if (st->appearance_target || a->linked || cfg->menu_bar.floating)
+            style_slider(st, style, &style->shadow, L"\u9634\u5f71", 100, fmt_percent);
         if (ui_reveal_begin(st, k_reveal_glass, style->material == AS_MAT_LIQUID_GLASS, &reveal)) {
             style_slider(st, style, &style->highlight, L"\u9ad8\u5149", 100, fmt_percent);
             style_slider(st, style, &style->edge_thickness, L"\u8fb9\u7f18\u539a\u5ea6", 100, fmt_percent);

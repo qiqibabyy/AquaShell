@@ -1,4 +1,5 @@
 #include "menubar_view.h"
+#include "dock_backdrop.h"
 #include "../core/paths.h"
 #include "../render/render.h"
 #include "../status/menu_status.h"
@@ -28,6 +29,16 @@ typedef struct {
 static const float k_tray_shift_duration_sec = 0.150f;
 
 static AsWindow *g_win;
+static AsRoundedBackdrop g_backdrop;
+static RECT g_bar_rect;
+static BOOL g_floating;
+static BOOL g_backdrop_visible;
+static int g_region_w, g_region_h, g_region_radius;
+static AsWindow *g_shadow;
+static AsVisual *g_shadow_visual;
+static RECT g_shadow_rect;
+static int g_shadow_w, g_shadow_h, g_shadow_radius, g_shadow_pad;
+static float g_shadow_alpha;
 static AsVisual *g_bg_visual;
 static AsVisual *g_hover_visual;
 static AsVisual *g_slot_visuals[AS_BAR_COUNT];
@@ -132,6 +143,110 @@ static BOOL colors_equal(AsColor a, AsColor b)
     return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
 }
 
+static void sync_floating_region(int radius)
+{
+    HWND hwnd = as_window_hwnd(g_win);
+    if (!g_floating) {
+        if (g_region_w > 0 && SetWindowRgn(hwnd, NULL, FALSE)) g_region_w = g_region_h = 0;
+        g_region_radius = 0;
+        return;
+    }
+    if (g_region_radius == radius && g_region_w == g_bar_w && g_region_h == g_bar_h) return;
+    HRGN region = radius > 0 ? CreateRoundRectRgn(0, 0, g_bar_w + 1, g_bar_h + 1, radius * 2, radius * 2) :
+        CreateRectRgn(0, 0, g_bar_w, g_bar_h);
+    if (!region) return;
+    if (!SetWindowRgn(hwnd, region, FALSE)) {
+        DeleteObject(region);
+        return;
+    }
+    g_region_w = g_bar_w;
+    g_region_h = g_bar_h;
+    g_region_radius = radius;
+}
+
+static LRESULT CALLBACK shadow_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp)
+{
+    if (message == WM_NCHITTEST) return HTTRANSPARENT;
+    if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    return DefWindowProcW(hwnd, message, wp, lp);
+}
+
+static void destroy_shadow(void)
+{
+    if (!g_shadow) return;
+    HWND hwnd = as_window_hwnd(g_shadow);
+    as_window_destroy(g_shadow);
+    DestroyWindow(hwnd);
+    g_shadow = NULL;
+    g_shadow_visual = NULL;
+    g_shadow_w = g_shadow_h = 0;
+    SetRectEmpty(&g_shadow_rect);
+}
+
+static BOOL ensure_shadow(void)
+{
+    if (g_shadow) return TRUE;
+    static const wchar_t name[] = L"AquaShell.MenuBarShadow";
+    HINSTANCE instance = GetModuleHandleW(NULL);
+    WNDCLASSW cls = {0};
+    cls.lpszClassName = name;
+    cls.lpfnWndProc = shadow_proc;
+    cls.hInstance = instance;
+    if (!RegisterClassW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return FALSE;
+    HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST |
+        WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT, name, L"", WS_POPUP, 0, 0, 1, 1, NULL, NULL, instance, NULL);
+    if (!hwnd) return FALSE;
+    g_shadow = as_window_attach(hwnd);
+    if (!g_shadow) {
+        DestroyWindow(hwnd);
+        return FALSE;
+    }
+    g_shadow_visual = as_visual_create(g_shadow);
+    if (!g_shadow_visual) {
+        destroy_shadow();
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void sync_shadow(BOOL visible, int radius, float alpha)
+{
+    if (!visible || alpha <= 0.001f) {
+        destroy_shadow();
+        return;
+    }
+    if (!ensure_shadow()) return;
+    int pad = px(30);
+    if (g_shadow_w != g_bar_w || g_shadow_h != g_bar_h || g_shadow_radius != radius ||
+        g_shadow_pad != pad || g_shadow_alpha != alpha) {
+        AsPlateSpec plate = {0};
+        plate.radius = (float)radius;
+        plate.shadow_alpha = alpha;
+        plate.shadow_blur_px = (float)px(24);
+        plate.shadow_offset_y = (float)px(6);
+        plate.dp = (float)g_dpi / 96;
+        if (!as_visual_render_plate(g_shadow_visual, g_bar_w + pad * 2, g_bar_h + pad * 2,
+                (float)pad, (float)pad, (float)g_bar_w, (float)g_bar_h, &plate)) {
+            destroy_shadow();
+            return;
+        }
+        as_window_commit(g_shadow);
+        g_shadow_w = g_bar_w;
+        g_shadow_h = g_bar_h;
+        g_shadow_radius = radius;
+        g_shadow_pad = pad;
+        g_shadow_alpha = alpha;
+    }
+    RECT bounds = g_bar_rect;
+    InflateRect(&bounds, pad, pad);
+    HWND hwnd = as_window_hwnd(g_shadow);
+    if (!EqualRect(&bounds, &g_shadow_rect) || !IsWindowVisible(hwnd)) {
+        HWND front = as_rounded_backdrop_rect(&g_backdrop, NULL) ? g_backdrop.hwnd : as_window_hwnd(g_win);
+        if (SetWindowPos(hwnd, front, bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW)) g_shadow_rect = bounds;
+    }
+}
+
 static void sync_surface(void)
 {
     if (!g_win) return;
@@ -146,7 +261,27 @@ static void sync_surface(void)
 
     AsSurfaceResolved res;
     as_surface_resolve(&g_style, &env, FALSE, g_dpi, &res);
-    if (res.accent_state != g_applied_state || g_applied_dark != g_dark ||
+    int radius = g_floating ? (int)fminf(res.corner_px, (float)g_bar_h / 2.0f) : 0;
+    sync_floating_region(radius);
+    if (g_floating) {
+        if (g_applied_state != 0 || g_applied_dark != g_dark) {
+            AsBackdropSpec none = {0, {0}, g_dark, AS_CORNER_DO_NOT_ROUND};
+            as_window_set_backdrop(g_win, &none);
+            g_applied_state = 0;
+            g_applied_dark = g_dark;
+        }
+        AsBackdropSpec spec = {res.accent_state, res.accent_gradient, g_dark, AS_CORNER_DO_NOT_ROUND};
+        BOOL visible = g_backdrop_visible && IsWindowVisible(as_window_hwnd(g_win));
+        if (!as_rounded_backdrop_sync(&g_backdrop, as_window_hwnd(g_win), res.accent_state != 0,
+                visible, g_bar_rect, radius, &spec)) {
+            as_rounded_backdrop_destroy(&g_backdrop);
+            g_composition_failed = TRUE;
+            env.composition_failed = TRUE;
+            as_surface_resolve(&g_style, &env, FALSE, g_dpi, &res);
+        }
+        if (res.effective == AS_MAT_ACRYLIC) res.fill = res.accent_gradient;
+        sync_shadow(visible, radius, res.shadow_alpha);
+    } else if (res.accent_state != g_applied_state || g_applied_dark != g_dark ||
         !colors_equal(res.accent_gradient, g_applied_gradient)) {
         AsBackdropSpec spec = { res.accent_state, res.accent_gradient, g_dark, AS_CORNER_DO_NOT_ROUND };
         if (!as_window_set_backdrop(g_win, &spec) && res.accent_state != 0) {
@@ -799,15 +934,20 @@ static void rebuild_menubar_visuals(void)
 
     AsPlateSpec plate;
     memset(&plate, 0, sizeof(plate));
+    plate.radius = g_floating ? (float)g_region_radius : 0.0f;
     plate.fill = g_res.fill;
     plate.border = g_res.border;
-    plate.border_px = 1.0f;
+    plate.border_px = (g_floating && g_res.accent_state != 0) ? 1.5f : 1.0f;
+    if (g_floating && g_res.accent_state && !plate.border.a) {
+        plate.border = g_res.fill;
+        plate.border.a = 40;
+    }
     plate.noise = g_res.noise;
     plate.highlight = g_res.highlight;
     plate.edge = g_res.edge;
     plate.dp = (float)g_dpi / 96.0f;
     plate.dark = g_dark;
-    plate.bar = TRUE;
+    plate.bar = !g_floating;
     as_visual_render_plate(g_bg_visual, g_bar_w, g_bar_h, 0.0f, 0.0f, (float)g_bar_w, (float)g_bar_h, &plate);
     as_visual_set_transform(g_bg_visual, 0.0f, 0.0f, 1.0f, 1.0f);
 
@@ -951,6 +1091,27 @@ static void rebuild_menubar_visuals(void)
     as_window_commit(g_win);
 }
 
+void as_menubar_set_floating(BOOL floating)
+{
+    if (g_floating == floating) return;
+    g_floating = floating;
+    g_applied_state = -1;
+    g_composition_failed = FALSE;
+    if (!floating) as_menubar_hide_backdrop();
+}
+
+void as_menubar_hide_backdrop(void)
+{
+    g_backdrop_visible = FALSE;
+    as_rounded_backdrop_destroy(&g_backdrop);
+    destroy_shadow();
+}
+
+BOOL as_menubar_backdrop_rect(RECT *out_screen_rect)
+{
+    return as_rounded_backdrop_rect(&g_backdrop, out_screen_rect);
+}
+
 void as_menubar_layout(RECT physical_rc, UINT dpi, BOOL dark, BOOL topmost)
 {
     if (!g_win) return;
@@ -961,20 +1122,25 @@ void as_menubar_layout(RECT physical_rc, UINT dpi, BOOL dark, BOOL topmost)
     g_dark = dark;
     g_bar_w = physical_rc.right - physical_rc.left;
     g_bar_h = physical_rc.bottom - physical_rc.top;
+    g_bar_rect = physical_rc;
+    g_backdrop_visible = topmost;
 
     if (theme_changed) {
         g_theme_loaded = TRUE;
-        sync_surface();
+        g_composition_failed = FALSE;
     }
 
     as_window_place_physical(g_win, physical_rc, topmost);
     rebuild_menubar_visuals();
+    if (topmost) as_rounded_backdrop_restack(&g_backdrop, as_window_hwnd(g_win));
 }
 
 void as_menubar_set_topmost(BOOL topmost, BOOL hide_when_not_topmost)
 {
     if (g_win) {
+        if (!topmost) as_menubar_hide_backdrop();
         as_window_set_topmost(g_win, topmost, hide_when_not_topmost);
+        if (topmost) as_rounded_backdrop_restack(&g_backdrop, as_window_hwnd(g_win));
     }
 }
 
@@ -1088,11 +1254,15 @@ BOOL as_menubar_set_surface(const AsSurfaceStyle *style, const AsSurfaceEnv *env
 void as_menubar_get_surface(AsSurfaceResolved *out_resolved, int *out_backdrop_state)
 {
     if (out_resolved) *out_resolved = g_res;
-    if (out_backdrop_state) *out_backdrop_state = as_window_backdrop_state(g_win);
+    if (out_backdrop_state) *out_backdrop_state = g_floating ?
+        (as_menubar_backdrop_rect(NULL) ? g_res.accent_state : 0) : as_window_backdrop_state(g_win);
 }
 
 void as_menubar_shutdown(void)
 {
+    as_menubar_hide_backdrop();
+    g_floating = FALSE;
+    g_region_w = g_region_h = g_region_radius = 0;
     if (g_logo_bmp) { as_bitmap_destroy(g_logo_bmp); g_logo_bmp = NULL; }
     if (g_control_bmp) { as_bitmap_destroy(g_control_bmp); g_control_bmp = NULL; }
     if (g_win) {

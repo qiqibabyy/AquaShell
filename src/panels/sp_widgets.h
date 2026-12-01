@@ -32,6 +32,7 @@ typedef struct {
     AsColor sub_color;  /* a == 0 uses the secondary text colour */
     BOOL locked;
     BOOL warn;
+    BOOL visibility_switch, visible, switch_enabled;
 } SpListRowSpec;
 
 typedef struct {
@@ -46,8 +47,8 @@ typedef struct {
     BOOL selected_locked;
     /* results */
     int move_from, move_to;
-    int remove, activate;
-    BOOL add, minus, extra;
+    int remove, activate, switched;
+    BOOL add, minus, extra, hide_footer;
     /* dragged row, painted last so it floats above the others */
     BOOL drag_valid;
     const AsBitmap *drag_icon;

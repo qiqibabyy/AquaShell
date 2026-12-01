@@ -113,6 +113,7 @@ static struct {
     int live_windows;
     int live_visuals;
     volatile LONG live_bitmaps;
+    uint64_t window_commits;
 } g_rc;
 
 template <typename T>
@@ -315,6 +316,7 @@ extern "C" AsRenderStats as_render_get_stats(void)
     s.live_windows = g_rc.live_windows;
     s.live_visuals = g_rc.live_visuals;
     s.live_bitmaps = (int)InterlockedCompareExchange(&g_rc.live_bitmaps, 0, 0);
+    s.window_commits = g_rc.window_commits;
     s.initialized = g_rc.initialized;
     s.using_dcomp_clock = g_rc.wait_clock_fn != nullptr;
     s.using_hardware_gpu = g_rc.hardware_gpu;
@@ -578,16 +580,31 @@ extern "C" AsBitmap *as_bitmap_load_shell(const wchar_t *shell_or_exe,
     return bitmap_load_shell_with_wic(g_rc.wic_factory, shell_or_exe, fallback_icon_file, icon_index, target_px);
 }
 
-extern "C" AsBitmap *as_bitmap_from_hicon(HICON icon, int target_px)
+static AsBitmap *bitmap_from_hicon(IWICImagingFactory *wic, HICON icon, int target_px)
 {
-    if (!icon || !g_rc.wic_factory) return nullptr;
+    if (!icon || !wic) return nullptr;
     IWICBitmap *wic_bmp = nullptr;
     AsBitmap *result = nullptr;
-    if (SUCCEEDED(g_rc.wic_factory->CreateBitmapFromHICON(icon, &wic_bmp)) && wic_bmp) {
-        result = bitmap_from_wic_source_ex(g_rc.wic_factory, wic_bmp, target_px);
+    if (SUCCEEDED(wic->CreateBitmapFromHICON(icon, &wic_bmp)) && wic_bmp) {
+        result = bitmap_from_wic_source_ex(wic, wic_bmp, target_px);
         wic_bmp->Release();
     }
     return result;
+}
+
+extern "C" AsBitmap *as_bitmap_from_hicon(HICON icon, int target_px)
+{
+    return bitmap_from_hicon(g_rc.wic_factory, icon, target_px);
+}
+
+extern "C" AsBitmap *as_bitmap_from_hicon_sta(HICON icon, int target_px)
+{
+    IWICImagingFactory *wic = nullptr;
+    if (!icon || FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+            __uuidof(IWICImagingFactory), (void **)&wic))) return nullptr;
+    AsBitmap *bitmap = bitmap_from_hicon(wic, icon, target_px);
+    safe_release(wic);
+    return bitmap;
 }
 
 extern "C" BOOL as_bitmap_save_png_file(const AsBitmap *bmp, const wchar_t *path)
@@ -595,19 +612,29 @@ extern "C" BOOL as_bitmap_save_png_file(const AsBitmap *bmp, const wchar_t *path
     return bitmap_save_png_with_wic(g_rc.wic_factory, bmp, path);
 }
 
-extern "C" AsBitmap *as_bitmap_from_hbitmap_sta(HBITMAP bitmap, int target_px)
+static AsBitmap *bitmap_from_hbitmap_sta(HBITMAP bitmap, int target_px, WICBitmapAlphaChannelOption alpha)
 {
     IWICImagingFactory *wic = nullptr;
     if (!bitmap || FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
             __uuidof(IWICImagingFactory), (void **)&wic))) return nullptr;
     IWICBitmap *source = nullptr;
     AsBitmap *result = nullptr;
-    if (SUCCEEDED(wic->CreateBitmapFromHBITMAP(bitmap, nullptr, WICBitmapUsePremultipliedAlpha, &source))) {
+    if (SUCCEEDED(wic->CreateBitmapFromHBITMAP(bitmap, nullptr, alpha, &source))) {
         result = bitmap_from_wic_source_ex(wic, source, target_px);
         source->Release();
     }
     wic->Release();
     return result;
+}
+
+extern "C" AsBitmap *as_bitmap_from_hbitmap_sta(HBITMAP bitmap, int target_px)
+{
+    return bitmap_from_hbitmap_sta(bitmap, target_px, WICBitmapUsePremultipliedAlpha);
+}
+
+extern "C" AsBitmap *as_bitmap_from_opaque_hbitmap_sta(HBITMAP bitmap)
+{
+    return bitmap_from_hbitmap_sta(bitmap, 0, WICBitmapIgnoreAlpha);
 }
 
 extern "C" AsBitmap *as_bitmap_load_file_sta(const wchar_t *path)
@@ -905,8 +932,9 @@ extern "C" void as_window_set_root_transform(AsWindow *win, float opacity, float
 extern "C" BOOL as_window_commit(AsWindow *win)
 {
     (void)win;
-    if (!g_rc.dcomp_device) return FALSE;
-    return SUCCEEDED(g_rc.dcomp_device->Commit());
+    if (!g_rc.dcomp_device || FAILED(g_rc.dcomp_device->Commit())) return FALSE;
+    g_rc.window_commits++;
+    return TRUE;
 }
 
 extern "C" int as_window_hit_test(const AsWindow *win, POINT client_pt, RECT *out_hit_rect)
@@ -3263,8 +3291,9 @@ extern "C" void as_canvas_draw_plate(AsCanvas *canvas, float x, float y, float w
 
 extern "C" AsBitmap *as_bitmap_blur(const AsBitmap *src, float sigma)
 {
-    ID2D1DeviceContext *dc = g_rc.d2d_context;
-    if (!src || !dc) return nullptr;
+    if (!src || !g_rc.d2d_device) return nullptr;
+    ID2D1DeviceContext *dc = nullptr;
+    if (FAILED(g_rc.d2d_device->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &dc))) return nullptr;
     static const GUID gaussian = {0x1feb6d69, 0x2fe6, 0x4ac9, {0x8c, 0x58, 0x1d, 0x7f, 0x93, 0xe7, 0xa6, 0xa5}};
     ID2D1Bitmap1 *input = nullptr, *output = nullptr, *readback = nullptr;
     ID2D1Effect *effect = nullptr;
@@ -3279,15 +3308,14 @@ extern "C" AsBitmap *as_bitmap_blur(const AsBitmap *src, float sigma)
             effect->SetInput(0, input);
             effect->SetValue(0, sigma);
             effect->SetValue(2, (UINT32)D2D1_BORDER_MODE_HARD);
-            ID2D1Image *saved = nullptr;
-            dc->GetTarget(&saved);
             dc->SetTarget(output);
             dc->BeginDraw();
             dc->Clear(D2D1::ColorF(0, 0, 0, 0));
-            dc->DrawImage(effect);
+            D2D1_POINT_2F origin = D2D1::Point2F();
+            D2D1_RECT_F region = D2D1::RectF(0, 0, (float)size.width, (float)size.height);
+            dc->DrawImage(effect, &origin, &region, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
             HRESULT rendered = dc->EndDraw();
-            dc->SetTarget(saved);
-            safe_release(saved);
+            dc->SetTarget(nullptr);
 
             p.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
             D2D1_MAPPED_RECT data{};
@@ -3314,5 +3342,6 @@ extern "C" AsBitmap *as_bitmap_blur(const AsBitmap *src, float sigma)
     safe_release(readback);
     safe_release(output);
     safe_release(input);
+    safe_release(dc);
     return result;
 }

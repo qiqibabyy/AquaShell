@@ -476,10 +476,11 @@ static void feed_attention(AsTrayIcon *e)
     as_attention_on_tray_icon(e->serial, e->key, &id, blank ? 0 : e->icon_hash, blank, GetTickCount64());
 }
 
-static void apply_fields(AsTrayIcon *e, const AsNotifyIconData32 *nid, size_t nid_bytes)
+static BOOL apply_fields(AsTrayIcon *e, const AsNotifyIconData32 *nid, size_t nid_bytes)
 {
     UINT flags = nid->uFlags;
     BOOL was_hidden = e->hidden;
+    BOOL was_visible = is_visible_entry(e);
     BOOL icon_changed = FALSE;
     HICON old_icon = NULL;
     UINT32 old_hash = e->icon_hash;
@@ -490,11 +491,19 @@ static void apply_fields(AsTrayIcon *e, const AsNotifyIconData32 *nid, size_t ni
         HICON src = (HICON)handle_from32(nid->hIcon);
         /* Explorer keeps the slot when a shown icon is set to NULL (WeChat blinks this way) */
         HICON copy = src ? CopyIcon(src) : (e->icon && blank_icon() ? CopyIcon(g_blank_icon) : NULL);
-        old_icon = e->icon;
-        e->icon = copy;
-        e->icon_gen++;
-        icon_signature(e->icon, &e->icon_hash, &e->icon_blank);
-        icon_changed = TRUE;
+        UINT32 hash;
+        BOOL blank;
+        icon_signature(copy, &hash, &blank);
+        if (copy && e->icon && hash && hash == e->icon_hash && blank == e->icon_blank) {
+            DestroyIcon(copy);
+        } else if (copy || (!src && e->icon)) {
+            old_icon = e->icon;
+            e->icon = copy;
+            e->icon_gen++;
+            e->icon_hash = hash;
+            e->icon_blank = blank;
+            icon_changed = TRUE;
+        }
     }
     if (flags & NIF_TIP) {
         size_t tip_chars = ARRAYSIZE(nid->szTip);
@@ -534,7 +543,35 @@ static void apply_fields(AsTrayIcon *e, const AsNotifyIconData32 *nid, size_t ni
         }
     }
     if (old_icon) DestroyIcon(old_icon);
+    /* Tooltips and click callbacks are read directly from the entry. A periodic
+       tooltip update must not rebuild either shell bar when its icon is unchanged. */
+    return icon_changed || was_hidden != e->hidden || was_visible != is_visible_entry(e);
 }
+
+BOOL as_tray_host_update_selftest(void)
+{
+    AsTrayIcon icon = {0};
+    AsNotifyIconData32 data = {0};
+    data.uFlags = NIF_ICON;
+    HICON shared = LoadIconW(NULL, IDI_APPLICATION);
+    if (!shared) return FALSE;
+    data.hIcon = (DWORD)(ULONG_PTR)shared;
+    BOOL first_changed = apply_fields(&icon, &data, sizeof(data));
+    UINT generation = icon.icon_gen;
+    BOOL duplicate_changed = apply_fields(&icon, &data, sizeof(data));
+    data.uFlags = NIF_TIP;
+    lstrcpynW(data.szTip, L"New tooltip", ARRAYSIZE(data.szTip));
+    BOOL tip_changed = apply_fields(&icon, &data, sizeof(data));
+    BOOL ok = first_changed && !duplicate_changed && !tip_changed && icon.icon_gen == generation &&
+        wcscmp(icon.tip, L"New tooltip") == 0;
+    data.uFlags = NIF_STATE;
+    data.dwStateMask = NIS_HIDDEN;
+    data.dwState = NIS_HIDDEN;
+    ok = apply_fields(&icon, &data, sizeof(data)) && ok;
+    if (icon.icon) DestroyIcon(icon.icon);
+    return ok;
+}
+
 
 static LRESULT handle_notify_copydata(const COPYDATASTRUCT *cds)
 {
@@ -605,10 +642,14 @@ static LRESULT handle_notify_copydata(const COPYDATASTRUCT *cds)
     case NIM_MODIFY:
         if (idx >= 0) {
             AsTrayIcon *e = &g_icons[idx];
-            if (use_guid && owner && IsWindow(owner)) { e->owner = owner; e->uid = nid.uID; }
-            apply_fields(e, &nid, nid_bytes);
+            BOOL owner_changed = FALSE;
+            if (use_guid && owner && IsWindow(owner)) {
+                owner_changed = e->owner != owner || e->uid != nid.uID;
+                e->owner = owner;
+                e->uid = nid.uID;
+            }
+            changed = apply_fields(e, &nid, nid_bytes) || owner_changed;
             ok = TRUE;
-            changed = TRUE;
         }
         break;
     case NIM_DELETE:

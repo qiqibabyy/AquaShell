@@ -7,6 +7,7 @@
 #include "../apps/pin_resolve_shell.h"
 #include "../apps/window_scan.h"
 #include "../core/paths.h"
+#include "../core/log.h"
 #include "../ui/dock_drop.h"
 #include <objbase.h>
 #include <shellapi.h>
@@ -57,19 +58,44 @@ static AsBitmap *load_pin_icon(const AsPinnedApp *pin, int px)
     return source[0] ? as_icon_cache_load_sta(source, NULL, 0, px) : NULL;
 }
 
+static AsBitmap *load_live_tray_icon(HWND settings, const wchar_t *key, int px)
+{
+    HWND core = sp_core_hwnd();
+    if (!core) return NULL;
+    AsSettingsTrayIconRequest req = {0};
+    lstrcpynW(req.key, key, ARRAYSIZE(req.key));
+    COPYDATASTRUCT copy = {AS_TRAY_ICON_COPYDATA, sizeof(req), &req};
+    DWORD_PTR result = 0;
+    if (!SendMessageTimeoutW(core, WM_COPYDATA, (WPARAM)settings, (LPARAM)&copy, SMTO_ABORTIFHUNG, 30, &result) ||
+        !result) return NULL;
+    HICON icon = CopyIcon((HICON)result);
+    if (!icon) return NULL;
+    AsBitmap *bitmap = as_bitmap_from_hicon_sta(icon, px);
+    DestroyIcon(icon);
+    return bitmap;
+}
+
 static DWORD WINAPI icon_worker(void *ctx)
 {
     SpPinIcons *icons = (SpPinIcons *)ctx;
+    ULONGLONG started = GetTickCount64();
+    int loaded = 0;
     HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     if (SUCCEEDED(hr)) {
         for (int i = 0; i < icons->count && !InterlockedCompareExchange(&icons->cancelled, 0, 0); i++) {
             SpIconRow *r = &icons->rows[i];
             r->available = icons->page == AS_SETTINGS_PAGE_MENUBAR || as_apps_target_exists(&r->pin);
-            r->bitmap = load_pin_icon(&r->pin, icons->px);
+            if (icons->page == AS_SETTINGS_PAGE_MENUBAR)
+                r->bitmap = load_live_tray_icon(icons->hwnd, r->pin.id, icons->px);
+            if (!r->bitmap) r->bitmap = load_pin_icon(&r->pin, icons->px);
+            if (r->bitmap) loaded++;
             InterlockedExchange(&r->ready, 1);
             PostMessageW(icons->hwnd, k_sp_msg_icons_ready, 0, 0);
         }
         CoUninitialize();
+        if (!InterlockedCompareExchange(&icons->cancelled, 0, 0))
+            as_log_info("Settings list icons: page=%d loaded=%d/%d in %llu ms",
+                (int)icons->page, loaded, icons->count, (unsigned long long)(GetTickCount64() - started));
     }
     release_icons(icons);
     return 0;
@@ -243,15 +269,23 @@ void sp_relink_pin(SpState *st, int index)
     AsPinCandidate candidate;
     if (!pick_items(st, _wcsicmp(old->kind, L"folder") == 0, &candidate, 1)) return;
     int duplicate = as_pin_find_duplicate(&st->cfg, &candidate);
-    if (duplicate >= 0 && duplicate != index) {
+    int existing = as_apps_find_existing_pin(&st->cfg, &candidate.pin);
+    if ((duplicate >= 0 && duplicate != index) || (existing >= 0 && existing != index)) {
         sp_notice(st, L"\u8be5\u9879\u76ee\u5df2\u5728 Dock \u4e2d");
         return;
     }
     if (as_pin_is_files_zone(old) == as_pin_is_files_zone(&candidate.pin)) {
         *old = candidate.pin;
     } else {
-        as_pins_remove_by_id(&st->cfg, old->id);
-        insert_pin(st, &candidate);
+        AsPinnedApp saved = *old;
+        BOOL files = as_pin_is_files_zone(&candidate.pin);
+        if (!as_pins_remove_by_id(&st->cfg, saved.id)) return;
+        int at = as_pins_zone_insert_index(&st->cfg, files, as_pins_zone_count(&st->cfg, files));
+        if (!as_pins_insert(&st->cfg, &candidate.pin, at)) {
+            as_pins_insert(&st->cfg, &saved, index);
+            sp_notice(st, L"\u65e0\u6cd5\u66ff\u6362\u56fa\u5b9a\u9879\u76ee");
+            return;
+        }
     }
     sp_commit(st);
     sp_notice(st, L"\u5df2\u66f4\u65b0\u56fa\u5b9a\u9879\u76ee");

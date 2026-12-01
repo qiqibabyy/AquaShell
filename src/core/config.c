@@ -272,6 +272,7 @@ void as_config_normalize(AsConfig *cfg)
     }
     cfg->dock.pinned_count = valid_pins;
 
+    cfg->menu_bar.floating = cfg->menu_bar.floating ? TRUE : FALSE;
     if (cfg->menu_bar.height < 24) cfg->menu_bar.height = 24;
     if (cfg->menu_bar.height > 40) cfg->menu_bar.height = 40;
     if (cfg->menu_bar.monitor != AS_MONITOR_PRIMARY && cfg->menu_bar.monitor != AS_MONITOR_CURSOR) {
@@ -1046,6 +1047,12 @@ static BOOL parse_menubar_field(const char *key, JsonReader *r, void *ctx)
     char buf[32];
     if (ascii_icmp(key, "enabled") == 0) return jr_parse_bool(r, &m->enabled);
     if (ascii_icmp(key, "height") == 0) return jr_parse_int_field(r, &m->height);
+    if (ascii_icmp(key, "style") == 0) {
+        char style[24] = {0};
+        if (!jr_parse_string_or_null_utf8(r, style, sizeof(style))) return FALSE;
+        m->floating = ascii_icmp(style, "floating") == 0;
+        return TRUE;
+    }
     if (ascii_icmp(key, "monitor") == 0) {
         if (!jr_parse_string_or_null_utf8(r, buf, sizeof(buf))) return FALSE;
         m->monitor = parse_monitor_str(buf);
@@ -1466,15 +1473,29 @@ size_t as_aquatheme_serialize(const AsAppearancePreset *preset, char *out, size_
     return w.len;
 }
 
+static BOOL atomic_write_json(const wchar_t *path, const char *data, DWORD len)
+{
+    if (!path || !path[0]) return FALSE;
+    wchar_t tmp[AS_PATH_CAP];
+    int n = swprintf(tmp, ARRAYSIZE(tmp), L"%ls.%lu.%lu.tmp", path,
+        (unsigned long)GetCurrentProcessId(), (unsigned long)GetCurrentThreadId());
+    if (n <= 0 || n >= (int)ARRAYSIZE(tmp)) return FALSE;
+    HANDLE file = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return FALSE;
+    DWORD written = 0;
+    BOOL ok = WriteFile(file, data, len, &written, NULL) && written == len && FlushFileBuffers(file);
+    CloseHandle(file);
+    if (ok) ok = MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!ok) DeleteFileW(tmp);
+    return ok;
+}
+
 BOOL as_aquatheme_save(const wchar_t *path, const AsAppearancePreset *preset)
 {
     char json[4096];
     size_t n = as_aquatheme_serialize(preset, json, sizeof(json));
     if (!n || n >= sizeof(json)) return FALSE;
-    FILE *file = _wfopen(path, L"wb");
-    if (!file) return FALSE;
-    BOOL ok = fwrite(json, 1, n, file) == n;
-    return fclose(file) == 0 && ok;
+    return atomic_write_json(path, json, (DWORD)n);
 }
 
 size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t out_cap)
@@ -1590,6 +1611,7 @@ size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t o
     jw_cstr(&w, "  \"menuBar\": {\r\n");
     jw_fmt(&w, "    \"enabled\": %s,\r\n", cfg->menu_bar.enabled ? "true" : "false");
     jw_fmt(&w, "    \"height\": %d,\r\n", cfg->menu_bar.height);
+    jw_fmt(&w, "    \"style\": \"%s\",\r\n", cfg->menu_bar.floating ? "floating" : "attached");
     jw_cstr(&w, "    \"monitor\": "); jw_escaped_utf8(&w, monitor_to_str(cfg->menu_bar.monitor)); jw_cstr(&w, ",\r\n");
     jw_cstr(&w, "    \"clockFormat\": "); jw_escaped_wide(&w, cfg->menu_bar.clock_format); jw_cstr(&w, ",\r\n");
     jw_fmt(&w, "    \"showSeconds\": %s,\r\n", cfg->menu_bar.show_seconds ? "true" : "false");
@@ -1698,35 +1720,9 @@ BOOL as_config_save_to_path(const wchar_t *path, const AsConfig *cfg)
     if (!buf) return FALSE;
     as_config_serialize_json(cfg, buf, needed + 4);
 
-    wchar_t tmp[AS_PATH_CAP];
-    if (swprintf(tmp, ARRAYSIZE(tmp), L"%ls.tmp", path) <= 0) {
-        free(buf);
-        return FALSE;
-    }
-
-    HANDLE h = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) {
-        free(buf);
-        return FALSE;
-    }
-
-    DWORD written = 0;
-    BOOL ok = WriteFile(h, buf, (DWORD)needed, &written, NULL) &&
-              written == (DWORD)needed &&
-              FlushFileBuffers(h);
-    CloseHandle(h);
+    BOOL ok = atomic_write_json(path, buf, (DWORD)needed);
     free(buf);
-
-    if (!ok) {
-        DeleteFileW(tmp);
-        return FALSE;
-    }
-
-    if (!MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(tmp);
-        return FALSE;
-    }
-    return TRUE;
+    return ok;
 }
 
 static void backup_corrupt_config(const wchar_t *path, wchar_t *out_backup, size_t backup_cap)
