@@ -11,12 +11,14 @@ typedef enum {
     AS_DOCK_ACTION_NONE = 0,
     AS_DOCK_ACTION_CLICK,
     AS_DOCK_ACTION_REORDER,
-    AS_DOCK_ACTION_UNPIN
+    AS_DOCK_ACTION_UNPIN,
+    AS_DOCK_ACTION_PIN
 } AsDockMouseActionKind;
 
 typedef struct {
     AsDockMouseActionKind kind;
     int clicked_index;
+    int pin_index;
     wchar_t unpin_id[260];
     wchar_t reordered_ids[AS_MAX_PINNED_APPS][260];
     int reordered_count;
@@ -38,6 +40,9 @@ void as_dock_view_leave(HWND window);
 BOOL as_dock_view_is_dragging(void);
 BOOL as_dock_view_is_hovering(void);
 int  as_dock_view_pin_index_at(int client_x);
+int as_dock_view_pin_drop_index(POINT pt, BOOL fixed_only);
+void as_dock_view_set_pin_drop_hint(int index);
+void as_dock_view_set_pin_limit_notice(BOOL show);
 
 /* Launch bounce & failure shake animations (PRD A6) */
 void as_dock_view_start_bounce(const wchar_t *key);

@@ -559,7 +559,7 @@ void as_catalog_pin_from_entry(const AsAppEntry *e, AsPinnedApp *out_pin)
     memset(out_pin, 0, sizeof(*out_pin));
     swprintf(out_pin->id, ARRAYSIZE(out_pin->id), L"pin:%ls", e->id);
     lstrcpynW(out_pin->name, e->name, ARRAYSIZE(out_pin->name));
-    lstrcpynW(out_pin->kind, e->kind, ARRAYSIZE(out_pin->kind));
+    lstrcpynW(out_pin->kind, !_wcsicmp(e->kind, L"uwp") ? L"aumid" : e->kind, ARRAYSIZE(out_pin->kind));
     lstrcpynW(out_pin->target, e->launch_target, ARRAYSIZE(out_pin->target));
     if (!wide_ends_with_ci(e->launch_target, L".lnk")) {
         lstrcpynW(out_pin->args, e->args, ARRAYSIZE(out_pin->args));

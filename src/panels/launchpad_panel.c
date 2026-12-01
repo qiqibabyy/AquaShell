@@ -41,7 +41,9 @@ enum {
     LP_CMD_MOVE_PREV = 2,
     LP_CMD_MOVE_NEXT = 3,
     LP_CMD_REMOVE = 4,
-    LP_CMD_ADD = 5
+    LP_CMD_ADD = 5,
+    LP_CMD_DOCK_ADD,
+    LP_CMD_DOCK_REMOVE
 };
 
 static const KNOWNFOLDERID k_lp_folder_desktop = {
@@ -148,6 +150,7 @@ typedef struct {
     /* Swipe tracking */
     BOOL pointer_down;
     int pointer_down_hit;
+    BOOL dragging_to_dock;
     POINT pointer_down_pt;
     BOOL swiped;
 
@@ -1105,6 +1108,33 @@ static void lp_open_add_dialog(LpState *st)
 
 /* --- Context Menu --- */
 
+static LRESULT lp_send_dock_request(LpState *st, AsLaunchpadDockAction action, int index, POINT pt)
+{
+    if (st->selftest_mode) return AS_LP_DOCK_FAILED;
+    HWND core = FindWindowW(L"AquaShell.MenuBar", NULL);
+    if (!core) return AS_LP_DOCK_FAILED;
+    AsLaunchpadDockRequest request = {0};
+    request.action = action;
+    request.screen = pt;
+    if (index >= 0 && index < st->app_count) request.item = st->items[index];
+    COPYDATASTRUCT packet = { AS_LP_DOCK_COPYDATA, sizeof(request), &request };
+    DWORD_PTR response = 0;
+    if (!SendMessageTimeoutW(core, WM_COPYDATA, (WPARAM)st->hwnd, (LPARAM)&packet,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, action == AS_LP_DOCK_PREVIEW ? 60 : 450, &response)) {
+        return AS_LP_DOCK_FAILED;
+    }
+    return (LRESULT)response;
+}
+
+static int lp_pressed_app(const LpState *st)
+{
+    int i = st->pointer_down_hit - LP_HIT_SLOT_BASE;
+    if (i < 0 || i >= k_lp_max_slots || !st->slots[i].active || st->slots[i].is_add_tile) return -1;
+    RECT remove = lp_slot_remove_rect(st, &st->slots[i]);
+    if (PtInRect(&remove, st->pointer_down_pt)) return -1;
+    return st->slots[i].app_index;
+}
+
 static void lp_on_menu_select(int cmd_id, void *ctx)
 {
     LpState *st = (LpState *)ctx;
@@ -1131,6 +1161,11 @@ static void lp_on_menu_select(int cmd_id, void *ctx)
         break;
     case LP_CMD_ADD:
         lp_open_add_dialog(st);
+        break;
+    case LP_CMD_DOCK_ADD:
+    case LP_CMD_DOCK_REMOVE:
+        lp_send_dock_request(st, cmd_id == LP_CMD_DOCK_ADD ? AS_LP_DOCK_ADD : AS_LP_DOCK_REMOVE,
+            st->ctx_app_index, (POINT){0});
         break;
     default:
         break;
@@ -1168,6 +1203,16 @@ static void lp_show_context_menu(LpState *st, POINT client_pt)
         entries[n].enabled = TRUE;
         entries[n].bold = TRUE;
         n++;
+
+        LRESULT pin_status = lp_send_dock_request(st, AS_LP_DOCK_QUERY, idx, (POINT){0});
+        if (pin_status != AS_LP_DOCK_FAILED) {
+            BOOL pinned = pin_status == AS_LP_DOCK_PINNED;
+            lstrcpynW(entries[n].text, pinned ? L"\u4ECE Dock \u4E2D\u79FB\u9664"
+                : L"\u6DFB\u52A0\u5230 Dock", ARRAYSIZE(entries[n].text));
+            entries[n].command_id = pinned ? LP_CMD_DOCK_REMOVE : LP_CMD_DOCK_ADD;
+            entries[n].enabled = TRUE;
+            n++;
+        }
 
         if (!lp_is_searching(st) && st->app_count > 1) {
             lstrcpynW(entries[n].text, L"\x524D\x79FB\x4E00\x4F4D", ARRAYSIZE(entries[n].text)); /* 前移一位 */
@@ -1238,6 +1283,10 @@ static void lp_execute_pending_launch(const AsLaunchpadItem *it)
 static void lp_close_now(LpState *st, BOOL restore_focus)
 {
     if (!st || st->closing) return;
+    if (st->dragging_to_dock) {
+        st->dragging_to_dock = FALSE;
+        lp_send_dock_request(st, AS_LP_DOCK_CANCEL, -1, (POINT){0});
+    }
     st->closing = TRUE;
     st->close_restore_focus = restore_focus;
     if (st->hwnd) {
@@ -1532,6 +1581,19 @@ static LRESULT CALLBACK lp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
             TrackMouseEvent(&tme);
             st->mouse_tracked = TRUE;
         }
+        if (st->pointer_down && !st->swiped) {
+            int dy = pt.y - st->pointer_down_pt.y;
+            int dx = pt.x - st->pointer_down_pt.x;
+            if (!st->dragging_to_dock && lp_pressed_app(st) >= 0 &&
+                dy >= lp_px(st, 8) && dy >= abs(dx)) {
+                st->dragging_to_dock = TRUE;
+            }
+            if (st->dragging_to_dock) {
+                ClientToScreen(hwnd, &pt);
+                lp_send_dock_request(st, AS_LP_DOCK_PREVIEW, -1, pt);
+                return 0;
+            }
+        }
         if (st->pointer_down && !lp_is_searching(st) && st->page_count > 1 && !st->swiped) {
             int dx = pt.x - st->pointer_down_pt.x;
             int dy = pt.y - st->pointer_down_pt.y;
@@ -1579,6 +1641,7 @@ static LRESULT CALLBACK lp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         st->pointer_down_hit = hit;
         st->pointer_down_pt = pt;
         st->swiped = FALSE;
+        st->dragging_to_dock = FALSE;
         SetCapture(hwnd);
         return 0;
     }
@@ -1587,9 +1650,17 @@ static LRESULT CALLBACK lp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         POINT pt = { (short)LOWORD(lparam), (short)HIWORD(lparam) };
         BOOL was_down = st->pointer_down;
         BOOL was_swiped = st->swiped;
+        BOOL was_dock_drag = st->dragging_to_dock;
+        int dock_app = was_dock_drag ? lp_pressed_app(st) : -1;
         st->pointer_down = FALSE;
         st->swiped = FALSE;
+        st->dragging_to_dock = FALSE;
         if (GetCapture() == hwnd) ReleaseCapture();
+        if (was_dock_drag) {
+            ClientToScreen(hwnd, &pt);
+            lp_send_dock_request(st, AS_LP_DOCK_DROP, dock_app, pt);
+            return 0;
+        }
         if (!was_down || was_swiped) return 0;
 
         int hit = as_window_hit_test(st->win, pt, NULL);
@@ -1640,6 +1711,16 @@ static LRESULT CALLBACK lp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         lp_show_context_menu(st, pt);
         return 0;
     }
+
+    case WM_CAPTURECHANGED:
+        if ((HWND)lparam != hwnd && st->pointer_down) {
+            st->pointer_down = FALSE;
+            if (st->dragging_to_dock) {
+                st->dragging_to_dock = FALSE;
+                lp_send_dock_request(st, AS_LP_DOCK_CANCEL, -1, (POINT){0});
+            }
+        }
+        return 0;
 
     case WM_MOUSEWHEEL: {
         short delta = GET_WHEEL_DELTA_WPARAM(wparam);

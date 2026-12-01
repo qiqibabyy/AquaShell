@@ -52,6 +52,12 @@ static AsVisual *g_dot_visuals[k_max_items];
 static AsVisual *g_leaving_visuals[k_max_leaving];
 static LeavingGhost g_leaving[k_max_leaving];
 static AsVisual *g_tooltip_visual;
+static AsVisual *g_pin_drop_visual;
+static int g_pin_drop_hint = -1;
+static int g_pin_drop_height;
+static BOOL g_pin_limit_notice;
+static RECT g_pin_tray_rect;
+static int g_fixed_zone_right;
 static AsBitmap *g_bitmaps[k_max_items];
 static wchar_t g_bitmap_keys[k_max_items][AS_PATH_CAP];
 static wchar_t g_item_keys[k_max_items][AS_PATH_CAP];
@@ -441,6 +447,8 @@ static void commit_visual_layout(void)
 
     int icon_floor = bottom - px(12);
     double x = left + (double)px(k_inset);
+    g_pin_tray_rect = (RECT){ tray_left, tray_top, tray_left + tray_w, bottom };
+    g_fixed_zone_right = (int)round(x);
     int sep_used = 0;
 
     const wchar_t *tooltip_text = NULL;
@@ -530,6 +538,7 @@ static void commit_visual_layout(void)
         }
 
         x += cell;
+        if (it->is_pinned) g_fixed_zone_right = (int)round(x);
     }
 
     for (int s = sep_used; s < k_max_separators; s++) {
@@ -550,6 +559,30 @@ static void commit_visual_layout(void)
         }
     }
 
+    if (g_pin_drop_hint >= 0 && g_hide_t < 0.05f) {
+        if (!g_pin_drop_visual) g_pin_drop_visual = as_visual_create(g_win);
+        if (g_pin_drop_visual) {
+            int h = px(g_icon_size);
+            if (g_pin_drop_height != h &&
+                as_visual_render_solid_bar(g_pin_drop_visual, px(3), h,
+                    as_rgba(10, 132, 255, 255), as_rgba(0, 0, 0, 0))) {
+                g_pin_drop_height = h;
+            }
+            int marker_x = g_fixed_zone_right;
+            if (g_pin_drop_hint < g_item_count && g_items[g_order[g_pin_drop_hint]].is_pinned) {
+                marker_x = g_item_icon_rc[g_order[g_pin_drop_hint]].left - px(4);
+            }
+            as_visual_set_transform(g_pin_drop_visual, (float)marker_x, (float)(icon_floor - h), 1, 1);
+            as_visual_set_visible(g_pin_drop_visual, TRUE);
+        }
+    } else {
+        as_visual_set_visible(g_pin_drop_visual, FALSE);
+    }
+    if (g_pin_limit_notice && g_hide_t < 0.5f) {
+        tooltip_text = L"Dock \u6700\u591A\u56FA\u5B9A 48 \u9879";
+        tooltip_cx = g_dimensions.cx / 2;
+        tooltip_top = icon_floor - px(g_icon_size);
+    }
     update_tooltip_visual(tooltip_text, tooltip_cx, tooltip_top);
     {
         RECT tray_rc = { tray_left, tray_top, tray_left + tray_w, bottom };
@@ -841,6 +874,32 @@ int as_dock_view_pin_index_at(int client_x)
     return pin_idx;
 }
 
+int as_dock_view_pin_drop_index(POINT pt, BOOL fixed_only)
+{
+    if (!g_win || g_hide_t > 0.5f || !PtInRect(&g_pin_tray_rect, pt) ||
+        (fixed_only && pt.x > g_fixed_zone_right)) return -1;
+    int index = 0;
+    while (index < g_item_count && g_items[g_order[index]].is_pinned) {
+        const RECT *icon = &g_item_icon_rc[g_order[index]];
+        if (pt.x < (icon->left + icon->right) / 2) break;
+        index++;
+    }
+    return index;
+}
+
+void as_dock_view_set_pin_drop_hint(int index)
+{
+    if (g_pin_drop_hint == index) return;
+    g_pin_drop_hint = index;
+    commit_visual_layout();
+}
+
+void as_dock_view_set_pin_limit_notice(BOOL show)
+{
+    g_pin_limit_notice = show;
+    commit_visual_layout();
+}
+
 static void reset_mag_targets(void)
 {
     for (int i = 0; i < g_item_count; i++) g_target[i] = 1.0f;
@@ -870,9 +929,10 @@ void as_dock_view_move(HWND window, int x, int y)
         as_dock_view_set_hidden(FALSE);
     }
 
-    /* Check drag initiation & drag tracking for pinned items (PRD A8) */
+    /* Pinned items reorder or leave the Dock. Running apps can enter the fixed area. */
     if (!g_dragging && g_press_item >= 0 && g_press_item < g_item_count &&
-        g_items[g_press_item].is_pinned && (GetKeyState(VK_LBUTTON) & 0x8000) != 0) {
+        (g_items[g_press_item].is_pinned || (!g_items[g_press_item].is_internal &&
+            !g_items[g_press_item].is_trash)) && (GetKeyState(VK_LBUTTON) & 0x8000) != 0) {
         int dx = x - g_press_pt.x;
         int dy = y - g_press_pt.y;
         int thresh = px(k_drag_threshold_dp);
@@ -887,6 +947,10 @@ void as_dock_view_move(HWND window, int x, int y)
     }
 
     if (g_dragging && g_drag_item >= 0) {
+        if (!g_items[g_drag_item].is_pinned) {
+            as_dock_view_set_pin_drop_hint(as_dock_view_pin_drop_index((POINT){ x, y }, TRUE));
+            return;
+        }
         int tray_h = px(g_icon_size + 20);
         int tray_top = g_dimensions.cy - px(4) - tray_h;
         g_drag_removing = (y < tray_top - px(k_remove_distance_dp));
@@ -983,15 +1047,23 @@ void as_dock_view_lbutton_up(HWND window, int x, int y, AsDockMouseResult *out_r
 
     if (g_dragging) {
         int dragged = g_drag_item;
+        int pin_index = as_dock_view_pin_drop_index((POINT){ x, y }, TRUE);
         BOOL removing = g_drag_removing;
         g_dragging = FALSE;
         g_drag_removing = FALSE;
         g_drag_item = -1;
+        g_pin_drop_hint = -1;
         g_press_item = -1;
         if (window && GetCapture() == window) ReleaseCapture();
 
         if (out_result && dragged >= 0 && dragged < g_item_count) {
-            if (removing && g_items[dragged].pin_id && g_items[dragged].pin_id[0]) {
+            if (!g_items[dragged].is_pinned) {
+                if (pin_index >= 0) {
+                    out_result->kind = AS_DOCK_ACTION_PIN;
+                    out_result->clicked_index = dragged;
+                    out_result->pin_index = pin_index;
+                }
+            } else if (removing && g_items[dragged].pin_id && g_items[dragged].pin_id[0]) {
                 out_result->kind = AS_DOCK_ACTION_UNPIN;
                 lstrcpynW(out_result->unpin_id, g_items[dragged].pin_id, ARRAYSIZE(out_result->unpin_id));
             } else {
@@ -1037,6 +1109,7 @@ void as_dock_view_cancel_drag(HWND window)
         return;
     }
     g_dragging = FALSE;
+    g_pin_drop_hint = -1;
     g_drag_removing = FALSE;
     g_drag_item = -1;
     g_press_item = -1;
@@ -1203,7 +1276,8 @@ BOOL as_dock_view_is_hidden(void)
 
 BOOL as_dock_view_can_autohide(void)
 {
-    return g_auto_hide && !g_hovering && !g_dragging && !g_menu_open && !as_dock_view_is_bouncing();
+    return g_auto_hide && !g_hovering && !g_dragging && !g_menu_open && !g_pin_limit_notice &&
+        !as_dock_view_is_bouncing();
 }
 
 BOOL as_dock_view_item_menu_anchor(HWND window, int item_index, POINT *out_screen_pt)
@@ -1376,6 +1450,33 @@ void as_dock_view_set_topmost(BOOL topmost, BOOL hide_when_not_topmost)
     }
 }
 
+static BOOL selftest_running_pin_drop(void)
+{
+    const AsDockItem *original = g_items;
+    AsDockItem *items = (AsDockItem *)malloc((size_t)g_item_count * sizeof(*items));
+    if (!items) return FALSE;
+    memcpy(items, original, (size_t)g_item_count * sizeof(*items));
+    int running = g_order[g_item_count - 1];
+    for (int i = 0; i < g_item_count; i++) items[i].is_pinned = i != running;
+    items[running].separator_before = TRUE;
+    g_items = items;
+    commit_visual_layout();
+    int y = (g_pin_tray_rect.top + g_pin_tray_rect.bottom) / 2;
+    AsDockMouseResult result;
+    g_dragging = TRUE;
+    g_drag_item = running;
+    as_dock_view_lbutton_up(NULL, g_pin_tray_rect.left + px(3), y, &result);
+    BOOL inserted = result.kind == AS_DOCK_ACTION_PIN && result.pin_index == 0 && result.clicked_index == running;
+    g_dragging = TRUE;
+    g_drag_item = running;
+    as_dock_view_lbutton_up(NULL, g_item_icon_rc[running].left + 2, y, &result);
+    BOOL rejected = result.kind == AS_DOCK_ACTION_NONE;
+    g_items = original;
+    commit_visual_layout();
+    free(items);
+    return inserted && rejected;
+}
+
 BOOL as_dock_view_selftest(HWND window, const RECT *work)
 {
     if (!g_win || g_item_count < 2 || !work) return FALSE;
@@ -1405,6 +1506,7 @@ BOOL as_dock_view_selftest(HWND window, const RECT *work)
         }
         if (found_first != 0) return FALSE;
         if (!as_dock_view_nchit(hit_x, probe_y)) return FALSE;
+        if (!selftest_running_pin_drop()) return FALSE;
     }
 
     /* 2. R-AC2 & A-AC5: Compositor-clock driven magnification & return to rest */
@@ -1500,6 +1602,10 @@ void as_dock_view_shutdown(void)
     }
     g_tray_visual = NULL;
     g_tooltip_visual = NULL;
+    g_pin_drop_visual = NULL;
+    g_pin_drop_height = 0;
+    g_pin_drop_hint = -1;
+    g_pin_limit_notice = FALSE;
     for (int s = 0; s < k_max_separators; s++) g_sep_visuals[s] = NULL;
     for (int l = 0; l < k_max_leaving; l++) {
         g_leaving_visuals[l] = NULL;

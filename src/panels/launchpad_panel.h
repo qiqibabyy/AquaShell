@@ -2,12 +2,31 @@
 #define AQUASHELL_PANELS_LAUNCHPAD_PANEL_H
 
 #include "../native/win32_common.h"
+#include "launchpad_store.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #define AS_LAUNCHPAD_PANEL_CLASS L"AquaShell.Launchpad"
+#define AS_LP_DOCK_COPYDATA 0x41534C50u
+
+typedef enum {
+    AS_LP_DOCK_QUERY = 0,
+    AS_LP_DOCK_ADD,
+    AS_LP_DOCK_REMOVE,
+    AS_LP_DOCK_PREVIEW,
+    AS_LP_DOCK_DROP,
+    AS_LP_DOCK_CANCEL
+} AsLaunchpadDockAction;
+
+enum { AS_LP_DOCK_FAILED = 0, AS_LP_DOCK_AVAILABLE, AS_LP_DOCK_PINNED };
+
+typedef struct {
+    AsLaunchpadDockAction action;
+    POINT screen;
+    AsLaunchpadItem item;
+} AsLaunchpadDockRequest;
 
 enum {
     AS_MSG_LP_CLOSE_RESTORE  = WM_APP + 40,

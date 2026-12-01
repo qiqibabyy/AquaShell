@@ -524,7 +524,11 @@ BOOL as_launchpad_store_resolve_path(const wchar_t *file_path, AsLaunchpadItem *
     if (ext && _wcsicmp(ext, L".lnk") == 0) {
         AsShortcutInfo sc = {0};
         lp_extract_file_stem(file_path, out_item->name, ARRAYSIZE(out_item->name));
-        if (as_shortcut_read_lnk(file_path, &sc) && sc.target[0]) {
+        BOOL read = as_shortcut_read_lnk(file_path, &sc);
+        if (read && wcschr(sc.aumid, L'!')) {
+            swprintf(out_item->target, ARRAYSIZE(out_item->target), L"shell:AppsFolder\\%ls", sc.aumid);
+            lstrcpynW(out_item->icon_source, out_item->target, ARRAYSIZE(out_item->icon_source));
+        } else if (read && sc.target[0]) {
             lstrcpynW(out_item->target, sc.target, ARRAYSIZE(out_item->target));
             lstrcpynW(out_item->args, sc.args, ARRAYSIZE(out_item->args));
             if (sc.working_dir[0]) {
@@ -550,7 +554,7 @@ BOOL as_launchpad_store_resolve_path(const wchar_t *file_path, AsLaunchpadItem *
         return TRUE;
     }
 
-    if (ext && (_wcsicmp(ext, L".url") == 0 || _wcsicmp(ext, L".bat") == 0 ||
+    if (ext && (_wcsicmp(ext, L".url") == 0 || _wcsicmp(ext, L".appref-ms") == 0 || _wcsicmp(ext, L".bat") == 0 ||
                 _wcsicmp(ext, L".cmd") == 0 || _wcsicmp(ext, L".msc") == 0)) {
         lp_extract_file_stem(file_path, out_item->name, ARRAYSIZE(out_item->name));
         lstrcpynW(out_item->target, file_path, ARRAYSIZE(out_item->target));

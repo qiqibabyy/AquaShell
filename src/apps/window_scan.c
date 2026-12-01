@@ -474,6 +474,11 @@ static void refresh_tracked_windows(void)
     g_wnd_aumid_count = wc_out;
 }
 
+static BOOL is_aumid_pin(const AsPinnedApp *pin)
+{
+    return !_wcsicmp(pin->kind, L"aumid") || !_wcsicmp(pin->kind, L"uwp");
+}
+
 static void resolve_pin_match(const AsPinnedApp *pin, wchar_t *out_exe, size_t exe_cap,
     wchar_t *out_aumid, size_t aumid_cap)
 {
@@ -531,7 +536,7 @@ static void resolve_pin_match(const AsPinnedApp *pin, wchar_t *out_exe, size_t e
             if (sc.target[0]) lstrcpynW(out_exe, sc.target, (int)exe_cap);
             if (!out_aumid[0] && sc.aumid[0]) lstrcpynW(out_aumid, sc.aumid, (int)aumid_cap);
         }
-    } else if (_wcsicmp(pin->kind, L"uwp") == 0) {
+    } else if (is_aumid_pin(pin)) {
         if (!out_aumid[0]) {
             const wchar_t *prefix = L"shell:AppsFolder\\";
             size_t plen = wcslen(prefix);
@@ -547,7 +552,7 @@ static void resolve_pin_match(const AsPinnedApp *pin, wchar_t *out_exe, size_t e
         }
     }
 
-    if (_wcsicmp(pin->kind, L"uwp") != 0 || as_catalog_count() > 0) {
+    if (!is_aumid_pin(pin) || as_catalog_count() > 0) {
         if (g_pin_match_cache_count >= (int)ARRAYSIZE(g_pin_match_cache)) {
             g_pin_match_cache_count = 0;
         }
@@ -559,6 +564,27 @@ static void resolve_pin_match(const AsPinnedApp *pin, wchar_t *out_exe, size_t e
         lstrcpynW(slot->resolved_exe, out_exe, ARRAYSIZE(slot->resolved_exe));
         lstrcpynW(slot->resolved_aumid, out_aumid, ARRAYSIZE(slot->resolved_aumid));
     }
+}
+
+int as_apps_find_existing_pin(const AsConfig *cfg, const AsPinnedApp *pin)
+{
+    if (!cfg || !pin || !pin->id[0]) return -1;
+    wchar_t exe[AS_PATH_CAP], aumid[160];
+    resolve_pin_match(pin, exe, ARRAYSIZE(exe), aumid, ARRAYSIZE(aumid));
+    for (int i = 0; i < cfg->dock.pinned_count; i++) {
+        const AsPinnedApp *current = &cfg->dock.pinned[i];
+        if (!_wcsicmp(current->id, pin->id)) return i;
+        if (wcscmp(current->args, pin->args)) continue;
+        wchar_t other_exe[AS_PATH_CAP], other_aumid[160];
+        resolve_pin_match(current, other_exe, ARRAYSIZE(other_exe), other_aumid, ARRAYSIZE(other_aumid));
+        if (aumid[0] && other_aumid[0]) {
+            if (!_wcsicmp(aumid, other_aumid)) return i;
+        } else if (!_wcsicmp(current->target, pin->target) ||
+            (exe[0] && other_exe[0] && !_wcsicmp(exe, other_exe))) {
+            return i;
+        }
+    }
+    return -1;
 }
 
 static BOOL pin_matches_window(const wchar_t *pin_exe, const wchar_t *pin_aumid, const TrackedWindow *w)
@@ -601,15 +627,6 @@ static BOOL path_exists_w(const wchar_t *p)
     DWORD n = ExpandEnvironmentStringsW(p, exp, ARRAYSIZE(exp));
     const wchar_t *check = (n > 0 && n < ARRAYSIZE(exp)) ? exp : p;
     return GetFileAttributesW(check) != INVALID_FILE_ATTRIBUTES;
-}
-
-static BOOL ends_with_ci_w(const wchar_t *s, const wchar_t *suffix)
-{
-    if (!s || !suffix) return FALSE;
-    size_t sl = wcslen(s);
-    size_t su = wcslen(suffix);
-    if (sl < su) return FALSE;
-    return _wcsicmp(s + sl - su, suffix) == 0;
 }
 
 BOOL as_apps_is_explorer_path(const wchar_t *path)
@@ -662,7 +679,7 @@ BOOL as_apps_target_exists(const AsPinnedApp *pin)
 {
     if (!pin) return FALSE;
     if (_wcsicmp(pin->kind, L"internal") == 0 ||
-        _wcsicmp(pin->kind, L"uwp") == 0 ||
+        is_aumid_pin(pin) ||
         _wcsicmp(pin->kind, L"shell") == 0) {
         return TRUE;
     }
@@ -675,39 +692,53 @@ BOOL as_apps_target_exists(const AsPinnedApp *pin)
     return GetFileAttributesW(t) != INVALID_FILE_ATTRIBUTES;
 }
 
+const wchar_t *as_apps_pin_file_kind(const wchar_t *path)
+{
+    if (!path) return NULL;
+    const wchar_t *ext = wcsrchr(path, L'.');
+    if (!ext || ext == path) return NULL;
+    if (!_wcsicmp(ext, L".exe")) return L"exe";
+    if (!_wcsicmp(ext, L".lnk")) return L"lnk";
+    if (!_wcsicmp(ext, L".url")) return L"url";
+    if (!_wcsicmp(ext, L".appref-ms")) return L"appref-ms";
+    return NULL;
+}
+
 BOOL as_apps_build_pin_from_file(const wchar_t *path, AsPinnedApp *out_pin)
 {
-    if (!path || !path[0] || !out_pin) return FALSE;
-    BOOL is_lnk = ends_with_ci_w(path, L".lnk");
-    BOOL is_exe = ends_with_ci_w(path, L".exe");
-    if (!is_lnk && !is_exe) return FALSE;
+    const wchar_t *kind = as_apps_pin_file_kind(path);
+    if (!kind || !out_pin) return FALSE;
 
     memset(out_pin, 0, sizeof(*out_pin));
     out_pin->show_in_launchpad = TRUE;
+    lstrcpynW(out_pin->kind, kind, ARRAYSIZE(out_pin->kind));
+    lstrcpynW(out_pin->target, path, ARRAYSIZE(out_pin->target));
 
     /* id = "file:" + lowercased path (matches ShellHost.Pins.PinFromFile) */
     wchar_t lowered[AS_PATH_CAP];
     lstrcpynW(lowered, path, ARRAYSIZE(lowered));
     _wcslwr(lowered);
-    swprintf(out_pin->id, ARRAYSIZE(out_pin->id), L"file:%ls", lowered);
+    if (swprintf(out_pin->id, ARRAYSIZE(out_pin->id), L"file:%ls", lowered) < 0) {
+        UINT64 hash = 14695981039346656037ULL;
+        for (const wchar_t *p = lowered; *p; p++) {
+            hash = (hash ^ (UINT16)*p) * 1099511628211ULL;
+        }
+        swprintf(out_pin->id, ARRAYSIZE(out_pin->id), L"file:%016llx", (unsigned long long)hash);
+    }
 
-    if (is_lnk) {
+    if (_wcsicmp(kind, L"exe") != 0) {
         const wchar_t *base = wcsrchr(path, L'\\');
         base = base ? base + 1 : path;
         lstrcpynW(out_pin->name, base, ARRAYSIZE(out_pin->name));
         wchar_t *dot = wcsrchr(out_pin->name, L'.');
         if (dot) *dot = 0;
 
-        lstrcpynW(out_pin->kind, L"lnk", ARRAYSIZE(out_pin->kind));
-        lstrcpynW(out_pin->target, path, ARRAYSIZE(out_pin->target));
         AsShortcutInfo sc;
-        if (as_shortcut_read_lnk(path, &sc) && sc.aumid[0]) {
+        if (!_wcsicmp(kind, L"lnk") && as_shortcut_read_lnk(path, &sc) && sc.aumid[0]) {
             lstrcpynW(out_pin->app_user_model_id, sc.aumid, ARRAYSIZE(out_pin->app_user_model_id));
         }
     } else {
         as_shortcut_friendly_exe_name(path, out_pin->name, ARRAYSIZE(out_pin->name));
-        lstrcpynW(out_pin->kind, L"exe", ARRAYSIZE(out_pin->kind));
-        lstrcpynW(out_pin->target, path, ARRAYSIZE(out_pin->target));
         const wchar_t *sep = wcsrchr(path, L'\\');
         if (sep && sep > path) {
             size_t dlen = (size_t)(sep - path);
@@ -718,6 +749,21 @@ BOOL as_apps_build_pin_from_file(const wchar_t *path, AsPinnedApp *out_pin)
     }
 
     lstrcpynW(out_pin->icon_cache_key, path, ARRAYSIZE(out_pin->icon_cache_key));
+    return TRUE;
+}
+
+BOOL as_apps_build_pin_from_aumid(const wchar_t *aumid, const wchar_t *name, AsPinnedApp *out_pin)
+{
+    if (!out_pin || !aumid || !aumid[0] || wcslen(aumid) >= ARRAYSIZE(out_pin->app_user_model_id) ||
+        wcspbrk(aumid, L"\\/:")) return FALSE;
+    memset(out_pin, 0, sizeof(*out_pin));
+    out_pin->show_in_launchpad = TRUE;
+    swprintf(out_pin->id, ARRAYSIZE(out_pin->id), L"pin:uwp:%ls", aumid);
+    lstrcpynW(out_pin->name, name && name[0] ? name : aumid, ARRAYSIZE(out_pin->name));
+    lstrcpynW(out_pin->kind, L"aumid", ARRAYSIZE(out_pin->kind));
+    swprintf(out_pin->target, ARRAYSIZE(out_pin->target), L"shell:AppsFolder\\%ls", aumid);
+    lstrcpynW(out_pin->app_user_model_id, aumid, ARRAYSIZE(out_pin->app_user_model_id));
+    lstrcpynW(out_pin->icon_cache_key, out_pin->target, ARRAYSIZE(out_pin->icon_cache_key));
     return TRUE;
 }
 
@@ -733,6 +779,9 @@ BOOL as_apps_build_pin_from_dock_item(const AsDockItem *item, AsPinnedApp *out_p
         as_catalog_pin_from_entry(ce, out_pin);
         return TRUE;
     }
+    if (item->aumid && wcschr(item->aumid, L'!')) {
+        return as_apps_build_pin_from_aumid(item->aumid, item->label, out_pin);
+    }
 
     if (item->exe_path && item->exe_path[0]) {
         if (!as_apps_build_pin_from_file(item->exe_path, out_pin)) return FALSE;
@@ -745,19 +794,7 @@ BOOL as_apps_build_pin_from_dock_item(const AsDockItem *item, AsPinnedApp *out_p
         return TRUE;
     }
 
-    if (item->aumid && item->aumid[0]) {
-        memset(out_pin, 0, sizeof(*out_pin));
-        out_pin->show_in_launchpad = TRUE;
-        swprintf(out_pin->id, ARRAYSIZE(out_pin->id), L"pin:uwp:%ls", item->aumid);
-        lstrcpynW(out_pin->name, item->label ? item->label : item->aumid, ARRAYSIZE(out_pin->name));
-        lstrcpynW(out_pin->kind, L"uwp", ARRAYSIZE(out_pin->kind));
-        swprintf(out_pin->target, ARRAYSIZE(out_pin->target), L"shell:AppsFolder\\%ls", item->aumid);
-        lstrcpynW(out_pin->app_user_model_id, item->aumid, ARRAYSIZE(out_pin->app_user_model_id));
-        lstrcpynW(out_pin->icon_cache_key, out_pin->target, ARRAYSIZE(out_pin->icon_cache_key));
-        return TRUE;
-    }
-
-    return FALSE;
+    return as_apps_build_pin_from_aumid(item->aumid, item->label, out_pin);
 }
 
 BOOL as_apps_find_reveal_path(const AsDockItem *item, wchar_t *out_path, size_t cap)
@@ -918,7 +955,7 @@ AsDockChange as_apps_refresh_dock_items(const AsDockItem **out_items, int *out_c
                  wcschr(pin->icon_cache_key, L'\\') != NULL ||
                  wcschr(pin->icon_cache_key, L'%') != NULL)) {
                 lstrcpynW(bk->cache_key, pin->icon_cache_key, ARRAYSIZE(bk->cache_key));
-            } else if (_wcsicmp(pin->kind, L"uwp") == 0 && m_aumid[0]) {
+            } else if (is_aumid_pin(pin) && m_aumid[0]) {
                 swprintf(bk->cache_key, ARRAYSIZE(bk->cache_key), L"shell:AppsFolder\\%ls", m_aumid);
             } else if (m_exe[0]) {
                 lstrcpynW(bk->cache_key, m_exe, ARRAYSIZE(bk->cache_key));

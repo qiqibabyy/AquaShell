@@ -1,4 +1,5 @@
 #include "dock_drop.h"
+#include "../apps/window_scan.h"
 #include <ole2.h>
 #include <shellapi.h>
 #include <stdlib.h>
@@ -8,11 +9,7 @@ enum { AS_MAX_DROP_FILES = 16 };
 
 BOOL as_dock_drop_is_droppable_path(const wchar_t *path)
 {
-    if (!path || !path[0]) return FALSE;
-    size_t len = wcslen(path);
-    if (len < 5) return FALSE;
-    const wchar_t *ext = path + len - 4;
-    return _wcsicmp(ext, L".exe") == 0 || _wcsicmp(ext, L".lnk") == 0;
+    return as_apps_pin_file_kind(path) != NULL;
 }
 
 typedef struct {
@@ -116,6 +113,7 @@ static HRESULT STDMETHODCALLTYPE drop_drag_over(IDropTarget *self, DWORD grfKeyS
 static HRESULT STDMETHODCALLTYPE drop_drag_leave(IDropTarget *self)
 {
     AsDockDropTarget *t = (AsDockDropTarget *)self;
+    if (t->valid_drop && t->on_drag_over) t->on_drag_over((POINT){ -1, -1 }, t->ctx);
     t->valid_drop = FALSE;
     return S_OK;
 }
@@ -126,6 +124,7 @@ static HRESULT STDMETHODCALLTYPE drop_on_drop(IDropTarget *self, IDataObject *da
     (void)grfKeyState;
     AsDockDropTarget *t = (AsDockDropTarget *)self;
     BOOL valid = data_object_has_droppable_files(data);
+    if (t->valid_drop && t->on_drag_over) t->on_drag_over((POINT){ -1, -1 }, t->ctx);
     t->valid_drop = FALSE;
 
     if (!valid || !t->on_drop) {

@@ -70,6 +70,8 @@ enum {
     k_timer_taskbar_suppress = 17,
     k_timer_tray_drag_poll = 18,
     k_timer_attention = 19,
+    k_timer_pin_notice = 20,
+    k_timer_pin_preview = 21,
     k_attention_tick_ms = 250,
     k_fullscreen_exit_delay_ms = 300,
     k_config_debounce_ms = 750,
@@ -679,7 +681,26 @@ static void reorder_pins_from_drag(const AsDockMouseResult *res)
     }
 }
 
-static void pin_running_item_by_key(const wchar_t *key)
+static void show_pin_limit_notice(void)
+{
+    if (g_dock_fullscreen) return;
+    cancel_autohide_timer();
+    as_dock_view_reveal();
+    as_dock_view_set_pin_limit_notice(TRUE);
+    SetTimer(g_dock, k_timer_pin_notice, 2200, NULL);
+}
+
+static BOOL insert_dock_pin(AsConfig *cfg, const AsPinnedApp *pin, int insert_idx)
+{
+    if (as_apps_find_existing_pin(cfg, pin) >= 0) return FALSE;
+    if (cfg->dock.pinned_count >= AS_MAX_PINNED_APPS) {
+        show_pin_limit_notice();
+        return FALSE;
+    }
+    return as_pins_insert(cfg, pin, insert_idx);
+}
+
+static void pin_running_item_by_key(const wchar_t *key, int insert_idx)
 {
     int idx = find_dock_item_by_key(key);
     if (idx < 0 || idx >= g_item_count) return;
@@ -688,23 +709,29 @@ static void pin_running_item_by_key(const wchar_t *key)
 
     AsConfig *cfg = as_config_store_begin_edit();
     if (!cfg) return;
-    if (as_pins_insert(cfg, &pin, -1)) {
+    if (insert_dock_pin(cfg, &pin, insert_idx)) {
         commit_pin_change_and_refresh();
     }
 }
 
 static void on_dock_drag_over(POINT client_pt, void *ctx)
 {
-    (void)client_pt;
     (void)ctx;
     if (g_dock_fullscreen) return;
+    if (!as_dock_view_nchit(client_pt.x, client_pt.y)) {
+        as_dock_view_set_pin_drop_hint(-1);
+        arm_autohide_if_needed();
+        return;
+    }
     cancel_autohide_timer();
     as_dock_view_reveal();
+    as_dock_view_set_pin_drop_hint(as_dock_view_pin_drop_index(client_pt, FALSE));
 }
 
 static void on_dock_files_dropped(const wchar_t *const *paths, int count, POINT client_pt, void *ctx)
 {
     (void)ctx;
+    as_dock_view_set_pin_drop_hint(-1);
     if (!paths || count <= 0 || g_dock_fullscreen) return;
 
     int insert_idx = as_dock_view_pin_index_at(client_pt.x);
@@ -715,7 +742,7 @@ static void on_dock_files_dropped(const wchar_t *const *paths, int count, POINT 
     for (int i = 0; i < count; i++) {
         AsPinnedApp pin;
         if (as_apps_build_pin_from_file(paths[i], &pin)) {
-            if (as_pins_insert(cfg, &pin, insert_idx)) {
+            if (insert_dock_pin(cfg, &pin, insert_idx)) {
                 any_added = TRUE;
                 if (insert_idx >= 0) insert_idx++;
             }
@@ -724,6 +751,101 @@ static void on_dock_files_dropped(const wchar_t *const *paths, int count, POINT 
     if (any_added) {
         commit_pin_change_and_refresh();
     }
+    arm_autohide_if_needed();
+}
+
+static BOOL build_launchpad_pin(const AsLaunchpadItem *item, AsPinnedApp *pin)
+{
+    if (!item->target[0] || !wmemchr(item->target, 0, ARRAYSIZE(item->target)) ||
+        !wmemchr(item->name, 0, ARRAYSIZE(item->name)) ||
+        !wmemchr(item->args, 0, ARRAYSIZE(item->args)) ||
+        !wmemchr(item->working_dir, 0, ARRAYSIZE(item->working_dir)) ||
+        !wmemchr(item->icon_source, 0, ARRAYSIZE(item->icon_source))) return FALSE;
+
+    const wchar_t prefix[] = L"shell:AppsFolder\\";
+    const AsAppEntry *entry = NULL;
+    const wchar_t *aumid = NULL;
+    if (!_wcsnicmp(item->target, prefix, ARRAYSIZE(prefix) - 1)) {
+        aumid = item->target + ARRAYSIZE(prefix) - 1;
+        entry = as_catalog_find_by_aumid(aumid);
+    } else {
+        const AsAppEntry *entries = as_catalog_entries();
+        for (int i = 0; i < as_catalog_count(); i++) {
+            BOOL same_launch = !_wcsicmp(entries[i].launch_target, item->target);
+            BOOL same_link = entries[i].shortcut_path[0] && !_wcsicmp(entries[i].shortcut_path, item->icon_source) &&
+                !_wcsicmp(entries[i].exe_path, item->target);
+            if ((same_launch || same_link) && !wcscmp(entries[i].args, item->args)) {
+                entry = &entries[i];
+                break;
+            }
+        }
+    }
+    if (entry) {
+        as_catalog_pin_from_entry(entry, pin);
+    } else if (aumid) {
+        return as_apps_build_pin_from_aumid(aumid, item->name, pin);
+    } else {
+        if (!as_apps_build_pin_from_file(item->target, pin)) return FALSE;
+        lstrcpynW(pin->args, item->args, ARRAYSIZE(pin->args));
+        if (item->working_dir[0]) lstrcpynW(pin->working_directory, item->working_dir, ARRAYSIZE(pin->working_directory));
+    }
+    if (item->name[0]) lstrcpynW(pin->name, item->name, ARRAYSIZE(pin->name));
+    return TRUE;
+}
+
+static LRESULT handle_launchpad_dock_request(HWND sender, const COPYDATASTRUCT *copy)
+{
+    if (g_self_test_mode || !copy || copy->dwData != AS_LP_DOCK_COPYDATA ||
+        copy->cbData != sizeof(AsLaunchpadDockRequest) || !copy->lpData ||
+        sender != FindWindowW(AS_LAUNCHPAD_PANEL_CLASS, NULL) || !sender) return 0;
+
+    AsLaunchpadDockRequest req;
+    memcpy(&req, copy->lpData, sizeof(req));
+    POINT pt = req.screen;
+    if (g_dock && !g_dock_fullscreen) ScreenToClient(g_dock, &pt);
+    if (req.action == AS_LP_DOCK_PREVIEW) {
+        on_dock_drag_over(pt, NULL);
+        SetTimer(g_dock, k_timer_pin_preview, 450, NULL);
+        return 1;
+    }
+    if (req.action == AS_LP_DOCK_CANCEL || req.action == AS_LP_DOCK_DROP) {
+        KillTimer(g_dock, k_timer_pin_preview);
+        as_dock_view_set_pin_drop_hint(-1);
+        arm_autohide_if_needed();
+        if (req.action == AS_LP_DOCK_CANCEL) return 1;
+    }
+    int insert_idx = -1;
+    if (req.action == AS_LP_DOCK_DROP) {
+        if (g_dock_fullscreen) return 0;
+        insert_idx = as_dock_view_pin_drop_index(pt, FALSE);
+        if (insert_idx < 0) return 0;
+    }
+    if (req.action != AS_LP_DOCK_QUERY) {
+        wchar_t own[AS_PATH_CAP], remote[AS_PATH_CAP];
+        DWORD pid = 0, length = ARRAYSIZE(remote);
+        GetWindowThreadProcessId(sender, &pid);
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!process) return 0;
+        BOOL read = QueryFullProcessImageNameW(process, 0, remote, &length);
+        CloseHandle(process);
+        DWORD own_len = GetModuleFileNameW(NULL, own, ARRAYSIZE(own));
+        if (!read || !own_len || own_len >= ARRAYSIZE(own) || _wcsicmp(own, remote)) return 0;
+    }
+    AsPinnedApp pin;
+    if (!build_launchpad_pin(&req.item, &pin)) return 0;
+    int existing = as_apps_find_existing_pin(as_config_store_get(), &pin);
+    if (req.action == AS_LP_DOCK_QUERY) return existing >= 0 ? AS_LP_DOCK_PINNED : AS_LP_DOCK_AVAILABLE;
+    AsConfig *cfg = as_config_store_begin_edit();
+    if (!cfg) return 0;
+    if (req.action == AS_LP_DOCK_REMOVE && existing >= 0) {
+        unpin_by_id(cfg->dock.pinned[existing].id);
+        return AS_LP_DOCK_AVAILABLE;
+    }
+    if (req.action != AS_LP_DOCK_ADD && req.action != AS_LP_DOCK_DROP) return 0;
+    if (existing >= 0) return AS_LP_DOCK_PINNED;
+    if (!insert_dock_pin(cfg, &pin, insert_idx)) return 0;
+    commit_pin_change_and_refresh();
+    return AS_LP_DOCK_PINNED;
 }
 
 /* --- Custom Rounded Acrylic Context Menu & Confirm Dialog (PRD A7, A10) --- */
@@ -787,7 +909,7 @@ static void on_popup_menu_select(int command_id, void *ctx)
         unpin_by_id(g_menu_ctx.pin_id);
         break;
     case k_cmd_pin:
-        pin_running_item_by_key(g_menu_ctx.key);
+        pin_running_item_by_key(g_menu_ctx.key, -1);
         break;
     case k_cmd_reveal:
         if (g_menu_ctx.reveal_path[0]) {
@@ -2105,6 +2227,9 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
     }
 
     switch (message) {
+    case WM_COPYDATA:
+        if (window == g_menu) return handle_launchpad_dock_request((HWND)wparam, (const COPYDATASTRUCT *)lparam);
+        return 0;
     case WM_NCHITTEST:
         if (window == g_dock) {
             POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
@@ -2302,6 +2427,18 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
         if (window == g_menu && wparam == k_timer_attention) {
             if (as_attention_tick(GetTickCount64())) on_attention_changed();
             else ensure_attention_timer();
+            return 0;
+        }
+        if (window == g_dock && wparam == k_timer_pin_notice) {
+            KillTimer(g_dock, k_timer_pin_notice);
+            as_dock_view_set_pin_limit_notice(FALSE);
+            arm_autohide_if_needed();
+            return 0;
+        }
+        if (window == g_dock && wparam == k_timer_pin_preview) {
+            KillTimer(g_dock, k_timer_pin_preview);
+            as_dock_view_set_pin_drop_hint(-1);
+            arm_autohide_if_needed();
             return 0;
         }
         if (window == g_menu && wparam == k_timer_taskbar_suppress) {
@@ -2650,6 +2787,8 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
                 reorder_pins_from_drag(&res);
             } else if (res.kind == AS_DOCK_ACTION_UNPIN) {
                 unpin_by_id(res.unpin_id);
+            } else if (res.kind == AS_DOCK_ACTION_PIN && res.clicked_index >= 0 && res.clicked_index < g_item_count) {
+                pin_running_item_by_key(g_items[res.clicked_index].key, res.pin_index);
             }
             arm_autohide_if_needed();
         } else if (window == g_menu) {

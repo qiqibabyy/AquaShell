@@ -390,11 +390,46 @@ test "explorer path detection protects Windows shell from quit action (A-AC7)" {
     try testing.expect(c.as_apps_is_explorer_path(L("")) == 0);
 }
 
-test "dock file drop accepts only .exe and .lnk files (PRD A8)" {
+test "dock file drop accepts executables and supported Windows shortcuts" {
     try testing.expect(c.as_dock_drop_is_droppable_path(L("C:\\Tools\\app.exe")) != 0);
     try testing.expect(c.as_dock_drop_is_droppable_path(L("C:\\Users\\test\\Desktop\\Edge.LNK")) != 0);
+    try testing.expect(c.as_dock_drop_is_droppable_path(L("C:\\Users\\test\\Desktop\\Site.URL")) != 0);
+    try testing.expect(c.as_dock_drop_is_droppable_path(L("C:\\Tools\\Portal.AppRef-ms")) != 0);
     try testing.expect(c.as_dock_drop_is_droppable_path(L("C:\\Users\\test\\notes.txt")) == 0);
     try testing.expect(c.as_dock_drop_is_droppable_path(L("C:\\Users\\test\\pic.png")) == 0);
+}
+
+test "Dock pin identities match a legacy AUMID but keep separate profiles" {
+    var cfg: c.AsConfig = undefined;
+    c.as_config_init_defaults(&cfg);
+    cfg.dock.pinned_count = 0;
+
+    var app: c.AsAppEntry = std.mem.zeroes(c.AsAppEntry);
+    @memcpy(app.id[0..L("af:Calc").len], L("af:Calc"));
+    @memcpy(app.kind[0..L("uwp").len], L("uwp"));
+    @memcpy(app.aumid[0..L("Example.Package!App").len], L("Example.Package!App"));
+    @memcpy(app.launch_target[0..L("shell:AppsFolder\\Example.Package!App").len], L("shell:AppsFolder\\Example.Package!App"));
+    var current: c.AsPinnedApp = undefined;
+    c.as_catalog_pin_from_entry(&app, &current);
+    try testing.expectEqualSlices(u16, L("aumid"), std.mem.sliceTo(&current.kind, 0));
+
+    var legacy = current;
+    @memset(&legacy.kind, 0);
+    @memcpy(legacy.kind[0..L("uwp").len], L("uwp"));
+    @memset(&legacy.id, 0);
+    @memcpy(legacy.id[0..L("legacy").len], L("legacy"));
+    try testing.expect(c.as_pins_insert(&cfg, &legacy, -1) != 0);
+    try testing.expectEqual(@as(c_int, 0), c.as_apps_find_existing_pin(&cfg, &current));
+
+    var url: c.AsPinnedApp = undefined;
+    try testing.expect(c.as_apps_build_pin_from_file(L("C:\\Tools\\Site.URL"), &url) != 0);
+    try testing.expectEqualSlices(u16, L("url"), std.mem.sliceTo(&url.kind, 0));
+    try testing.expect(c.as_apps_build_pin_from_file(L("C:\\Tools\\Portal.appref-ms"), &url) != 0);
+    try testing.expectEqualSlices(u16, L("appref-ms"), std.mem.sliceTo(&url.kind, 0));
+
+    @memset(&current.app_user_model_id, 0);
+    @memcpy(current.app_user_model_id[0..L("Example.Package!Other").len], L("Example.Package!Other"));
+    try testing.expectEqual(@as(c_int, -1), c.as_apps_find_existing_pin(&cfg, &current));
 }
 
 test "pin mutations support file drop insert, drag reorder (A-AC6), and drag-out unpin" {
