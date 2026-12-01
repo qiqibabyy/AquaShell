@@ -4,8 +4,10 @@
 #include "../native/win32_common.h"
 
 enum {
-    AS_MAX_POPUP_MENU_ITEMS = 40
+    AS_MAX_POPUP_MENU_ITEMS = 80
 };
+
+typedef struct AsBitmap AsBitmap;
 
 typedef struct {
     wchar_t text[160];
@@ -16,7 +18,17 @@ typedef struct {
     BOOL bold;
     BOOL danger;
     BOOL separator;
+    BOOL header;
+    const AsBitmap *icon;
+    int submenu_id;
+    wchar_t tooltip[260];
 } AsMenuEntry;
+
+typedef struct {
+    int id;
+    const AsMenuEntry *entries;
+    int count;
+} AsMenuSubmenu;
 
 typedef void (*AsPopupSelectCallback)(int command_id, void *ctx);
 typedef void (*AsPopupDismissCallback)(void *ctx);
@@ -29,6 +41,12 @@ BOOL as_popup_menu_show(HINSTANCE instance, HWND owner,
     AsPopupSelectCallback on_select,
     AsPopupDismissCallback on_dismiss,
     void *ctx);
+
+/* Menus copy entry data. The caller keeps the referenced bitmaps alive until dismissal. */
+BOOL as_popup_menu_show_with_submenus(HINSTANCE instance, HWND owner,
+    const AsMenuEntry *entries, int count, const AsMenuSubmenu *submenus, int submenu_count,
+    POINT anchor_phys, BOOL above, BOOL center_x, UINT dpi, BOOL dark,
+    AsPopupSelectCallback on_select, AsPopupDismissCallback on_dismiss, void *ctx);
 
 void as_popup_menu_close(void);
 BOOL as_popup_menu_is_open(void);

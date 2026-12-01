@@ -101,7 +101,7 @@ BOOL as_visual_render_pill_label(AsVisual *visual, const wchar_t *text, AsTextSt
     int pad_x, int pad_y, int height_px, float radius, AsColor bg_fill, AsColor border, SIZE *out_size);
 BOOL as_visual_render_menu_row(AsVisual *visual, int w, int h, BOOL hovered, BOOL checked, BOOL enabled,
     const wchar_t *text, const wchar_t *hint, AsTextStyle style, AsColor hover_bg, AsColor check_color,
-    AsColor hint_color, float radius, int pad_x, int check_col_w);
+    AsColor hint_color, float radius, int pad_x, int check_col_w, int icon_col_w);
 BOOL as_visual_render_round_button(AsVisual *visual, int w, int h, const wchar_t *text, AsTextStyle style,
     float radius, AsColor bg_fill, AsColor border);
 BOOL as_visual_render_toggle_tile(AsVisual *visual, int w, int h,

@@ -1067,6 +1067,9 @@ static void add_menu_sep(AsMenuEntry *arr, int *count, int max_n)
 static void show_dock_context_menu(int dock_index, POINT fallback_screen)
 {
     AsMenuEntry entries[AS_MAX_POPUP_MENU_ITEMS];
+    AsMenuEntry options[2];
+    enum { k_submenu_options = 1 };
+    int option_count = 0;
     int count = 0;
     memset(&g_menu_ctx, 0, sizeof(g_menu_ctx));
     g_menu_ctx.dock_index = dock_index;
@@ -1088,6 +1091,8 @@ static void show_dock_context_menu(int dock_index, POINT fallback_screen)
                 L"\x6E05\x7A7A\x56DE\x6536\x7AD9\x2026", k_cmd_trash_empty, item->trash_full, FALSE, TRUE);
         } else {
             if (item->window_count > 1) {
+                add_menu_item(entries, &count, ARRAYSIZE(entries), L"\u7A97\u53E3", 0, FALSE, FALSE, FALSE);
+                entries[count - 1].header = TRUE;
                 for (int w = 0; w < item->window_count; w++) {
                     wchar_t wtitle[160] = {0};
                     as_apps_get_window_title(item->windows[w], wtitle, ARRAYSIZE(wtitle));
@@ -1096,6 +1101,7 @@ static void show_dock_context_menu(int dock_index, POINT fallback_screen)
                         : NULL;
                     add_menu_item_ex(entries, &count, ARRAYSIZE(entries), wtitle, desk_hint,
                         k_cmd_win_base + w, TRUE, as_window_is_foreground(item->windows[w]), FALSE, FALSE);
+                    lstrcpynW(entries[count - 1].tooltip, wtitle, ARRAYSIZE(entries[count - 1].tooltip));
                 }
                 add_menu_sep(entries, &count, ARRAYSIZE(entries));
             }
@@ -1108,19 +1114,17 @@ static void show_dock_context_menu(int dock_index, POINT fallback_screen)
                 k_cmd_open_or_show, TRUE, FALSE, FALSE, FALSE);
             add_menu_sep(entries, &count, ARRAYSIZE(entries));
 
-            if (item->is_pinned) {
-                add_menu_item(entries, &count, ARRAYSIZE(entries),
-                    L"\x4ECE Dock \x4E2D\x79FB\x9664", k_cmd_unpin, TRUE, FALSE, FALSE);
-            } else {
-                add_menu_item(entries, &count, ARRAYSIZE(entries),
-                    L"\x4FDD\x7559\x5728 Dock \x4E2D", k_cmd_pin, TRUE, FALSE, FALSE);
-            }
+            add_menu_item(options, &option_count, ARRAYSIZE(options),
+                L"\u5728 Dock \u4E2D\u4FDD\u7559", item->is_pinned ? k_cmd_unpin : k_cmd_pin,
+                TRUE, item->is_pinned, FALSE);
 
             if (!item->is_internal) {
                 BOOL has_reveal = as_apps_find_reveal_path(item, g_menu_ctx.reveal_path, ARRAYSIZE(g_menu_ctx.reveal_path));
-                add_menu_item(entries, &count, ARRAYSIZE(entries),
+                add_menu_item(options, &option_count, ARRAYSIZE(options),
                     L"\x5728\x8D44\x6E90\x7BA1\x7406\x5668\x4E2D\x663E\x793A", k_cmd_reveal, has_reveal, FALSE, FALSE);
             }
+            add_menu_item(entries, &count, ARRAYSIZE(entries), L"\u9009\u9879", 0, TRUE, FALSE, FALSE);
+            entries[count - 1].submenu_id = k_submenu_options;
 
             if (item->window_count > 0) {
                 add_menu_sep(entries, &count, ARRAYSIZE(entries));
@@ -1142,7 +1146,8 @@ static void show_dock_context_menu(int dock_index, POINT fallback_screen)
     cancel_autohide_timer();
     g_popup_open = TRUE;
     as_dock_view_set_menu_open(TRUE);
-    if (!as_popup_menu_show(g_instance, g_dock, entries, count, anchor,
+    const AsMenuSubmenu submenu = { k_submenu_options, options, option_count };
+    if (!as_popup_menu_show_with_submenus(g_instance, g_dock, entries, count, &submenu, 1, anchor,
             TRUE, (dock_index >= 0), g_dock_dpi, g_dark,
             on_popup_menu_select, on_dock_menu_dismiss, NULL)) {
         g_popup_open = FALSE;

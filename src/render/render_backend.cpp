@@ -1381,7 +1381,7 @@ extern "C" BOOL as_visual_render_wrapped_text(AsVisual *visual, int w, int h, co
 
 extern "C" BOOL as_visual_render_menu_row(AsVisual *visual, int w, int h, BOOL hovered, BOOL checked, BOOL enabled,
     const wchar_t *text, const wchar_t *hint, AsTextStyle style, AsColor hover_bg, AsColor check_color,
-    AsColor hint_color, float radius, int pad_x, int check_col_w)
+    AsColor hint_color, float radius, int pad_x, int check_col_w, int icon_col_w)
 {
     if (w <= 0 || h <= 0) return FALSE;
     ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
@@ -1447,7 +1447,7 @@ extern "C" BOOL as_visual_render_menu_row(AsVisual *visual, int w, int h, BOOL h
         IDWriteTextFormat *tfmt = create_text_format(tstyle);
         ID2D1SolidColorBrush *tbrush = nullptr;
         if (tfmt && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(ink), &tbrush))) {
-            float tx0 = (float)(pad_x + check_col_w);
+            float tx0 = (float)(pad_x + check_col_w + icon_col_w);
             float tx1 = (float)(w - pad_x) - hint_reserve;
             if (tx1 > tx0) {
                 dc->DrawText(text, (UINT32)wcslen(text), tfmt,
