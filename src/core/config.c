@@ -1,0 +1,1498 @@
+#include "config.h"
+#include "paths.h"
+#include "log.h"
+#include <ctype.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+static int ascii_icmp(const char *a, const char *b)
+{
+    if (!a || !b) return a == b ? 0 : (a ? 1 : -1);
+    while (*a && *b) {
+        int d = tolower((unsigned char)*a) - tolower((unsigned char)*b);
+        if (d != 0) return d;
+        a++;
+        b++;
+    }
+    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+}
+
+static void copy_ascii(char *dst, size_t cap, const char *src)
+{
+    if (!dst || cap == 0) return;
+    if (!src) {
+        dst[0] = 0;
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = 0;
+}
+
+static void copy_wide_from_utf8(wchar_t *dst, size_t cap, const char *utf8)
+{
+    if (!dst || cap == 0) return;
+    dst[0] = 0;
+    if (!utf8 || !utf8[0]) return;
+    int written = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, dst, (int)cap);
+    if (written <= 0) {
+        dst[cap - 1] = 0;
+    }
+}
+
+void as_config_init_defaults(AsConfig *cfg)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+
+    cfg->schema_version = AS_CONFIG_SCHEMA_VERSION;
+
+    copy_ascii(cfg->general.language, sizeof(cfg->general.language), "zh-CN");
+    cfg->general.theme = AS_THEME_SYSTEM;
+    cfg->general.start_on_boot = FALSE;
+    cfg->general.hide_system_taskbar = TRUE;
+    cfg->general.restore_taskbar_on_exit = TRUE;
+    cfg->general.disable_animations = FALSE;
+    cfg->general.first_run_completed = FALSE;
+
+    cfg->dock.icon_size = 48;
+    cfg->dock.magnification_enabled = TRUE;
+    cfg->dock.magnification_max_scale = 1.8;
+    cfg->dock.magnification_range = 2;
+    cfg->dock.auto_hide = FALSE;
+    copy_ascii(cfg->dock.position, sizeof(cfg->dock.position), "bottom");
+    cfg->dock.monitor = AS_MONITOR_PRIMARY;
+    cfg->dock.show_running_indicator = TRUE;
+    cfg->dock.show_recycle_bin = TRUE;
+    cfg->dock.show_unpinned_running_apps = TRUE;
+    cfg->dock.click_minimizes_if_frontmost = FALSE;
+
+    cfg->dock.pinned_count = 3;
+    lstrcpynW(cfg->dock.pinned[0].id, L"app.launchpad", ARRAYSIZE(cfg->dock.pinned[0].id));
+    lstrcpynW(cfg->dock.pinned[0].name, L"\x542F\x52A8\x53F0", ARRAYSIZE(cfg->dock.pinned[0].name));
+    lstrcpynW(cfg->dock.pinned[0].kind, L"internal", ARRAYSIZE(cfg->dock.pinned[0].kind));
+    lstrcpynW(cfg->dock.pinned[0].target, L"launchpad", ARRAYSIZE(cfg->dock.pinned[0].target));
+    lstrcpynW(cfg->dock.pinned[0].icon_cache_key, L"internal.launchpad", ARRAYSIZE(cfg->dock.pinned[0].icon_cache_key));
+    cfg->dock.pinned[0].show_in_launchpad = TRUE;
+
+    lstrcpynW(cfg->dock.pinned[1].id, L"app.explorer", ARRAYSIZE(cfg->dock.pinned[1].id));
+    lstrcpynW(cfg->dock.pinned[1].name, L"\x6587\x4EF6\x8D44\x6E90\x7BA1\x7406\x5668", ARRAYSIZE(cfg->dock.pinned[1].name));
+    lstrcpynW(cfg->dock.pinned[1].kind, L"shell", ARRAYSIZE(cfg->dock.pinned[1].kind));
+    lstrcpynW(cfg->dock.pinned[1].target, L"explorer.exe", ARRAYSIZE(cfg->dock.pinned[1].target));
+    lstrcpynW(cfg->dock.pinned[1].app_user_model_id, L"Microsoft.Windows.Explorer", ARRAYSIZE(cfg->dock.pinned[1].app_user_model_id));
+    lstrcpynW(cfg->dock.pinned[1].icon_cache_key, L"explorer.exe", ARRAYSIZE(cfg->dock.pinned[1].icon_cache_key));
+    cfg->dock.pinned[1].show_in_launchpad = TRUE;
+
+    lstrcpynW(cfg->dock.pinned[2].id, L"app.settings", ARRAYSIZE(cfg->dock.pinned[2].id));
+    lstrcpynW(cfg->dock.pinned[2].name, L"AquaShell \x8BBE\x7F6E", ARRAYSIZE(cfg->dock.pinned[2].name));
+    lstrcpynW(cfg->dock.pinned[2].kind, L"internal", ARRAYSIZE(cfg->dock.pinned[2].kind));
+    lstrcpynW(cfg->dock.pinned[2].target, L"settings", ARRAYSIZE(cfg->dock.pinned[2].target));
+    lstrcpynW(cfg->dock.pinned[2].icon_cache_key, L"internal.settings", ARRAYSIZE(cfg->dock.pinned[2].icon_cache_key));
+    cfg->dock.pinned[2].show_in_launchpad = TRUE;
+
+    cfg->menu_bar.enabled = TRUE;
+    cfg->menu_bar.height = 28;
+    cfg->menu_bar.monitor = AS_MONITOR_PRIMARY;
+    lstrcpynW(cfg->menu_bar.clock_format, L"ddd M\x6708" L"d\x65E5 HH:mm", ARRAYSIZE(cfg->menu_bar.clock_format));
+    cfg->menu_bar.show_seconds = FALSE;
+    cfg->menu_bar.tray_icons = TRUE;
+    cfg->menu_bar.item_count = 5;
+    copy_ascii(cfg->menu_bar.items[0], sizeof(cfg->menu_bar.items[0]), "focus");
+    copy_ascii(cfg->menu_bar.items[1], sizeof(cfg->menu_bar.items[1]), "volume");
+    copy_ascii(cfg->menu_bar.items[2], sizeof(cfg->menu_bar.items[2]), "network");
+    copy_ascii(cfg->menu_bar.items[3], sizeof(cfg->menu_bar.items[3]), "battery");
+    copy_ascii(cfg->menu_bar.items[4], sizeof(cfg->menu_bar.items[4]), "clock");
+
+    cfg->launchpad.columns = 7;
+    cfg->launchpad.rows = 5;
+    copy_ascii(cfg->launchpad.open_with, sizeof(cfg->launchpad.open_with), "hotkey-or-dock");
+    copy_ascii(cfg->launchpad.hotkey, sizeof(cfg->launchpad.hotkey), "Ctrl+Alt+L");
+    copy_ascii(cfg->launchpad.click_to_open, sizeof(cfg->launchpad.click_to_open), "single");
+    cfg->launchpad.show_all_shortcuts = FALSE;
+
+    copy_ascii(cfg->spotlight.hotkey, sizeof(cfg->spotlight.hotkey), "Alt+Space");
+    cfg->spotlight.search_files = TRUE;
+    cfg->spotlight.search_depth = 4;
+    cfg->spotlight.max_index_entries = 80000;
+    cfg->spotlight.path_count = 4;
+    lstrcpynW(cfg->spotlight.paths[0], L"Desktop", ARRAYSIZE(cfg->spotlight.paths[0]));
+    lstrcpynW(cfg->spotlight.paths[1], L"Documents", ARRAYSIZE(cfg->spotlight.paths[1]));
+    lstrcpynW(cfg->spotlight.paths[2], L"Downloads", ARRAYSIZE(cfg->spotlight.paths[2]));
+    lstrcpynW(cfg->spotlight.paths[3], L"Pictures", ARRAYSIZE(cfg->spotlight.paths[3]));
+    cfg->spotlight.enable_calculator = TRUE;
+    cfg->spotlight.disable_in_fullscreen = FALSE;
+
+    cfg->recent.count = 0;
+}
+
+void as_config_normalize(AsConfig *cfg)
+{
+    if (!cfg) return;
+
+    cfg->schema_version = AS_CONFIG_SCHEMA_VERSION;
+    if (!cfg->general.language[0]) {
+        copy_ascii(cfg->general.language, sizeof(cfg->general.language), "zh-CN");
+    }
+    if (cfg->general.theme != AS_THEME_SYSTEM &&
+        cfg->general.theme != AS_THEME_LIGHT &&
+        cfg->general.theme != AS_THEME_DARK) {
+        cfg->general.theme = AS_THEME_SYSTEM;
+    }
+
+    if (cfg->dock.icon_size != 36 && cfg->dock.icon_size != 48 && cfg->dock.icon_size != 64) {
+        cfg->dock.icon_size = 48;
+    }
+    if (!isfinite(cfg->dock.magnification_max_scale) || cfg->dock.magnification_max_scale < 1.4) {
+        cfg->dock.magnification_max_scale = 1.4;
+    } else if (cfg->dock.magnification_max_scale > 2.2) {
+        cfg->dock.magnification_max_scale = 2.2;
+    }
+    if (cfg->dock.magnification_range < 1) cfg->dock.magnification_range = 1;
+    if (cfg->dock.magnification_range > 3) cfg->dock.magnification_range = 3;
+
+    copy_ascii(cfg->dock.position, sizeof(cfg->dock.position), "bottom");
+    if (cfg->dock.monitor != AS_MONITOR_PRIMARY && cfg->dock.monitor != AS_MONITOR_CURSOR) {
+        cfg->dock.monitor = AS_MONITOR_PRIMARY;
+    }
+
+    if (cfg->dock.pinned_count < 0) cfg->dock.pinned_count = 0;
+    if (cfg->dock.pinned_count > AS_MAX_PINNED_APPS) cfg->dock.pinned_count = AS_MAX_PINNED_APPS;
+    int valid_pins = 0;
+    for (int i = 0; i < cfg->dock.pinned_count; i++) {
+        const wchar_t *id = cfg->dock.pinned[i].id;
+        while (*id == L' ' || *id == L'\t') id++;
+        if (!*id) continue;
+        if (!cfg->dock.pinned[i].kind[0]) {
+            lstrcpynW(cfg->dock.pinned[i].kind, L"exe", ARRAYSIZE(cfg->dock.pinned[i].kind));
+        }
+        if (valid_pins != i) {
+            cfg->dock.pinned[valid_pins] = cfg->dock.pinned[i];
+        }
+        valid_pins++;
+    }
+    cfg->dock.pinned_count = valid_pins;
+
+    if (cfg->menu_bar.height < 24) cfg->menu_bar.height = 24;
+    if (cfg->menu_bar.height > 32) cfg->menu_bar.height = 32;
+    if (cfg->menu_bar.monitor != AS_MONITOR_PRIMARY && cfg->menu_bar.monitor != AS_MONITOR_CURSOR) {
+        cfg->menu_bar.monitor = AS_MONITOR_PRIMARY;
+    }
+    if (!cfg->menu_bar.clock_format[0]) {
+        lstrcpynW(cfg->menu_bar.clock_format, L"ddd M\x6708" L"d\x65E5 HH:mm", ARRAYSIZE(cfg->menu_bar.clock_format));
+    }
+    if (cfg->menu_bar.item_count < 0) cfg->menu_bar.item_count = 0;
+    if (cfg->menu_bar.item_count > AS_MAX_MENUBAR_ITEMS) cfg->menu_bar.item_count = AS_MAX_MENUBAR_ITEMS;
+
+    if (cfg->launchpad.columns < 4) cfg->launchpad.columns = 4;
+    if (cfg->launchpad.columns > 10) cfg->launchpad.columns = 10;
+    if (cfg->launchpad.rows < 2) cfg->launchpad.rows = 2;
+    if (cfg->launchpad.rows > 8) cfg->launchpad.rows = 8;
+    if (!cfg->launchpad.open_with[0]) {
+        copy_ascii(cfg->launchpad.open_with, sizeof(cfg->launchpad.open_with), "hotkey-or-dock");
+    }
+    if (!cfg->launchpad.hotkey[0]) {
+        copy_ascii(cfg->launchpad.hotkey, sizeof(cfg->launchpad.hotkey), "Ctrl+Alt+L");
+    }
+    if (ascii_icmp(cfg->launchpad.click_to_open, "single") != 0 &&
+        ascii_icmp(cfg->launchpad.click_to_open, "double") != 0) {
+        copy_ascii(cfg->launchpad.click_to_open, sizeof(cfg->launchpad.click_to_open), "single");
+    }
+
+    if (!cfg->spotlight.hotkey[0]) {
+        copy_ascii(cfg->spotlight.hotkey, sizeof(cfg->spotlight.hotkey), "Alt+Space");
+    }
+    if (cfg->spotlight.search_depth < 1) cfg->spotlight.search_depth = 1;
+    if (cfg->spotlight.search_depth > 8) cfg->spotlight.search_depth = 8;
+    if (cfg->spotlight.max_index_entries < 1000) cfg->spotlight.max_index_entries = 1000;
+    if (cfg->spotlight.max_index_entries > 500000) cfg->spotlight.max_index_entries = 500000;
+    if (cfg->spotlight.path_count < 0) cfg->spotlight.path_count = 0;
+    if (cfg->spotlight.path_count > AS_MAX_SPOTLIGHT_PATHS) cfg->spotlight.path_count = AS_MAX_SPOTLIGHT_PATHS;
+
+    if (cfg->recent.count < 0) cfg->recent.count = 0;
+    if (cfg->recent.count > AS_MAX_RECENT_APPS) cfg->recent.count = AS_MAX_RECENT_APPS;
+}
+
+/* --- Recursive-Descent JSON Parser (Comments + Trailing Commas + UTF-8/UTF-16 Escapes) --- */
+
+typedef struct {
+    const char *src;
+    size_t len;
+    size_t pos;
+    int depth;
+} JsonReader;
+
+static void jr_skip_ws_and_comments(JsonReader *r)
+{
+    while (r->pos < r->len) {
+        unsigned char c = (unsigned char)r->src[r->pos];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            r->pos++;
+            continue;
+        }
+        if (c == '/' && r->pos + 1 < r->len) {
+            char next = r->src[r->pos + 1];
+            if (next == '/') {
+                r->pos += 2;
+                while (r->pos < r->len && r->src[r->pos] != '\n') r->pos++;
+                continue;
+            }
+            if (next == '*') {
+                r->pos += 2;
+                while (r->pos + 1 < r->len &&
+                       !(r->src[r->pos] == '*' && r->src[r->pos + 1] == '/')) {
+                    r->pos++;
+                }
+                if (r->pos + 1 < r->len) r->pos += 2;
+                else r->pos = r->len;
+                continue;
+            }
+        }
+        break;
+    }
+}
+
+static int hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static BOOL jr_read_hex4(JsonReader *r, unsigned *out_u16)
+{
+    if (r->pos + 4 > r->len) return FALSE;
+    unsigned v = 0;
+    for (int i = 0; i < 4; i++) {
+        int nib = hex_nibble(r->src[r->pos++]);
+        if (nib < 0) return FALSE;
+        v = (v << 4) | (unsigned)nib;
+    }
+    *out_u16 = v;
+    return TRUE;
+}
+
+static void append_utf8_codepoint(unsigned cp, char *out, size_t cap, size_t *w)
+{
+    if (!out || cap == 0) return;
+    if (cp <= 0x7Fu) {
+        if (*w + 1 < cap) out[(*w)++] = (char)cp;
+    } else if (cp <= 0x7FFu) {
+        if (*w + 2 < cap) {
+            out[(*w)++] = (char)(0xC0u | (cp >> 6));
+            out[(*w)++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    } else if (cp <= 0xFFFFu) {
+        if (*w + 3 < cap) {
+            out[(*w)++] = (char)(0xE0u | (cp >> 12));
+            out[(*w)++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[(*w)++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    } else if (cp <= 0x10FFFFu) {
+        if (*w + 4 < cap) {
+            out[(*w)++] = (char)(0xF0u | (cp >> 18));
+            out[(*w)++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            out[(*w)++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[(*w)++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    }
+}
+
+static BOOL jr_parse_string(JsonReader *r, char *out_utf8, size_t out_cap)
+{
+    jr_skip_ws_and_comments(r);
+    if (r->pos >= r->len || r->src[r->pos] != '"') return FALSE;
+    r->pos++;
+
+    size_t w = 0;
+    if (out_utf8 && out_cap > 0) out_utf8[0] = 0;
+
+    while (r->pos < r->len) {
+        unsigned char c = (unsigned char)r->src[r->pos++];
+        if (c == '"') {
+            if (out_utf8 && out_cap > 0) out_utf8[w] = 0;
+            return TRUE;
+        }
+        if (c < 0x20u) return FALSE;
+        if (c == '\\') {
+            if (r->pos >= r->len) return FALSE;
+            char esc = r->src[r->pos++];
+            switch (esc) {
+            case '"': case '\\': case '/':
+                if (out_utf8 && w + 1 < out_cap) out_utf8[w++] = esc;
+                break;
+            case 'b':
+                if (out_utf8 && w + 1 < out_cap) out_utf8[w++] = '\b';
+                break;
+            case 'f':
+                if (out_utf8 && w + 1 < out_cap) out_utf8[w++] = '\f';
+                break;
+            case 'n':
+                if (out_utf8 && w + 1 < out_cap) out_utf8[w++] = '\n';
+                break;
+            case 'r':
+                if (out_utf8 && w + 1 < out_cap) out_utf8[w++] = '\r';
+                break;
+            case 't':
+                if (out_utf8 && w + 1 < out_cap) out_utf8[w++] = '\t';
+                break;
+            case 'u': {
+                unsigned u1 = 0;
+                if (!jr_read_hex4(r, &u1)) return FALSE;
+                unsigned cp = u1;
+                if (u1 >= 0xD800u && u1 <= 0xDBFFu &&
+                    r->pos + 2 <= r->len && r->src[r->pos] == '\\' && r->src[r->pos + 1] == 'u') {
+                    size_t save = r->pos;
+                    r->pos += 2;
+                    unsigned u2 = 0;
+                    if (jr_read_hex4(r, &u2) && u2 >= 0xDC00u && u2 <= 0xDFFFu) {
+                        cp = 0x10000u + (((u1 - 0xD800u) << 10) | (u2 - 0xDC00u));
+                    } else {
+                        r->pos = save;
+                    }
+                }
+                append_utf8_codepoint(cp, out_utf8, out_cap, &w);
+                break;
+            }
+            default:
+                return FALSE;
+            }
+        } else {
+            if (out_utf8 && w + 1 < out_cap) out_utf8[w++] = (char)c;
+        }
+    }
+    return FALSE;
+}
+
+static BOOL jr_parse_bool(JsonReader *r, BOOL *out_val)
+{
+    jr_skip_ws_and_comments(r);
+    if (r->pos + 4 <= r->len && memcmp(r->src + r->pos, "true", 4) == 0) {
+        size_t after = r->pos + 4;
+        if (after == r->len || !isalnum((unsigned char)r->src[after])) {
+            r->pos = after;
+            if (out_val) *out_val = TRUE;
+            return TRUE;
+        }
+    }
+    if (r->pos + 5 <= r->len && memcmp(r->src + r->pos, "false", 5) == 0) {
+        size_t after = r->pos + 5;
+        if (after == r->len || !isalnum((unsigned char)r->src[after])) {
+            r->pos = after;
+            if (out_val) *out_val = FALSE;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static BOOL jr_parse_null(JsonReader *r)
+{
+    jr_skip_ws_and_comments(r);
+    if (r->pos + 4 <= r->len && memcmp(r->src + r->pos, "null", 4) == 0) {
+        size_t after = r->pos + 4;
+        if (after == r->len || !isalnum((unsigned char)r->src[after])) {
+            r->pos = after;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static BOOL jr_parse_number(JsonReader *r, double *out_num)
+{
+    jr_skip_ws_and_comments(r);
+    if (r->pos >= r->len) return FALSE;
+    char buf[64];
+    size_t start = r->pos;
+    size_t i = 0;
+    while (r->pos < r->len && i + 1 < sizeof(buf)) {
+        char c = r->src[r->pos];
+        if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E') {
+            buf[i++] = c;
+            r->pos++;
+        } else {
+            break;
+        }
+    }
+    if (i == 0) return FALSE;
+    buf[i] = 0;
+    char *endp = NULL;
+    double val = strtod(buf, &endp);
+    if (endp != buf + i || !isfinite(val)) {
+        r->pos = start;
+        return FALSE;
+    }
+    if (out_num) *out_num = val;
+    return TRUE;
+}
+
+static BOOL jr_skip_value(JsonReader *r)
+{
+    if (r->depth > 32) return FALSE;
+    jr_skip_ws_and_comments(r);
+    if (r->pos >= r->len) return FALSE;
+
+    char c = r->src[r->pos];
+    if (c == '"') return jr_parse_string(r, NULL, 0);
+    if (c == 't' || c == 'f') return jr_parse_bool(r, NULL);
+    if (c == 'n') return jr_parse_null(r);
+    if (c == '-' || (c >= '0' && c <= '9')) return jr_parse_number(r, NULL);
+
+    if (c == '[') {
+        r->pos++;
+        r->depth++;
+        jr_skip_ws_and_comments(r);
+        if (r->pos < r->len && r->src[r->pos] == ']') {
+            r->pos++;
+            r->depth--;
+            return TRUE;
+        }
+        while (r->pos < r->len) {
+            jr_skip_ws_and_comments(r);
+            if (r->pos < r->len && r->src[r->pos] == ']') {
+                r->pos++;
+                r->depth--;
+                return TRUE;
+            }
+            if (!jr_skip_value(r)) return FALSE;
+            jr_skip_ws_and_comments(r);
+            if (r->pos < r->len && r->src[r->pos] == ',') {
+                r->pos++;
+                continue;
+            }
+            if (r->pos < r->len && r->src[r->pos] == ']') {
+                r->pos++;
+                r->depth--;
+                return TRUE;
+            }
+            return FALSE;
+        }
+        return FALSE;
+    }
+
+    if (c == '{') {
+        r->pos++;
+        r->depth++;
+        jr_skip_ws_and_comments(r);
+        if (r->pos < r->len && r->src[r->pos] == '}') {
+            r->pos++;
+            r->depth--;
+            return TRUE;
+        }
+        while (r->pos < r->len) {
+            jr_skip_ws_and_comments(r);
+            if (r->pos < r->len && r->src[r->pos] == '}') {
+                r->pos++;
+                r->depth--;
+                return TRUE;
+            }
+            if (!jr_parse_string(r, NULL, 0)) return FALSE;
+            jr_skip_ws_and_comments(r);
+            if (r->pos >= r->len || r->src[r->pos] != ':') return FALSE;
+            r->pos++;
+            if (!jr_skip_value(r)) return FALSE;
+            jr_skip_ws_and_comments(r);
+            if (r->pos < r->len && r->src[r->pos] == ',') {
+                r->pos++;
+                continue;
+            }
+            if (r->pos < r->len && r->src[r->pos] == '}') {
+                r->pos++;
+                r->depth--;
+                return TRUE;
+            }
+            return FALSE;
+        }
+        return FALSE;
+    }
+
+    return FALSE;
+}
+
+typedef BOOL (*ObjFieldFn)(const char *key, JsonReader *r, void *ctx);
+
+static BOOL jr_parse_object(JsonReader *r, ObjFieldFn on_field, void *ctx)
+{
+    jr_skip_ws_and_comments(r);
+    if (r->pos >= r->len) return FALSE;
+    if (jr_parse_null(r)) return TRUE;
+    if (r->src[r->pos] != '{') return FALSE;
+    r->pos++;
+    r->depth++;
+
+    jr_skip_ws_and_comments(r);
+    if (r->pos < r->len && r->src[r->pos] == '}') {
+        r->pos++;
+        r->depth--;
+        return TRUE;
+    }
+
+    char key[128];
+    while (r->pos < r->len) {
+        jr_skip_ws_and_comments(r);
+        if (r->pos < r->len && r->src[r->pos] == '}') {
+            r->pos++;
+            r->depth--;
+            return TRUE;
+        }
+        if (!jr_parse_string(r, key, sizeof(key))) return FALSE;
+        jr_skip_ws_and_comments(r);
+        if (r->pos >= r->len || r->src[r->pos] != ':') return FALSE;
+        r->pos++;
+        jr_skip_ws_and_comments(r);
+
+        if (!on_field(key, r, ctx)) return FALSE;
+
+        jr_skip_ws_and_comments(r);
+        if (r->pos < r->len && r->src[r->pos] == ',') {
+            r->pos++;
+            continue;
+        }
+        if (r->pos < r->len && r->src[r->pos] == '}') {
+            r->pos++;
+            r->depth--;
+            return TRUE;
+        }
+        return FALSE;
+    }
+    return FALSE;
+}
+
+static BOOL jr_parse_string_or_null_utf8(JsonReader *r, char *dst, size_t cap)
+{
+    if (jr_parse_null(r)) {
+        if (dst && cap > 0) dst[0] = 0;
+        return TRUE;
+    }
+    return jr_parse_string(r, dst, cap);
+}
+
+static BOOL jr_parse_string_or_null_wide(JsonReader *r, wchar_t *dst, size_t cap)
+{
+    char tmp[AS_PATH_CAP * 3];
+    if (!jr_parse_string_or_null_utf8(r, tmp, sizeof(tmp))) return FALSE;
+    copy_wide_from_utf8(dst, cap, tmp);
+    return TRUE;
+}
+
+static BOOL jr_parse_int_field(JsonReader *r, int *out_int)
+{
+    double d = 0.0;
+    if (!jr_parse_number(r, &d)) return FALSE;
+    if (out_int) *out_int = (int)llround(d);
+    return TRUE;
+}
+
+static AsMonitorMode parse_monitor_str(const char *s)
+{
+    return ascii_icmp(s, "cursor") == 0 ? AS_MONITOR_CURSOR : AS_MONITOR_PRIMARY;
+}
+
+static BOOL parse_general_field(const char *key, JsonReader *r, void *ctx)
+{
+    AsGeneralConfig *g = (AsGeneralConfig *)ctx;
+    char buf[64];
+    if (ascii_icmp(key, "language") == 0) {
+        return jr_parse_string_or_null_utf8(r, g->language, sizeof(g->language));
+    }
+    if (ascii_icmp(key, "theme") == 0) {
+        if (!jr_parse_string_or_null_utf8(r, buf, sizeof(buf))) return FALSE;
+        if (ascii_icmp(buf, "light") == 0) g->theme = AS_THEME_LIGHT;
+        else if (ascii_icmp(buf, "dark") == 0) g->theme = AS_THEME_DARK;
+        else g->theme = AS_THEME_SYSTEM;
+        return TRUE;
+    }
+    if (ascii_icmp(key, "startOnBoot") == 0) return jr_parse_bool(r, &g->start_on_boot);
+    if (ascii_icmp(key, "hideSystemTaskbar") == 0) return jr_parse_bool(r, &g->hide_system_taskbar);
+    if (ascii_icmp(key, "restoreTaskbarOnExit") == 0) return jr_parse_bool(r, &g->restore_taskbar_on_exit);
+    if (ascii_icmp(key, "disableAnimations") == 0) return jr_parse_bool(r, &g->disable_animations);
+    if (ascii_icmp(key, "firstRunCompleted") == 0) return jr_parse_bool(r, &g->first_run_completed);
+    return jr_skip_value(r);
+}
+
+static BOOL parse_pinned_app_field(const char *key, JsonReader *r, void *ctx)
+{
+    AsPinnedApp *p = (AsPinnedApp *)ctx;
+    if (ascii_icmp(key, "id") == 0) return jr_parse_string_or_null_wide(r, p->id, ARRAYSIZE(p->id));
+    if (ascii_icmp(key, "name") == 0) return jr_parse_string_or_null_wide(r, p->name, ARRAYSIZE(p->name));
+    if (ascii_icmp(key, "kind") == 0) return jr_parse_string_or_null_wide(r, p->kind, ARRAYSIZE(p->kind));
+    if (ascii_icmp(key, "target") == 0) return jr_parse_string_or_null_wide(r, p->target, ARRAYSIZE(p->target));
+    if (ascii_icmp(key, "args") == 0) return jr_parse_string_or_null_wide(r, p->args, ARRAYSIZE(p->args));
+    if (ascii_icmp(key, "workingDirectory") == 0) return jr_parse_string_or_null_wide(r, p->working_directory, ARRAYSIZE(p->working_directory));
+    if (ascii_icmp(key, "appUserModelId") == 0) return jr_parse_string_or_null_wide(r, p->app_user_model_id, ARRAYSIZE(p->app_user_model_id));
+    if (ascii_icmp(key, "iconCacheKey") == 0) return jr_parse_string_or_null_wide(r, p->icon_cache_key, ARRAYSIZE(p->icon_cache_key));
+    if (ascii_icmp(key, "showInLaunchpad") == 0) return jr_parse_bool(r, &p->show_in_launchpad);
+    return jr_skip_value(r);
+}
+
+static BOOL parse_pinned_array(JsonReader *r, AsDockConfig *dock)
+{
+    jr_skip_ws_and_comments(r);
+    if (jr_parse_null(r)) {
+        dock->pinned_count = 0;
+        return TRUE;
+    }
+    if (r->pos >= r->len || r->src[r->pos] != '[') return FALSE;
+    r->pos++;
+    dock->pinned_count = 0;
+
+    jr_skip_ws_and_comments(r);
+    if (r->pos < r->len && r->src[r->pos] == ']') {
+        r->pos++;
+        return TRUE;
+    }
+
+    while (r->pos < r->len) {
+        jr_skip_ws_and_comments(r);
+        if (r->pos < r->len && r->src[r->pos] == ']') {
+            r->pos++;
+            return TRUE;
+        }
+        if (jr_parse_null(r)) {
+            /* skip null array element */
+        } else if (dock->pinned_count < AS_MAX_PINNED_APPS) {
+            AsPinnedApp item = {0};
+            lstrcpynW(item.kind, L"exe", ARRAYSIZE(item.kind));
+            item.show_in_launchpad = TRUE;
+            if (!jr_parse_object(r, parse_pinned_app_field, &item)) return FALSE;
+            dock->pinned[dock->pinned_count++] = item;
+        } else {
+            if (!jr_skip_value(r)) return FALSE;
+        }
+
+        jr_skip_ws_and_comments(r);
+        if (r->pos < r->len && r->src[r->pos] == ',') {
+            r->pos++;
+            continue;
+        }
+        if (r->pos < r->len && r->src[r->pos] == ']') {
+            r->pos++;
+            return TRUE;
+        }
+        return FALSE;
+    }
+    return FALSE;
+}
+
+static BOOL parse_dock_field(const char *key, JsonReader *r, void *ctx)
+{
+    AsDockConfig *d = (AsDockConfig *)ctx;
+    char buf[32];
+    if (ascii_icmp(key, "iconSize") == 0) return jr_parse_int_field(r, &d->icon_size);
+    if (ascii_icmp(key, "magnificationEnabled") == 0) return jr_parse_bool(r, &d->magnification_enabled);
+    if (ascii_icmp(key, "magnificationMaxScale") == 0) return jr_parse_number(r, &d->magnification_max_scale);
+    if (ascii_icmp(key, "magnificationRange") == 0) return jr_parse_int_field(r, &d->magnification_range);
+    if (ascii_icmp(key, "autoHide") == 0) return jr_parse_bool(r, &d->auto_hide);
+    if (ascii_icmp(key, "position") == 0) return jr_parse_string_or_null_utf8(r, d->position, sizeof(d->position));
+    if (ascii_icmp(key, "monitor") == 0) {
+        if (!jr_parse_string_or_null_utf8(r, buf, sizeof(buf))) return FALSE;
+        d->monitor = parse_monitor_str(buf);
+        return TRUE;
+    }
+    if (ascii_icmp(key, "showRunningIndicator") == 0) return jr_parse_bool(r, &d->show_running_indicator);
+    if (ascii_icmp(key, "showRecycleBin") == 0) return jr_parse_bool(r, &d->show_recycle_bin);
+    if (ascii_icmp(key, "showUnpinnedRunningApps") == 0) return jr_parse_bool(r, &d->show_unpinned_running_apps);
+    if (ascii_icmp(key, "clickMinimizesIfFrontmost") == 0) return jr_parse_bool(r, &d->click_minimizes_if_frontmost);
+    if (ascii_icmp(key, "pinned") == 0) return parse_pinned_array(r, d);
+    return jr_skip_value(r);
+}
+
+static BOOL parse_ascii_string_array(JsonReader *r, char items[][24], int max_items, int *out_count)
+{
+    jr_skip_ws_and_comments(r);
+    if (jr_parse_null(r)) {
+        *out_count = 0;
+        return TRUE;
+    }
+    if (r->pos >= r->len || r->src[r->pos] != '[') return FALSE;
+    r->pos++;
+    *out_count = 0;
+
+    jr_skip_ws_and_comments(r);
+    if (r->pos < r->len && r->src[r->pos] == ']') {
+        r->pos++;
+        return TRUE;
+    }
+    while (r->pos < r->len) {
+        jr_skip_ws_and_comments(r);
+        if (r->pos < r->len && r->src[r->pos] == ']') {
+            r->pos++;
+            return TRUE;
+        }
+        char buf[64] = {0};
+        if (!jr_parse_string_or_null_utf8(r, buf, sizeof(buf))) return FALSE;
+        if (buf[0] && *out_count < max_items) {
+            copy_ascii(items[*out_count], 24, buf);
+            (*out_count)++;
+        }
+        jr_skip_ws_and_comments(r);
+        if (r->pos < r->len && r->src[r->pos] == ',') {
+            r->pos++;
+            continue;
+        }
+        if (r->pos < r->len && r->src[r->pos] == ']') {
+            r->pos++;
+            return TRUE;
+        }
+        return FALSE;
+    }
+    return FALSE;
+}
+
+static BOOL parse_wide_string_array(JsonReader *r, wchar_t *items, size_t stride_wchars, int max_items, int *out_count)
+{
+    jr_skip_ws_and_comments(r);
+    if (jr_parse_null(r)) {
+        *out_count = 0;
+        return TRUE;
+    }
+    if (r->pos >= r->len || r->src[r->pos] != '[') return FALSE;
+    r->pos++;
+    *out_count = 0;
+
+    jr_skip_ws_and_comments(r);
+    if (r->pos < r->len && r->src[r->pos] == ']') {
+        r->pos++;
+        return TRUE;
+    }
+    while (r->pos < r->len) {
+        jr_skip_ws_and_comments(r);
+        if (r->pos < r->len && r->src[r->pos] == ']') {
+            r->pos++;
+            return TRUE;
+        }
+        wchar_t tmp[AS_PATH_CAP] = {0};
+        if (!jr_parse_string_or_null_wide(r, tmp, ARRAYSIZE(tmp))) return FALSE;
+        if (tmp[0] && *out_count < max_items) {
+            lstrcpynW(items + ((size_t)(*out_count) * stride_wchars), tmp, (int)stride_wchars);
+            (*out_count)++;
+        }
+        jr_skip_ws_and_comments(r);
+        if (r->pos < r->len && r->src[r->pos] == ',') {
+            r->pos++;
+            continue;
+        }
+        if (r->pos < r->len && r->src[r->pos] == ']') {
+            r->pos++;
+            return TRUE;
+        }
+        return FALSE;
+    }
+    return FALSE;
+}
+
+static BOOL parse_menubar_field(const char *key, JsonReader *r, void *ctx)
+{
+    AsMenuBarConfig *m = (AsMenuBarConfig *)ctx;
+    char buf[32];
+    if (ascii_icmp(key, "enabled") == 0) return jr_parse_bool(r, &m->enabled);
+    if (ascii_icmp(key, "height") == 0) return jr_parse_int_field(r, &m->height);
+    if (ascii_icmp(key, "monitor") == 0) {
+        if (!jr_parse_string_or_null_utf8(r, buf, sizeof(buf))) return FALSE;
+        m->monitor = parse_monitor_str(buf);
+        return TRUE;
+    }
+    if (ascii_icmp(key, "clockFormat") == 0) return jr_parse_string_or_null_wide(r, m->clock_format, ARRAYSIZE(m->clock_format));
+    if (ascii_icmp(key, "showSeconds") == 0) return jr_parse_bool(r, &m->show_seconds);
+    if (ascii_icmp(key, "trayIcons") == 0) return jr_parse_bool(r, &m->tray_icons);
+    if (ascii_icmp(key, "items") == 0) return parse_ascii_string_array(r, m->items, AS_MAX_MENUBAR_ITEMS, &m->item_count);
+    return jr_skip_value(r);
+}
+
+static BOOL parse_launchpad_field(const char *key, JsonReader *r, void *ctx)
+{
+    AsLaunchpadConfig *l = (AsLaunchpadConfig *)ctx;
+    if (ascii_icmp(key, "columns") == 0) return jr_parse_int_field(r, &l->columns);
+    if (ascii_icmp(key, "rows") == 0) return jr_parse_int_field(r, &l->rows);
+    if (ascii_icmp(key, "openWith") == 0) return jr_parse_string_or_null_utf8(r, l->open_with, sizeof(l->open_with));
+    if (ascii_icmp(key, "hotkey") == 0) return jr_parse_string_or_null_utf8(r, l->hotkey, sizeof(l->hotkey));
+    if (ascii_icmp(key, "clickToOpen") == 0) return jr_parse_string_or_null_utf8(r, l->click_to_open, sizeof(l->click_to_open));
+    if (ascii_icmp(key, "showAllShortcuts") == 0) return jr_parse_bool(r, &l->show_all_shortcuts);
+    return jr_skip_value(r);
+}
+
+static BOOL parse_spotlight_field(const char *key, JsonReader *r, void *ctx)
+{
+    AsSpotlightConfig *s = (AsSpotlightConfig *)ctx;
+    if (ascii_icmp(key, "hotkey") == 0) return jr_parse_string_or_null_utf8(r, s->hotkey, sizeof(s->hotkey));
+    if (ascii_icmp(key, "searchFiles") == 0) return jr_parse_bool(r, &s->search_files);
+    if (ascii_icmp(key, "searchDepth") == 0) return jr_parse_int_field(r, &s->search_depth);
+    if (ascii_icmp(key, "maxIndexEntries") == 0) return jr_parse_int_field(r, &s->max_index_entries);
+    if (ascii_icmp(key, "paths") == 0) {
+        return parse_wide_string_array(r, &s->paths[0][0], AS_PATH_CAP, AS_MAX_SPOTLIGHT_PATHS, &s->path_count);
+    }
+    if (ascii_icmp(key, "enableCalculator") == 0) return jr_parse_bool(r, &s->enable_calculator);
+    if (ascii_icmp(key, "disableInFullscreen") == 0) return jr_parse_bool(r, &s->disable_in_fullscreen);
+    return jr_skip_value(r);
+}
+
+static BOOL parse_recent_field(const char *key, JsonReader *r, void *ctx)
+{
+    AsRecentConfig *rc = (AsRecentConfig *)ctx;
+    if (ascii_icmp(key, "appIds") == 0) {
+        return parse_wide_string_array(r, &rc->app_ids[0][0], ARRAYSIZE(rc->app_ids[0]), AS_MAX_RECENT_APPS, &rc->count);
+    }
+    return jr_skip_value(r);
+}
+
+static void capture_unknown_root_field(AsConfig *cfg, const char *key, const char *val_raw, size_t val_len)
+{
+    if (!cfg || !key || !key[0] || !val_raw || val_len == 0) return;
+    /* Trim trailing whitespace from val_raw */
+    while (val_len > 0 && isspace((unsigned char)val_raw[val_len - 1])) val_len--;
+    if (val_len == 0) return;
+
+    size_t cur = strlen(cfg->extra_root_fields);
+    size_t key_len = strlen(key);
+    /* Format: ,\r\n  "<key>": <val_raw> */
+    size_t needed = 6 + key_len + 3 + val_len + 1;
+    if (cur + needed >= sizeof(cfg->extra_root_fields)) return;
+
+    /* Skip keys containing quotes/backslashes to guarantee valid output */
+    for (size_t i = 0; i < key_len; i++) {
+        if ((unsigned char)key[i] < 0x20u || key[i] == '"' || key[i] == '\\') return;
+    }
+
+    int n = snprintf(cfg->extra_root_fields + cur, sizeof(cfg->extra_root_fields) - cur,
+        ",\r\n  \"%s\": %.*s", key, (int)val_len, val_raw);
+    if (n < 0) cfg->extra_root_fields[cur] = 0;
+}
+
+static BOOL parse_root_field(const char *key, JsonReader *r, void *ctx)
+{
+    AsConfig *cfg = (AsConfig *)ctx;
+    if (ascii_icmp(key, "schemaVersion") == 0) return jr_parse_int_field(r, &cfg->schema_version);
+    if (ascii_icmp(key, "general") == 0) return jr_parse_object(r, parse_general_field, &cfg->general);
+    if (ascii_icmp(key, "dock") == 0) return jr_parse_object(r, parse_dock_field, &cfg->dock);
+    if (ascii_icmp(key, "menuBar") == 0) return jr_parse_object(r, parse_menubar_field, &cfg->menu_bar);
+    if (ascii_icmp(key, "launchpad") == 0) return jr_parse_object(r, parse_launchpad_field, &cfg->launchpad);
+    if (ascii_icmp(key, "spotlight") == 0) return jr_parse_object(r, parse_spotlight_field, &cfg->spotlight);
+    if (ascii_icmp(key, "recent") == 0) return jr_parse_object(r, parse_recent_field, &cfg->recent);
+
+    jr_skip_ws_and_comments(r);
+    size_t val_start = r->pos;
+    if (!jr_skip_value(r)) return FALSE;
+    capture_unknown_root_field(cfg, key, r->src + val_start, r->pos - val_start);
+    return TRUE;
+}
+
+BOOL as_config_parse_json(const char *json_utf8, size_t len, AsConfig *out_cfg)
+{
+    if (!json_utf8 || len == 0 || !out_cfg) return FALSE;
+
+    /* Strip UTF-8 BOM if present */
+    if (len >= 3 &&
+        (unsigned char)json_utf8[0] == 0xEF &&
+        (unsigned char)json_utf8[1] == 0xBB &&
+        (unsigned char)json_utf8[2] == 0xBF) {
+        json_utf8 += 3;
+        len -= 3;
+    }
+
+    AsConfig parsed;
+    as_config_init_defaults(&parsed);
+
+    JsonReader r = { json_utf8, len, 0, 0 };
+    jr_skip_ws_and_comments(&r);
+    if (r.pos >= r.len || r.src[r.pos] != '{') return FALSE;
+
+    if (!jr_parse_object(&r, parse_root_field, &parsed)) return FALSE;
+    jr_skip_ws_and_comments(&r);
+    if (r.pos != r.len) return FALSE;
+
+    as_config_normalize(&parsed);
+    *out_cfg = parsed;
+    return TRUE;
+}
+
+/* --- UTF-8 Indented JSON Serializer --- */
+
+typedef struct {
+    char *buf;
+    size_t cap;
+    size_t len;
+} JsonWriter;
+
+static void jw_raw(JsonWriter *w, const char *s, size_t n)
+{
+    if (w->buf && w->len + n < w->cap) {
+        memcpy(w->buf + w->len, s, n);
+        w->buf[w->len + n] = 0;
+    } else if (w->buf && w->len + 1 < w->cap) {
+        size_t avail = w->cap - 1 - w->len;
+        memcpy(w->buf + w->len, s, avail);
+        w->buf[w->cap - 1] = 0;
+    }
+    w->len += n;
+}
+
+static void jw_cstr(JsonWriter *w, const char *s)
+{
+    if (s) jw_raw(w, s, strlen(s));
+}
+
+static void jw_fmt(JsonWriter *w, const char *fmt, ...)
+{
+    char tmp[256];
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(tmp, sizeof(tmp), fmt, args);
+    va_end(args);
+    if (n > 0) {
+        size_t sn = (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp) - 1;
+        jw_raw(w, tmp, sn);
+    }
+}
+
+static void jw_escaped_utf8(JsonWriter *w, const char *utf8)
+{
+    jw_raw(w, "\"", 1);
+    if (utf8) {
+        for (const unsigned char *p = (const unsigned char *)utf8; *p; p++) {
+            unsigned char c = *p;
+            switch (c) {
+            case '"':  jw_cstr(w, "\\\""); break;
+            case '\\': jw_cstr(w, "\\\\"); break;
+            case '\b': jw_cstr(w, "\\b"); break;
+            case '\f': jw_cstr(w, "\\f"); break;
+            case '\n': jw_cstr(w, "\\n"); break;
+            case '\r': jw_cstr(w, "\\r"); break;
+            case '\t': jw_cstr(w, "\\t"); break;
+            default:
+                if (c < 0x20u) jw_fmt(w, "\\u%04x", (unsigned)c);
+                else jw_raw(w, (const char *)p, 1);
+                break;
+            }
+        }
+    }
+    jw_raw(w, "\"", 1);
+}
+
+static void jw_escaped_wide(JsonWriter *w, const wchar_t *ws)
+{
+    if (!ws || !ws[0]) {
+        jw_cstr(w, "\"\"");
+        return;
+    }
+    char utf8[AS_PATH_CAP * 3];
+    int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, utf8, sizeof(utf8), NULL, NULL);
+    if (n <= 0) {
+        jw_cstr(w, "\"\"");
+        return;
+    }
+    jw_escaped_utf8(w, utf8);
+}
+
+static const char *theme_to_str(AsThemeMode t)
+{
+    if (t == AS_THEME_LIGHT) return "light";
+    if (t == AS_THEME_DARK) return "dark";
+    return "system";
+}
+
+static const char *monitor_to_str(AsMonitorMode m)
+{
+    return m == AS_MONITOR_CURSOR ? "cursor" : "primary";
+}
+
+size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t out_cap)
+{
+    if (!in_cfg) return 0;
+    AsConfig cfg = *in_cfg;
+    as_config_normalize(&cfg);
+
+    JsonWriter w = { out_utf8, out_cap, 0 };
+    if (out_utf8 && out_cap > 0) out_utf8[0] = 0;
+
+    jw_cstr(&w, "{\r\n");
+    jw_fmt(&w, "  \"schemaVersion\": %d,\r\n", cfg.schema_version);
+
+    jw_cstr(&w, "  \"general\": {\r\n");
+    jw_cstr(&w, "    \"language\": "); jw_escaped_utf8(&w, cfg.general.language); jw_cstr(&w, ",\r\n");
+    jw_cstr(&w, "    \"theme\": "); jw_escaped_utf8(&w, theme_to_str(cfg.general.theme)); jw_cstr(&w, ",\r\n");
+    jw_fmt(&w, "    \"startOnBoot\": %s,\r\n", cfg.general.start_on_boot ? "true" : "false");
+    jw_fmt(&w, "    \"hideSystemTaskbar\": %s,\r\n", cfg.general.hide_system_taskbar ? "true" : "false");
+    jw_fmt(&w, "    \"restoreTaskbarOnExit\": %s,\r\n", cfg.general.restore_taskbar_on_exit ? "true" : "false");
+    jw_fmt(&w, "    \"disableAnimations\": %s,\r\n", cfg.general.disable_animations ? "true" : "false");
+    jw_fmt(&w, "    \"firstRunCompleted\": %s\r\n", cfg.general.first_run_completed ? "true" : "false");
+    jw_cstr(&w, "  },\r\n");
+
+    jw_cstr(&w, "  \"dock\": {\r\n");
+    jw_fmt(&w, "    \"iconSize\": %d,\r\n", cfg.dock.icon_size);
+    jw_fmt(&w, "    \"magnificationEnabled\": %s,\r\n", cfg.dock.magnification_enabled ? "true" : "false");
+    jw_fmt(&w, "    \"magnificationMaxScale\": %.2f,\r\n", cfg.dock.magnification_max_scale);
+    jw_fmt(&w, "    \"magnificationRange\": %d,\r\n", cfg.dock.magnification_range);
+    jw_fmt(&w, "    \"autoHide\": %s,\r\n", cfg.dock.auto_hide ? "true" : "false");
+    jw_cstr(&w, "    \"position\": "); jw_escaped_utf8(&w, cfg.dock.position); jw_cstr(&w, ",\r\n");
+    jw_cstr(&w, "    \"monitor\": "); jw_escaped_utf8(&w, monitor_to_str(cfg.dock.monitor)); jw_cstr(&w, ",\r\n");
+    jw_fmt(&w, "    \"showRunningIndicator\": %s,\r\n", cfg.dock.show_running_indicator ? "true" : "false");
+    jw_fmt(&w, "    \"showRecycleBin\": %s,\r\n", cfg.dock.show_recycle_bin ? "true" : "false");
+    jw_fmt(&w, "    \"showUnpinnedRunningApps\": %s,\r\n", cfg.dock.show_unpinned_running_apps ? "true" : "false");
+    jw_fmt(&w, "    \"clickMinimizesIfFrontmost\": %s,\r\n", cfg.dock.click_minimizes_if_frontmost ? "true" : "false");
+    jw_cstr(&w, "    \"pinned\": [");
+    for (int i = 0; i < cfg.dock.pinned_count; i++) {
+        const AsPinnedApp *p = &cfg.dock.pinned[i];
+        jw_cstr(&w, i == 0 ? "\r\n      {\r\n" : ",\r\n      {\r\n");
+        jw_cstr(&w, "        \"id\": "); jw_escaped_wide(&w, p->id); jw_cstr(&w, ",\r\n");
+        jw_cstr(&w, "        \"name\": "); jw_escaped_wide(&w, p->name); jw_cstr(&w, ",\r\n");
+        jw_cstr(&w, "        \"kind\": "); jw_escaped_wide(&w, p->kind); jw_cstr(&w, ",\r\n");
+        jw_cstr(&w, "        \"target\": "); jw_escaped_wide(&w, p->target); jw_cstr(&w, ",\r\n");
+        jw_cstr(&w, "        \"args\": "); jw_escaped_wide(&w, p->args); jw_cstr(&w, ",\r\n");
+        jw_cstr(&w, "        \"workingDirectory\": "); jw_escaped_wide(&w, p->working_directory); jw_cstr(&w, ",\r\n");
+        jw_cstr(&w, "        \"appUserModelId\": "); jw_escaped_wide(&w, p->app_user_model_id); jw_cstr(&w, ",\r\n");
+        jw_cstr(&w, "        \"iconCacheKey\": "); jw_escaped_wide(&w, p->icon_cache_key); jw_cstr(&w, ",\r\n");
+        jw_fmt(&w, "        \"showInLaunchpad\": %s\r\n", p->show_in_launchpad ? "true" : "false");
+        jw_cstr(&w, "      }");
+    }
+    jw_cstr(&w, cfg.dock.pinned_count > 0 ? "\r\n    ]\r\n" : "]\r\n");
+    jw_cstr(&w, "  },\r\n");
+
+    jw_cstr(&w, "  \"menuBar\": {\r\n");
+    jw_fmt(&w, "    \"enabled\": %s,\r\n", cfg.menu_bar.enabled ? "true" : "false");
+    jw_fmt(&w, "    \"height\": %d,\r\n", cfg.menu_bar.height);
+    jw_cstr(&w, "    \"monitor\": "); jw_escaped_utf8(&w, monitor_to_str(cfg.menu_bar.monitor)); jw_cstr(&w, ",\r\n");
+    jw_cstr(&w, "    \"clockFormat\": "); jw_escaped_wide(&w, cfg.menu_bar.clock_format); jw_cstr(&w, ",\r\n");
+    jw_fmt(&w, "    \"showSeconds\": %s,\r\n", cfg.menu_bar.show_seconds ? "true" : "false");
+    jw_fmt(&w, "    \"trayIcons\": %s,\r\n", cfg.menu_bar.tray_icons ? "true" : "false");
+    jw_cstr(&w, "    \"items\": [");
+    for (int i = 0; i < cfg.menu_bar.item_count; i++) {
+        if (i > 0) jw_cstr(&w, ", ");
+        jw_escaped_utf8(&w, cfg.menu_bar.items[i]);
+    }
+    jw_cstr(&w, "]\r\n");
+    jw_cstr(&w, "  },\r\n");
+
+    jw_cstr(&w, "  \"launchpad\": {\r\n");
+    jw_fmt(&w, "    \"columns\": %d,\r\n", cfg.launchpad.columns);
+    jw_fmt(&w, "    \"rows\": %d,\r\n", cfg.launchpad.rows);
+    jw_cstr(&w, "    \"openWith\": "); jw_escaped_utf8(&w, cfg.launchpad.open_with); jw_cstr(&w, ",\r\n");
+    jw_cstr(&w, "    \"hotkey\": "); jw_escaped_utf8(&w, cfg.launchpad.hotkey); jw_cstr(&w, ",\r\n");
+    jw_cstr(&w, "    \"clickToOpen\": "); jw_escaped_utf8(&w, cfg.launchpad.click_to_open); jw_cstr(&w, ",\r\n");
+    jw_fmt(&w, "    \"showAllShortcuts\": %s\r\n", cfg.launchpad.show_all_shortcuts ? "true" : "false");
+    jw_cstr(&w, "  },\r\n");
+
+    jw_cstr(&w, "  \"spotlight\": {\r\n");
+    jw_cstr(&w, "    \"hotkey\": "); jw_escaped_utf8(&w, cfg.spotlight.hotkey); jw_cstr(&w, ",\r\n");
+    jw_fmt(&w, "    \"searchFiles\": %s,\r\n", cfg.spotlight.search_files ? "true" : "false");
+    jw_fmt(&w, "    \"searchDepth\": %d,\r\n", cfg.spotlight.search_depth);
+    jw_fmt(&w, "    \"maxIndexEntries\": %d,\r\n", cfg.spotlight.max_index_entries);
+    jw_cstr(&w, "    \"paths\": [");
+    for (int i = 0; i < cfg.spotlight.path_count; i++) {
+        if (i > 0) jw_cstr(&w, ", ");
+        jw_escaped_wide(&w, cfg.spotlight.paths[i]);
+    }
+    jw_cstr(&w, "],\r\n");
+    jw_fmt(&w, "    \"enableCalculator\": %s,\r\n", cfg.spotlight.enable_calculator ? "true" : "false");
+    jw_fmt(&w, "    \"disableInFullscreen\": %s\r\n", cfg.spotlight.disable_in_fullscreen ? "true" : "false");
+    jw_cstr(&w, "  },\r\n");
+
+    jw_cstr(&w, "  \"recent\": {\r\n");
+    jw_cstr(&w, "    \"appIds\": [");
+    for (int i = 0; i < cfg.recent.count; i++) {
+        if (i > 0) jw_cstr(&w, ", ");
+        jw_escaped_wide(&w, cfg.recent.app_ids[i]);
+    }
+    jw_cstr(&w, "]\r\n");
+    jw_cstr(&w, "  }");
+
+    if (cfg.extra_root_fields[0]) {
+        jw_cstr(&w, cfg.extra_root_fields);
+    }
+
+    jw_cstr(&w, "\r\n}\r\n");
+    return w.len;
+}
+
+/* --- Atomic File Persistence & Corrupt Backup --- */
+
+static BOOL ensure_parent_dir(const wchar_t *file_path)
+{
+    wchar_t dir[AS_PATH_CAP];
+    if (!file_path || wcslen(file_path) >= ARRAYSIZE(dir)) return FALSE;
+    wcscpy(dir, file_path);
+    wchar_t *sep = wcsrchr(dir, L'\\');
+    if (!sep) sep = wcsrchr(dir, L'/');
+    if (!sep) return TRUE;
+    *sep = 0;
+    for (wchar_t *p = dir + 3; *p; p++) {
+        if (*p == L'\\' || *p == L'/') {
+            wchar_t ch = *p;
+            *p = 0;
+            CreateDirectoryW(dir, NULL);
+            *p = ch;
+        }
+    }
+    return CreateDirectoryW(dir, NULL) || GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+BOOL as_config_save_to_path(const wchar_t *path, const AsConfig *cfg)
+{
+    if (!path || !path[0] || !cfg) return FALSE;
+    if (!ensure_parent_dir(path)) return FALSE;
+
+    size_t needed = as_config_serialize_json(cfg, NULL, 0);
+    if (needed == 0 || needed > 2 * 1024 * 1024) return FALSE;
+
+    char *buf = (char *)malloc(needed + 4);
+    if (!buf) return FALSE;
+    as_config_serialize_json(cfg, buf, needed + 4);
+
+    wchar_t tmp[AS_PATH_CAP];
+    if (swprintf(tmp, ARRAYSIZE(tmp), L"%ls.tmp", path) <= 0) {
+        free(buf);
+        return FALSE;
+    }
+
+    HANDLE h = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        free(buf);
+        return FALSE;
+    }
+
+    DWORD written = 0;
+    BOOL ok = WriteFile(h, buf, (DWORD)needed, &written, NULL) &&
+              written == (DWORD)needed &&
+              FlushFileBuffers(h);
+    CloseHandle(h);
+    free(buf);
+
+    if (!ok) {
+        DeleteFileW(tmp);
+        return FALSE;
+    }
+
+    if (!MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void backup_corrupt_config(const wchar_t *path, wchar_t *out_backup, size_t backup_cap)
+{
+    if (out_backup && backup_cap > 0) out_backup[0] = 0;
+
+    wchar_t dir[AS_PATH_CAP];
+    if (wcslen(path) >= ARRAYSIZE(dir)) return;
+    wcscpy(dir, path);
+    wchar_t *sep = wcsrchr(dir, L'\\');
+    if (!sep) sep = wcsrchr(dir, L'/');
+
+    SYSTEMTIME st = {0};
+    GetLocalTime(&st);
+
+    wchar_t dst[AS_PATH_CAP];
+    int n = -1;
+    if (sep) {
+        *sep = 0;
+        n = swprintf(dst, ARRAYSIZE(dst), L"%ls\\config.corrupt.%04u%02u%02u%02u%02u%02u.json",
+            dir,
+            (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
+            (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond);
+    } else {
+        n = swprintf(dst, ARRAYSIZE(dst), L"%ls.corrupt.bak", path);
+    }
+
+    if (n > 0 && (size_t)n < ARRAYSIZE(dst) && CopyFileW(path, dst, FALSE)) {
+        if (out_backup && backup_cap > 0) lstrcpynW(out_backup, dst, (int)backup_cap);
+    }
+}
+
+BOOL as_config_load_from_path(const wchar_t *path, AsConfig *out_cfg,
+    BOOL *out_created_fresh, wchar_t *out_corrupt_backup, size_t backup_cap)
+{
+    if (!path || !path[0] || !out_cfg) return FALSE;
+    if (out_created_fresh) *out_created_fresh = FALSE;
+    if (out_corrupt_backup && backup_cap > 0) out_corrupt_backup[0] = 0;
+
+    DWORD attrs = GetFileAttributesW(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        as_config_init_defaults(out_cfg);
+        if (out_created_fresh) *out_created_fresh = TRUE;
+        as_config_save_to_path(path, out_cfg);
+        return TRUE;
+    }
+
+    HANDLE h = CreateFileW(path, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        as_config_init_defaults(out_cfg);
+        return FALSE;
+    }
+
+    LARGE_INTEGER sz = {0};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 2 * 1024 * 1024) {
+        CloseHandle(h);
+        backup_corrupt_config(path, out_corrupt_backup, backup_cap);
+        as_log_warn("config.json empty or oversized; backed up and restored defaults");
+        as_config_init_defaults(out_cfg);
+        as_config_save_to_path(path, out_cfg);
+        return TRUE;
+    }
+
+    char *raw = (char *)malloc((size_t)sz.QuadPart + 1);
+    if (!raw) {
+        CloseHandle(h);
+        as_config_init_defaults(out_cfg);
+        return FALSE;
+    }
+
+    DWORD read_bytes = 0;
+    BOOL read_ok = ReadFile(h, raw, (DWORD)sz.QuadPart, &read_bytes, NULL);
+    CloseHandle(h);
+
+    BOOL parsed_ok = FALSE;
+    if (read_ok && read_bytes > 0) {
+        raw[read_bytes] = 0;
+        parsed_ok = as_config_parse_json(raw, read_bytes, out_cfg);
+    }
+    free(raw);
+
+    if (!parsed_ok) {
+        backup_corrupt_config(path, out_corrupt_backup, backup_cap);
+        as_log_warn("config.json failed validation; backed up corrupt file and restored defaults");
+        as_config_init_defaults(out_cfg);
+        as_config_save_to_path(path, out_cfg);
+    }
+    return TRUE;
+}
+
+BOOL as_config_recent_push(AsConfig *cfg, const wchar_t *app_id)
+{
+    if (!cfg || !app_id || !app_id[0]) return FALSE;
+    if (cfg->recent.count > 0 && _wcsicmp(cfg->recent.app_ids[0], app_id) == 0) {
+        return FALSE; /* Already most recent — no disk write needed */
+    }
+
+    int existing = -1;
+    for (int i = 0; i < cfg->recent.count; i++) {
+        if (_wcsicmp(cfg->recent.app_ids[i], app_id) == 0) {
+            existing = i;
+            break;
+        }
+    }
+
+    int shift_end = existing >= 0 ? existing : (cfg->recent.count < AS_MAX_RECENT_APPS ? cfg->recent.count : AS_MAX_RECENT_APPS - 1);
+    for (int i = shift_end; i > 0; i--) {
+        lstrcpynW(cfg->recent.app_ids[i], cfg->recent.app_ids[i - 1], ARRAYSIZE(cfg->recent.app_ids[i]));
+    }
+    lstrcpynW(cfg->recent.app_ids[0], app_id, ARRAYSIZE(cfg->recent.app_ids[0]));
+    if (existing < 0 && cfg->recent.count < AS_MAX_RECENT_APPS) {
+        cfg->recent.count++;
+    }
+    return TRUE;
+}
+
+/* --- Runtime Singleton Store with Write Debouncing & External Change Tracking --- */
+
+static AsConfig g_store_cfg;
+static BOOL g_store_ready = FALSE;
+static BOOL g_store_read_only = FALSE;
+static BOOL g_store_dirty = FALSE;
+static BOOL g_store_created_fresh = FALSE;
+static wchar_t g_store_corrupt_backup[AS_PATH_CAP];
+static FILETIME g_last_known_write = {0};
+
+static FILETIME query_file_write_time(const wchar_t *path)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fad = {0};
+    if (path && GetFileAttributesExW(path, GetFileExInfoStandard, &fad)) {
+        return fad.ftLastWriteTime;
+    }
+    FILETIME zero = {0};
+    return zero;
+}
+
+BOOL as_config_store_init(BOOL read_only_mode)
+{
+    g_store_read_only = read_only_mode;
+    g_store_dirty = FALSE;
+    as_config_init_defaults(&g_store_cfg);
+
+    wchar_t path[AS_PATH_CAP];
+    if (!as_paths_config_file_ensure(path, ARRAYSIZE(path), !read_only_mode)) {
+        g_store_ready = TRUE;
+        return TRUE;
+    }
+
+    if (read_only_mode && GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+        g_store_ready = TRUE;
+        return TRUE;
+    }
+
+    if (read_only_mode) {
+        HANDLE h = CreateFileW(path, GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER sz = {0};
+            if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart < 2 * 1024 * 1024) {
+                char *raw = (char *)malloc((size_t)sz.QuadPart + 1);
+                if (raw) {
+                    DWORD rd = 0;
+                    if (ReadFile(h, raw, (DWORD)sz.QuadPart, &rd, NULL) && rd > 0) {
+                        raw[rd] = 0;
+                        as_config_parse_json(raw, rd, &g_store_cfg);
+                    }
+                    free(raw);
+                }
+            }
+            CloseHandle(h);
+        }
+    } else {
+        BOOL fresh = FALSE;
+        g_store_corrupt_backup[0] = 0;
+        as_config_load_from_path(path, &g_store_cfg, &fresh,
+            g_store_corrupt_backup, ARRAYSIZE(g_store_corrupt_backup));
+        g_store_created_fresh = fresh;
+        g_last_known_write = query_file_write_time(path);
+        if (fresh) {
+            as_log_info("Created default config.json");
+        }
+    }
+
+    g_store_ready = TRUE;
+    return TRUE;
+}
+
+void as_config_store_shutdown(void)
+{
+    as_config_store_flush();
+    g_store_ready = FALSE;
+}
+
+const AsConfig *as_config_store_get(void)
+{
+    if (!g_store_ready) {
+        as_config_init_defaults(&g_store_cfg);
+        g_store_ready = TRUE;
+    }
+    return &g_store_cfg;
+}
+
+AsConfig *as_config_store_begin_edit(void)
+{
+    (void)as_config_store_get();
+    return &g_store_cfg;
+}
+
+BOOL as_config_store_commit_edit(BOOL immediate_flush)
+{
+    if (!g_store_ready) return FALSE;
+    as_config_normalize(&g_store_cfg);
+    if (g_store_read_only) return TRUE;
+    g_store_dirty = TRUE;
+    return immediate_flush ? as_config_store_flush() : TRUE;
+}
+
+BOOL as_config_store_was_created_fresh(void)
+{
+    return g_store_created_fresh;
+}
+
+const wchar_t *as_config_store_corrupt_backup(void)
+{
+    return g_store_corrupt_backup[0] ? g_store_corrupt_backup : NULL;
+}
+
+void as_config_store_record_recent(const wchar_t *app_id)
+{
+    if (!g_store_ready || g_store_read_only) return;
+    if (as_config_recent_push(&g_store_cfg, app_id)) {
+        g_store_dirty = TRUE;
+    }
+}
+
+BOOL as_config_store_is_dirty(void)
+{
+    return g_store_dirty;
+}
+
+BOOL as_config_store_flush(void)
+{
+    if (!g_store_ready || !g_store_dirty || g_store_read_only) return TRUE;
+
+    wchar_t path[AS_PATH_CAP];
+    if (!as_paths_config_file_ensure(path, ARRAYSIZE(path), TRUE)) return FALSE;
+
+    if (as_config_save_to_path(path, &g_store_cfg)) {
+        g_last_known_write = query_file_write_time(path);
+        g_store_dirty = FALSE;
+        return TRUE;
+    }
+    as_log_error("Failed to atomically flush config.json");
+    return FALSE;
+}
+
+BOOL as_config_store_reload_if_changed(void)
+{
+    if (!g_store_ready || g_store_read_only) return FALSE;
+    wchar_t path[AS_PATH_CAP];
+    if (!as_paths_config_file(path, ARRAYSIZE(path))) return FALSE;
+
+    FILETIME current_ft = query_file_write_time(path);
+    if (current_ft.dwLowDateTime == 0 && current_ft.dwHighDateTime == 0) return FALSE;
+    if (CompareFileTime(&current_ft, &g_last_known_write) == 0) return FALSE;
+
+    /* Flush any pending recent list only if file vanished; external edit wins on reload */
+    g_store_dirty = FALSE;
+
+    AsConfig reloaded;
+    BOOL fresh = FALSE;
+    wchar_t backup[AS_PATH_CAP] = {0};
+    if (as_config_load_from_path(path, &reloaded, &fresh, backup, ARRAYSIZE(backup))) {
+        g_store_cfg = reloaded;
+        g_last_known_write = query_file_write_time(path);
+        as_log_info("Reloaded updated config.json");
+        return TRUE;
+    }
+    return FALSE;
+}
+
+BOOL as_config_load(const wchar_t *path_or_null, AsConfig *out_cfg)
+{
+    if (!out_cfg) return FALSE;
+    wchar_t default_path[AS_PATH_CAP];
+    const wchar_t *path = path_or_null;
+    if (!path || !path[0]) {
+        if (!as_paths_config_file(default_path, ARRAYSIZE(default_path))) {
+            as_config_init_defaults(out_cfg);
+            return FALSE;
+        }
+        path = default_path;
+    }
+    BOOL fresh = FALSE;
+    wchar_t backup[AS_PATH_CAP] = {0};
+    return as_config_load_from_path(path, out_cfg, &fresh, backup, ARRAYSIZE(backup));
+}
+
+BOOL as_config_save(const wchar_t *path_or_null, const AsConfig *cfg)
+{
+    if (!cfg) return FALSE;
+    wchar_t default_path[AS_PATH_CAP];
+    const wchar_t *path = path_or_null;
+    if (!path || !path[0]) {
+        if (!as_paths_config_file(default_path, ARRAYSIZE(default_path))) return FALSE;
+        path = default_path;
+    }
+    return as_config_save_to_path(path, cfg);
+}
+
+BOOL as_theme_is_dark(AsThemeMode mode)
+{
+    if (mode == AS_THEME_DARK) return TRUE;
+    if (mode == AS_THEME_LIGHT) return FALSE;
+    DWORD light_theme = 1;
+    DWORD bytes = sizeof(light_theme);
+    RegGetValueW(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &light_theme, &bytes);
+    return !light_theme;
+}

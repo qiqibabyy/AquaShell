@@ -4,3 +4,21 @@
 /dist/
 *.user
 *.suo
+
+# Native (Zig/C) build outputs and caches
+zig-out/
+.zig-cache/
+zig-cache/
+# Local backups
+*.bak
+*.bak-*
+# Logs
+*.log
+logs/
+# Binaries / local toolchains
+*.exe
+*.pdb
+*.obj
+*.lib
+toolchain/
+tools/zig-*/

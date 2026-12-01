@@ -1,0 +1,33 @@
+#include <winver.h>
+
+1 ICON "../../assets/AquaShell.ico"
+101 RCDATA "../../assets/pinyin.bin"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     0,1,0,0
+PRODUCTVERSION  0,1,0,0
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "CompanyName",      "AquaShell (Open Source)"
+            VALUE "FileDescription",  "AquaShell Native Shell"
+            VALUE "FileVersion",      "0.1.0.0"
+            VALUE "InternalName",     "AquaShell"
+            VALUE "LegalCopyright",   "MIT License"
+            VALUE "OriginalFilename", "AquaShell.exe"
+            VALUE "ProductName",      "AquaShell"
+            VALUE "ProductVersion",   "0.1.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

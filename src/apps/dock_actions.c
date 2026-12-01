@@ -1,0 +1,314 @@
+#include "dock_actions.h"
+#include "../core/log.h"
+#include "../shell/virtual_desktop.h"
+#include <objbase.h>
+#include <shellapi.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+BOOL as_window_activate(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd)) return FALSE;
+
+    BOOL on_other_desktop = as_vdesk_is_window_on_other_desktop(hwnd, NULL);
+    if (on_other_desktop) {
+        if (!as_vdesk_switch_to_window_desktop(hwnd)) {
+            as_log_warn("Best-effort virtual desktop switch could not move to hwnd=0x%p", (void *)hwnd);
+        }
+    }
+
+    if (IsIconic(hwnd)) {
+        ShowWindowAsync(hwnd, SW_RESTORE);
+    }
+    if (SetForegroundWindow(hwnd)) return TRUE;
+
+    HWND fg = GetForegroundWindow();
+    DWORD fg_thread = fg ? GetWindowThreadProcessId(fg, NULL) : 0;
+    DWORD me = GetCurrentThreadId();
+    BOOL attached = (fg_thread != 0 && fg_thread != me) && AttachThreadInput(me, fg_thread, TRUE);
+    BringWindowToTop(hwnd);
+    BOOL ok = SetForegroundWindow(hwnd);
+    if (attached) AttachThreadInput(me, fg_thread, FALSE);
+    if (!ok && on_other_desktop) {
+        SwitchToThisWindow(hwnd, TRUE);
+        ok = (GetForegroundWindow() == hwnd);
+    }
+    if (!ok) {
+        as_log_warn("SetForegroundWindow refused for hwnd=0x%p (otherDesktop=%d)",
+            (void *)hwnd, on_other_desktop ? 1 : 0);
+    }
+    return ok;
+}
+
+void as_window_minimize(HWND hwnd)
+{
+    if (hwnd && IsWindow(hwnd)) {
+        PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+    }
+}
+
+void as_window_close_polite(HWND hwnd)
+{
+    if (hwnd && IsWindow(hwnd)) {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+}
+
+BOOL as_window_is_foreground(HWND hwnd)
+{
+    return hwnd != NULL && GetForegroundWindow() == hwnd;
+}
+
+int as_dock_click_select_window(AsDockClickState *state, const wchar_t *key, int window_count, ULONGLONG now_ms)
+{
+    if (!state || !key || !key[0] || window_count <= 0) return -1;
+
+    BOOL repeat = (_wcsicmp(state->last_key, key) == 0) &&
+                  (now_ms >= state->last_click_ms) &&
+                  ((now_ms - state->last_click_ms) < AS_DOCK_CYCLE_WINDOW_MS);
+
+    lstrcpynW(state->last_key, key, ARRAYSIZE(state->last_key));
+    state->last_click_ms = now_ms;
+
+    if (window_count == 1) {
+        state->cycle_index = 0;
+        return 0;
+    }
+
+    if (repeat) {
+        state->cycle_index = (state->cycle_index + 1) % window_count;
+    } else {
+        state->cycle_index = 0;
+    }
+    return state->cycle_index;
+}
+
+typedef struct {
+    HWND notify_hwnd;
+    UINT msg_result;
+    wchar_t dock_key[AS_PATH_CAP];
+    wchar_t file[AS_PATH_CAP];
+    wchar_t args[512];
+    wchar_t working_dir[AS_PATH_CAP];
+} LaunchTask;
+
+static DWORD WINAPI launch_thread_proc(LPVOID param)
+{
+    LaunchTask *t = (LaunchTask *)param;
+    if (!t) return 0;
+
+    HRESULT com_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+
+    wchar_t expanded_file[AS_PATH_CAP] = {0};
+    DWORD n = ExpandEnvironmentStringsW(t->file, expanded_file, ARRAYSIZE(expanded_file));
+    const wchar_t *file = (n > 0 && n < ARRAYSIZE(expanded_file)) ? expanded_file : t->file;
+
+    wchar_t expanded_dir[AS_PATH_CAP] = {0};
+    const wchar_t *dir = NULL;
+    if (t->working_dir[0]) {
+        DWORD dn = ExpandEnvironmentStringsW(t->working_dir, expanded_dir, ARRAYSIZE(expanded_dir));
+        const wchar_t *cand_dir = (dn > 0 && dn < ARRAYSIZE(expanded_dir)) ? expanded_dir : t->working_dir;
+        DWORD attrs = GetFileAttributesW(cand_dir);
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            dir = cand_dir;
+        }
+    }
+
+    SHELLEXECUTEINFOW sei = {0};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+    sei.lpVerb = L"open";
+    sei.lpFile = file;
+    sei.lpParameters = t->args[0] ? t->args : NULL;
+    sei.lpDirectory = dir;
+    sei.nShow = SW_SHOWNORMAL;
+
+    BOOL ok = ShellExecuteExW(&sei);
+    if (!ok) {
+        DWORD err = GetLastError();
+        as_log_warn("ShellExecuteExW failed (err=%lu)", (unsigned long)err);
+    }
+
+    if (SUCCEEDED(com_hr)) CoUninitialize();
+
+    if (t->notify_hwnd && t->msg_result && IsWindow(t->notify_hwnd)) {
+        wchar_t *key_copy = NULL;
+        if (t->dock_key[0]) {
+            size_t len = wcslen(t->dock_key) + 1;
+            key_copy = (wchar_t *)malloc(len * sizeof(wchar_t));
+            if (key_copy) wmemcpy(key_copy, t->dock_key, len);
+        }
+        if (!PostMessageW(t->notify_hwnd, t->msg_result, (WPARAM)(ok ? 1 : 0), (LPARAM)key_copy)) {
+            free(key_copy);
+        }
+    }
+
+    free(t);
+    return 0;
+}
+
+BOOL as_launcher_open_async(HWND notify_hwnd, UINT msg_result, const wchar_t *dock_key,
+    const wchar_t *file, const wchar_t *args, const wchar_t *working_dir)
+{
+    if (!file || !file[0]) return FALSE;
+    LaunchTask *task = (LaunchTask *)calloc(1, sizeof(LaunchTask));
+    if (!task) return FALSE;
+
+    task->notify_hwnd = notify_hwnd;
+    task->msg_result = msg_result;
+    if (dock_key) lstrcpynW(task->dock_key, dock_key, ARRAYSIZE(task->dock_key));
+    lstrcpynW(task->file, file, ARRAYSIZE(task->file));
+    if (args) lstrcpynW(task->args, args, ARRAYSIZE(task->args));
+    if (working_dir) lstrcpynW(task->working_dir, working_dir, ARRAYSIZE(task->working_dir));
+
+    HANDLE th = CreateThread(NULL, 0, launch_thread_proc, task, 0, NULL);
+    if (!th) {
+        free(task);
+        return FALSE;
+    }
+    CloseHandle(th);
+    return TRUE;
+}
+
+void as_launcher_reveal_in_explorer(const wchar_t *path)
+{
+    if (!path || !path[0]) return;
+    DWORD attrs = GetFileAttributesW(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        as_log_warn("RevealInExplorer skipped: target missing");
+        return;
+    }
+    wchar_t args[AS_PATH_CAP + 32];
+    swprintf(args, ARRAYSIZE(args), L"/select,\"%ls\"", path);
+    as_launcher_open_async(NULL, 0, NULL, L"explorer.exe", args, NULL);
+}
+
+void as_recycle_bin_open(void)
+{
+    as_launcher_open_async(NULL, 0, NULL, L"shell:RecycleBinFolder", NULL, NULL);
+}
+
+typedef struct {
+    HWND notify_hwnd;
+    UINT msg_done;
+} EmptyBinTask;
+
+static DWORD WINAPI empty_bin_thread_proc(LPVOID param)
+{
+    EmptyBinTask *t = (EmptyBinTask *)param;
+    if (!t) return 0;
+
+    HRESULT com_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    HRESULT hr = SHEmptyRecycleBinW(NULL, NULL, SHERB_NOCONFIRMATION);
+    if (FAILED(hr) && hr != E_UNEXPECTED) {
+        as_log_warn("SHEmptyRecycleBinW returned hr=0x%08lX", (unsigned long)hr);
+    }
+    if (SUCCEEDED(com_hr)) CoUninitialize();
+
+    if (t->notify_hwnd && t->msg_done && IsWindow(t->notify_hwnd)) {
+        PostMessageW(t->notify_hwnd, t->msg_done, 0, 0);
+    }
+    free(t);
+    return 0;
+}
+
+BOOL as_recycle_bin_empty_async(HWND notify_hwnd, UINT msg_done)
+{
+    EmptyBinTask *task = (EmptyBinTask *)calloc(1, sizeof(EmptyBinTask));
+    if (!task) return FALSE;
+    task->notify_hwnd = notify_hwnd;
+    task->msg_done = msg_done;
+    HANDLE th = CreateThread(NULL, 0, empty_bin_thread_proc, task, 0, NULL);
+    if (!th) {
+        free(task);
+        return FALSE;
+    }
+    CloseHandle(th);
+    return TRUE;
+}
+
+BOOL as_pins_reorder(AsConfig *cfg, const wchar_t *const *ordered_ids, int id_count)
+{
+    if (!cfg || !ordered_ids || id_count <= 0 || cfg->dock.pinned_count <= 1) return FALSE;
+
+    AsPinnedApp reordered[AS_MAX_PINNED_APPS];
+    BOOL used[AS_MAX_PINNED_APPS] = {0};
+    int out_count = 0;
+
+    for (int i = 0; i < id_count && out_count < AS_MAX_PINNED_APPS; i++) {
+        if (!ordered_ids[i] || !ordered_ids[i][0]) continue;
+        for (int p = 0; p < cfg->dock.pinned_count; p++) {
+            if (!used[p] && _wcsicmp(cfg->dock.pinned[p].id, ordered_ids[i]) == 0) {
+                reordered[out_count++] = cfg->dock.pinned[p];
+                used[p] = TRUE;
+                break;
+            }
+        }
+    }
+
+    for (int p = 0; p < cfg->dock.pinned_count && out_count < AS_MAX_PINNED_APPS; p++) {
+        if (!used[p]) {
+            reordered[out_count++] = cfg->dock.pinned[p];
+        }
+    }
+
+    BOOL changed = (out_count != cfg->dock.pinned_count);
+    if (!changed) {
+        for (int i = 0; i < out_count; i++) {
+            if (_wcsicmp(reordered[i].id, cfg->dock.pinned[i].id) != 0) {
+                changed = TRUE;
+                break;
+            }
+        }
+    }
+    if (!changed) return FALSE;
+
+    memcpy(cfg->dock.pinned, reordered, (size_t)out_count * sizeof(AsPinnedApp));
+    cfg->dock.pinned_count = out_count;
+    return TRUE;
+}
+
+BOOL as_pins_remove_by_id(AsConfig *cfg, const wchar_t *pin_id)
+{
+    if (!cfg || !pin_id || !pin_id[0]) return FALSE;
+    int found = -1;
+    for (int i = 0; i < cfg->dock.pinned_count; i++) {
+        if (_wcsicmp(cfg->dock.pinned[i].id, pin_id) == 0) {
+            found = i;
+            break;
+        }
+    }
+    if (found < 0) return FALSE;
+
+    for (int i = found; i < cfg->dock.pinned_count - 1; i++) {
+        cfg->dock.pinned[i] = cfg->dock.pinned[i + 1];
+    }
+    cfg->dock.pinned_count--;
+    return TRUE;
+}
+
+BOOL as_pins_insert(AsConfig *cfg, const AsPinnedApp *pin, int insert_index)
+{
+    if (!cfg || !pin || !pin->id[0]) return FALSE;
+    if (cfg->dock.pinned_count >= AS_MAX_PINNED_APPS) return FALSE;
+
+    for (int i = 0; i < cfg->dock.pinned_count; i++) {
+        if (_wcsicmp(cfg->dock.pinned[i].id, pin->id) == 0) {
+            return FALSE;
+        }
+    }
+
+    int pos = insert_index;
+    if (pos < 0 || pos > cfg->dock.pinned_count) {
+        pos = cfg->dock.pinned_count;
+    }
+
+    for (int i = cfg->dock.pinned_count; i > pos; i--) {
+        cfg->dock.pinned[i] = cfg->dock.pinned[i - 1];
+    }
+    cfg->dock.pinned[pos] = *pin;
+    cfg->dock.pinned_count++;
+    return TRUE;
+}

@@ -1,0 +1,38 @@
+#ifndef AQUASHELL_APPS_DOCK_ACTIONS_H
+#define AQUASHELL_APPS_DOCK_ACTIONS_H
+
+#include "../native/win32_common.h"
+#include "../core/config.h"
+
+enum {
+    AS_DOCK_CYCLE_WINDOW_MS = 400
+};
+
+typedef struct {
+    wchar_t last_key[AS_PATH_CAP];
+    ULONGLONG last_click_ms;
+    int cycle_index;
+} AsDockClickState;
+
+/* Window operations matching reference WindowActions.cs (PRD A4, A7) */
+BOOL as_window_activate(HWND hwnd);
+void as_window_minimize(HWND hwnd);
+void as_window_close_polite(HWND hwnd);
+BOOL as_window_is_foreground(HWND hwnd);
+
+/* Pure unit-testable multi-window click cycle logic (PRD A4: 300-400 ms repeat cycles) */
+int as_dock_click_select_window(AsDockClickState *state, const wchar_t *key, int window_count, ULONGLONG now_ms);
+
+/* Async STA ShellExecuteEx launcher (never blocks UI; posts (WPARAM)ok, (LPARAM)wchar_t* key to free) */
+BOOL as_launcher_open_async(HWND notify_hwnd, UINT msg_result, const wchar_t *dock_key,
+    const wchar_t *file, const wchar_t *args, const wchar_t *working_dir);
+void as_launcher_reveal_in_explorer(const wchar_t *path);
+void as_recycle_bin_open(void);
+BOOL as_recycle_bin_empty_async(HWND notify_hwnd, UINT msg_done);
+
+/* Pure unit-testable Dock pin config mutations (PRD A1, A8, A-AC2, A-AC6) */
+BOOL as_pins_reorder(AsConfig *cfg, const wchar_t *const *ordered_ids, int id_count);
+BOOL as_pins_remove_by_id(AsConfig *cfg, const wchar_t *pin_id);
+BOOL as_pins_insert(AsConfig *cfg, const AsPinnedApp *pin, int insert_index);
+
+#endif

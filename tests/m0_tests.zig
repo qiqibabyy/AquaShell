@@ -1,0 +1,986 @@
+const std = @import("std");
+const testing = std.testing;
+
+const c = @cImport({
+    @cInclude("core/cli.h");
+    @cInclude("core/paths.h");
+    @cInclude("core/log.h");
+    @cInclude("core/config.h");
+    @cInclude("core/autostart.h");
+    @cInclude("core/recovery.h");
+    @cInclude("render/anim.h");
+    @cInclude("shell/fullscreen.h");
+    @cInclude("shell/hotkeys.h");
+    @cInclude("shell/monitors.h");
+    @cInclude("shell/virtual_desktop.h");
+    @cInclude("apps/shortcut_reader.h");
+    @cInclude("apps/app_catalog.h");
+    @cInclude("apps/window_scan.h");
+    @cInclude("apps/dock_actions.h");
+    @cInclude("search/pinyin.h");
+    @cInclude("search/calculator.h");
+    @cInclude("search/file_index.h");
+    @cInclude("search/spotlight_search.h");
+    @cInclude("panels/launchpad_panel.h");
+    @cInclude("panels/launchpad_store.h");
+    @cInclude("panels/settings_panel.h");
+    @cInclude("status/menu_status.h");
+    @cInclude("ui/dock_drop.h");
+});
+
+fn L(comptime s: []const u8) [:0]const u16 {
+    return std.unicode.utf8ToUtf16LeStringLiteral(s);
+}
+
+test "cli parser recognizes quit, recover, selftest, autostart, and unknown flags" {
+    const argv_quit = [_][*:0]const u16{ L("AquaShell.exe"), L("--quit") };
+    const parsed_quit = c.as_cli_parse(@intCast(argv_quit.len), @ptrCast(&argv_quit));
+    try testing.expect(parsed_quit.quit != 0);
+    try testing.expect(parsed_quit.recover == 0);
+    try testing.expect(parsed_quit.unknown_arg == 0);
+
+    const argv_recover = [_][*:0]const u16{ L("AquaShell.exe"), L("--RECOVER"), L("--restart-explorer") };
+    const parsed_recover = c.as_cli_parse(@intCast(argv_recover.len), @ptrCast(&argv_recover));
+    try testing.expect(parsed_recover.recover != 0);
+    try testing.expect(parsed_recover.restart_explorer != 0);
+    try testing.expect(parsed_recover.unknown_arg == 0);
+
+    const argv_selftest = [_][*:0]const u16{ L("AquaShell.exe"), L("--autostart"), L("--selftest") };
+    const parsed_selftest = c.as_cli_parse(@intCast(argv_selftest.len), @ptrCast(&argv_selftest));
+    try testing.expect(parsed_selftest.autostart != 0);
+    try testing.expect(parsed_selftest.self_test != 0);
+    try testing.expect(parsed_selftest.unknown_arg == 0);
+
+    const argv_unknown = [_][*:0]const u16{ L("AquaShell.exe"), L("--bogus") };
+    const parsed_unknown = c.as_cli_parse(@intCast(argv_unknown.len), @ptrCast(&argv_unknown));
+    try testing.expect(parsed_unknown.unknown_arg != 0);
+}
+
+test "dpi scaling handles 100% and 150% DPI accurately" {
+    try testing.expectEqual(@as(c_int, 28), c.as_dpi_scale(28, 96));
+    try testing.expectEqual(@as(c_int, 42), c.as_dpi_scale(28, 144));
+    try testing.expectEqual(@as(c_int, 48), c.as_dpi_scale(48, 96));
+    try testing.expectEqual(@as(c_int, 72), c.as_dpi_scale(48, 144));
+}
+
+test "native taskbar recovery journal round-trips and rejects corruption" {
+    var encoded: [2]c.DWORD = undefined;
+    c.as_recovery_encode_journal(0x02, &encoded);
+
+    var decoded: c.DWORD = 99;
+    try testing.expect(c.as_recovery_decode_journal(&encoded, @sizeOf(@TypeOf(encoded)), &decoded) != 0);
+    try testing.expectEqual(@as(c.DWORD, 0x02), decoded);
+
+    const bad_magic = [2]c.DWORD{ 0xDEADBEEF, 0x01 };
+    try testing.expect(c.as_recovery_decode_journal(&bad_magic, @sizeOf(@TypeOf(bad_magic)), &decoded) == 0);
+
+    const bad_flags = [2]c.DWORD{ c.AS_TASKBAR_JOURNAL_MAGIC, 0x100 };
+    try testing.expect(c.as_recovery_decode_journal(&bad_flags, @sizeOf(@TypeOf(bad_flags)), &decoded) == 0);
+}
+
+test "legacy WPF taskbar-state.json parser extracts original auto-hide state" {
+    const json_visible =
+        \\{"OriginalAutoHide":false,"OriginalState":2,"SavedAt":"2026-11-30T03:00:00"}
+    ;
+    var state: c.DWORD = 99;
+    try testing.expect(c.as_recovery_parse_wpf_json(json_visible.ptr, json_visible.len, &state) != 0);
+    try testing.expectEqual(@as(c.DWORD, 2), state);
+
+    const json_hidden =
+        \\{"OriginalAutoHide": true, "OriginalState": 2}
+    ;
+    try testing.expect(c.as_recovery_parse_wpf_json(json_hidden.ptr, json_hidden.len, &state) != 0);
+    try testing.expectEqual(@as(c.DWORD, 3), state);
+}
+
+test "hideSystemTaskbar config sniff defaults to true and respects false" {
+    const cfg_false =
+        \\{ "general": { "hideSystemTaskbar": false } }
+    ;
+    try testing.expect(c.as_recovery_parse_hide_taskbar_config(cfg_false.ptr, cfg_false.len) == 0);
+
+    const cfg_true =
+        \\{ "general": { "hideSystemTaskbar": true } }
+    ;
+    try testing.expect(c.as_recovery_parse_hide_taskbar_config(cfg_true.ptr, cfg_true.len) != 0);
+
+    const cfg_empty = "{}";
+    try testing.expect(c.as_recovery_parse_hide_taskbar_config(cfg_empty.ptr, cfg_empty.len) != 0);
+}
+
+test "fullscreen rect coverage distinguishes full-screen game from work-area window" {
+    const mon = c.RECT{ .left = 0, .top = 0, .right = 2560, .bottom = 1600 };
+    const exact_fs = c.RECT{ .left = 0, .top = 0, .right = 2560, .bottom = 1600 };
+    const slight_round = c.RECT{ .left = 1, .top = 1, .right = 2559, .bottom = 1599 };
+    const work_area_win = c.RECT{ .left = 0, .top = 42, .right = 2560, .bottom = 1528 };
+    const windowed_game = c.RECT{ .left = 320, .top = 200, .right = 2240, .bottom = 1400 };
+
+    try testing.expect(c.as_fullscreen_rect_covers_monitor(exact_fs, mon) != 0);
+    try testing.expect(c.as_fullscreen_rect_covers_monitor(slight_round, mon) != 0);
+    try testing.expect(c.as_fullscreen_rect_covers_monitor(work_area_win, mon) == 0);
+    try testing.expect(c.as_fullscreen_rect_covers_monitor(windowed_game, mon) == 0);
+}
+
+test "cubic-bezier(0.22, 1, 0.36, 1) ease curve is monotonic and hits endpoints" {
+    try testing.expectEqual(@as(f32, 0.0), c.as_anim_shell_ease(0.0));
+    try testing.expectEqual(@as(f32, 1.0), c.as_anim_shell_ease(1.0));
+
+    var prev: f32 = 0.0;
+    var step: usize = 1;
+    while (step <= 20) : (step += 1) {
+        const t: f32 = @as(f32, @floatFromInt(step)) / 20.0;
+        const y = c.as_anim_shell_ease(t);
+        try testing.expect(y >= prev);
+        prev = y;
+    }
+    try testing.expect(c.as_anim_shell_ease(0.25) > 0.5);
+}
+
+test "frame-rate-independent follower matches 60 Hz and 120 Hz trajectories and snaps when disabled" {
+    var moving_disabled: c.BOOL = 0;
+    const snapped = c.as_anim_exp_follow(1.0, 1.8, 0.00833, 0.026, 0, &moving_disabled);
+    try testing.expectEqual(@as(f32, 1.8), snapped);
+    try testing.expectEqual(@as(c.BOOL, 0), moving_disabled);
+
+    var s60: f32 = 1.0;
+    var s120: f32 = 1.0;
+    var m60: c.BOOL = 0;
+    var m120: c.BOOL = 0;
+    var i: usize = 0;
+    while (i < 6) : (i += 1) {
+        m60 = 0;
+        s60 = c.as_anim_exp_follow(s60, 1.8, 1.0 / 60.0, 0.030, 1, &m60);
+    }
+    i = 0;
+    while (i < 12) : (i += 1) {
+        m120 = 0;
+        s120 = c.as_anim_exp_follow(s120, 1.8, 1.0 / 120.0, 0.030, 1, &m120);
+    }
+    // After 100 ms total elapsed time, 60 Hz (6 frames) and 120 Hz (12 frames) converge within 0.005
+    try testing.expect(@abs(s60 - s120) < 0.005);
+    try testing.expect(s120 > 1.75);
+}
+
+test "WCAG contrast ratio meets R-AC5 (>= 4.5:1) for both dark and light fallback surfaces" {
+    const dark_fg = c.as_rgba(238, 238, 240, 255);
+    const dark_bg = c.as_rgba(29, 29, 31, 240);
+    const light_fg = c.as_rgba(20, 20, 22, 255);
+    const light_bg = c.as_rgba(245, 245, 247, 244);
+
+    try testing.expect(c.as_color_contrast_ratio(dark_fg, dark_bg) >= 10.0);
+    try testing.expect(c.as_color_contrast_ratio(light_fg, light_bg) >= 10.0);
+}
+
+test "cli parser accepts --watchdog <pid> and rejects missing pid" {
+    const argv_wd = [_][*:0]const u16{ L("AquaShell.exe"), L("--watchdog"), L("12345") };
+    const parsed_wd = c.as_cli_parse(@intCast(argv_wd.len), @ptrCast(&argv_wd));
+    try testing.expect(parsed_wd.watchdog != 0);
+    try testing.expectEqual(@as(c.DWORD, 12345), parsed_wd.watchdog_pid);
+    try testing.expect(parsed_wd.unknown_arg == 0);
+
+    const argv_bad = [_][*:0]const u16{ L("AquaShell.exe"), L("--watchdog") };
+    const parsed_bad = c.as_cli_parse(@intCast(argv_bad.len), @ptrCast(&argv_bad));
+    try testing.expect(parsed_bad.watchdog == 0);
+    try testing.expect(parsed_bad.unknown_arg != 0);
+}
+
+test "config.json parser supports comments, trailing commas, clamping, and preserves unknown root fields" {
+    const sample =
+        \\{
+        \\  // user hand-edited config with comments & trailing commas
+        \\  "schemaVersion": 1,
+        \\  "general": {
+        \\    "theme": "dark",
+        \\    "startOnBoot": true,
+        \\    "disableAnimations": true,
+        \\    "futureGeneralFlag": 42,
+        \\  },
+        \\  "dock": {
+        \\    "iconSize": 99,
+        \\    "magnificationMaxScale": 5.5,
+        \\    "magnificationRange": 0,
+        \\    "autoHide": true,
+        \\    "monitor": "cursor",
+        \\  },
+        \\  "menuBar": {
+        \\    "height": 12,
+        \\    "showSeconds": true,
+        \\  },
+        \\  "launchpad": { "columns": 99, "rows": 1 },
+        \\  "spotlight": { "searchDepth": 99, "maxIndexEntries": 50 },
+        \\  "customPluginBlock": { "enabled": true, "tags": ["a", "b"] }
+        \\}
+    ;
+
+    var cfg: c.AsConfig = undefined;
+    try testing.expect(c.as_config_parse_json(sample.ptr, sample.len, &cfg) != 0);
+    try testing.expectEqual(@as(c_uint, c.AS_THEME_DARK), cfg.general.theme);
+    try testing.expect(cfg.general.start_on_boot != 0);
+    try testing.expect(cfg.general.disable_animations != 0);
+    try testing.expectEqual(@as(c_int, 48), cfg.dock.icon_size);
+    try testing.expectEqual(@as(f64, 2.2), cfg.dock.magnification_max_scale);
+    try testing.expectEqual(@as(c_int, 1), cfg.dock.magnification_range);
+    try testing.expect(cfg.dock.auto_hide != 0);
+    try testing.expectEqual(@as(c_uint, c.AS_MONITOR_CURSOR), cfg.dock.monitor);
+    try testing.expectEqual(@as(c_int, 24), cfg.menu_bar.height);
+    try testing.expect(cfg.menu_bar.show_seconds != 0);
+    try testing.expectEqual(@as(c_int, 10), cfg.launchpad.columns);
+    try testing.expectEqual(@as(c_int, 2), cfg.launchpad.rows);
+    try testing.expectEqual(@as(c_int, 8), cfg.spotlight.search_depth);
+    try testing.expectEqual(@as(c_int, 1000), cfg.spotlight.max_index_entries);
+
+    var serialized: [16384]u8 = undefined;
+    const written = c.as_config_serialize_json(&cfg, &serialized, serialized.len);
+    try testing.expect(written > 100 and written < serialized.len);
+    const out_slice = serialized[0..written];
+    try testing.expect(std.mem.indexOf(u8, out_slice, "\"customPluginBlock\"") != null);
+
+    var reparsed: c.AsConfig = undefined;
+    try testing.expect(c.as_config_parse_json(out_slice.ptr, out_slice.len, &reparsed) != 0);
+    try testing.expectEqual(@as(c_uint, c.AS_THEME_DARK), reparsed.general.theme);
+    try testing.expect(reparsed.dock.auto_hide != 0);
+}
+
+test "recent app list deduplicates, promotes to front, and caps at 20" {
+    var cfg: c.AsConfig = undefined;
+    c.as_config_init_defaults(&cfg);
+
+    var i: usize = 0;
+    while (i < 25) : (i += 1) {
+        var buf: [32]u8 = undefined;
+        const s = try std.fmt.bufPrint(&buf, "app.item.{d}", .{i});
+        var wbuf: [32:0]u16 = undefined;
+        const wlen = try std.unicode.utf8ToUtf16Le(&wbuf, s);
+        wbuf[wlen] = 0;
+        _ = c.as_config_recent_push(&cfg, &wbuf);
+    }
+    try testing.expectEqual(@as(c_int, 20), cfg.recent.count);
+    // Pushing the same top item again returns FALSE (no dirty write)
+    try testing.expect(c.as_config_recent_push(&cfg, L("app.item.24")) == 0);
+    // Pushing an older item promotes it without growing past 20
+    try testing.expect(c.as_config_recent_push(&cfg, L("app.item.10")) != 0);
+    try testing.expectEqual(@as(c_int, 20), cfg.recent.count);
+}
+
+test "log redaction masks Windows user profile paths" {
+    var out: [256]u8 = undefined;
+    const raw = "Error reading C:\\Users\\dongrui\\AppData\\Roaming\\AquaShell\\config.json and D:/Users/Alice/test.lnk";
+    c.as_log_redact_utf8(raw, &out, out.len);
+    const s = std.mem.sliceTo(&out, 0);
+    try testing.expect(std.mem.indexOf(u8, s, "dongrui") == null);
+    try testing.expect(std.mem.indexOf(u8, s, "Alice") == null);
+    try testing.expect(std.mem.indexOf(u8, s, "%USERPROFILE%") != null);
+}
+
+test "autostart command quotes executable path and appends --autostart" {
+    var cmd: [260]u16 = undefined;
+    try testing.expect(c.as_autostart_build_command(L("C:\\Program Files\\AquaShell\\AquaShell.exe"), &cmd, cmd.len) != 0);
+    const expected = L("\"C:\\Program Files\\AquaShell\\AquaShell.exe\" --autostart");
+    try testing.expectEqualSlices(u16, expected, std.mem.sliceTo(&cmd, 0));
+}
+
+test "catalog junk filter rejects uninstallers, help shortcuts, URLs, and non-executables" {
+    try testing.expect(c.as_catalog_is_junk(L("Uninstall Foo"), L("C:\\Program Files\\Foo\\unins000.exe")) != 0);
+    try testing.expect(c.as_catalog_is_junk(L("卸载微信"), L("C:\\Program Files\\WeChat\\Uninstall.exe")) != 0);
+    try testing.expect(c.as_catalog_is_junk(L("Visit Website"), L("https://example.com")) != 0);
+    try testing.expect(c.as_catalog_is_junk(L("Readme"), L("C:\\Program Files\\Foo\\readme.txt")) != 0);
+
+    try testing.expect(c.as_catalog_is_junk(L("记事本"), L("C:\\Windows\\System32\\notepad.exe")) == 0);
+    try testing.expect(c.as_catalog_is_junk(L("Microsoft Edge"), L("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe")) == 0);
+    try testing.expect(c.as_catalog_is_junk(L("Windows 设置"), L("shell:AppsFolder\\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel")) == 0);
+}
+
+test "catalog command parser extracts quoted and unquoted executable paths" {
+    var out: [260]u16 = undefined;
+    try testing.expect(c.as_catalog_extract_exe_from_command(
+        L("\"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe\" --single-argument %1"),
+        &out,
+        out.len,
+    ) != 0);
+    try testing.expectEqualSlices(
+        u16,
+        L("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"),
+        std.mem.sliceTo(&out, 0),
+    );
+
+    var out_unquoted: [260]u16 = undefined;
+    try testing.expect(c.as_catalog_extract_exe_from_command(
+        L("C:\\Windows\\System32\\notepad.exe %1"),
+        &out_unquoted,
+        out_unquoted.len,
+    ) != 0);
+    try testing.expectEqualSlices(
+        u16,
+        L("C:\\Windows\\System32\\notepad.exe"),
+        std.mem.sliceTo(&out_unquoted, 0),
+    );
+}
+
+test "catalog pin builder omits redundant args for .lnk targets and preserves exe args" {
+    var entry: c.AsAppEntry = std.mem.zeroes(c.AsAppEntry);
+    var pin: c.AsPinnedApp = undefined;
+
+    @memcpy(entry.id[0..8], L("lnk:test"));
+    @memcpy(entry.name[0..4], L("Edge"));
+    @memcpy(entry.kind[0..3], L("lnk"));
+    @memcpy(entry.launch_target[0..12], L("C:\\Edge.lnk\x00")[0..12]);
+    @memcpy(entry.args[0..9], L("--profile"));
+    @memcpy(entry.icon_source[0..12], L("C:\\Edge.lnk\x00")[0..12]);
+
+    c.as_catalog_pin_from_entry(&entry, &pin);
+    try testing.expectEqual(@as(u16, 0), pin.args[0]);
+
+    entry.kind = std.mem.zeroes(@TypeOf(entry.kind));
+    @memcpy(entry.kind[0..3], L("exe"));
+    entry.launch_target = std.mem.zeroes(@TypeOf(entry.launch_target));
+    @memcpy(entry.launch_target[0..12], L("C:\\Edge.exe\x00")[0..12]);
+    c.as_catalog_pin_from_entry(&entry, &pin);
+    try testing.expect(pin.args[0] != 0);
+}
+
+test "catalog known-folder prefix resolver expands System32 GUID" {
+    var out: [260]u16 = undefined;
+    try testing.expect(c.as_catalog_resolve_known_folder_prefix(
+        L("{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\notepad.exe"),
+        &out,
+        out.len,
+    ) != 0);
+    const resolved = std.mem.sliceTo(&out, 0);
+    try testing.expect(resolved.len > 15);
+}
+
+test "cloaked window policy preserves windows on other virtual desktops" {
+    // Uncloaked window is always kept
+    try testing.expect(c.as_apps_should_keep_cloaked_window(0, 0, 1, 1) != 0);
+    // Cloaked window on the current virtual desktop (suspended background UWP/shell host) is excluded
+    try testing.expect(c.as_apps_should_keep_cloaked_window(2, 1, 0, 1) == 0);
+    // Cloaked window with a valid non-empty desktop GUID on ANOTHER virtual desktop is kept!
+    try testing.expect(c.as_apps_should_keep_cloaked_window(2, 1, 0, 0) != 0);
+    // Cloaked window with empty desktop GUID is excluded
+    try testing.expect(c.as_apps_should_keep_cloaked_window(2, 1, 1, 0) == 0);
+}
+
+test "PE version reader extracts friendly FileDescription from system executable" {
+    var friendly: [128]u16 = undefined;
+    c.as_shortcut_friendly_exe_name(L("C:\\Windows\\explorer.exe"), &friendly, friendly.len);
+    const s = std.mem.sliceTo(&friendly, 0);
+    try testing.expect(s.len > 0);
+}
+
+test "multi-window dock click cycles within 400 ms and resets after timeout or app switch" {
+    var st: c.AsDockClickState = std.mem.zeroes(c.AsDockClickState);
+    try testing.expectEqual(@as(c_int, 0), c.as_dock_click_select_window(&st, L("pin:app.a"), 3, 1000));
+    try testing.expectEqual(@as(c_int, 1), c.as_dock_click_select_window(&st, L("pin:app.a"), 3, 1250));
+    try testing.expectEqual(@as(c_int, 2), c.as_dock_click_select_window(&st, L("pin:app.a"), 3, 1500));
+    try testing.expectEqual(@as(c_int, 0), c.as_dock_click_select_window(&st, L("pin:app.a"), 3, 1750));
+    // After >= 400 ms gap, resets to 0
+    try testing.expectEqual(@as(c_int, 0), c.as_dock_click_select_window(&st, L("pin:app.a"), 3, 2200));
+    // Rapid switch to another app resets to 0
+    try testing.expectEqual(@as(c_int, 0), c.as_dock_click_select_window(&st, L("pin:app.b"), 2, 2300));
+    try testing.expectEqual(@as(c_int, 1), c.as_dock_click_select_window(&st, L("pin:app.b"), 2, 2450));
+}
+
+test "explorer path detection protects Windows shell from quit action (A-AC7)" {
+    try testing.expect(c.as_apps_is_explorer_path(L("C:\\Windows\\explorer.exe")) != 0);
+    try testing.expect(c.as_apps_is_explorer_path(L("EXPLORER.EXE")) != 0);
+    try testing.expect(c.as_apps_is_explorer_path(L("C:\\Windows\\System32\\notepad.exe")) == 0);
+    try testing.expect(c.as_apps_is_explorer_path(L("")) == 0);
+}
+
+test "dock file drop accepts only .exe and .lnk files (PRD A8)" {
+    try testing.expect(c.as_dock_drop_is_droppable_path(L("C:\\Tools\\app.exe")) != 0);
+    try testing.expect(c.as_dock_drop_is_droppable_path(L("C:\\Users\\test\\Desktop\\Edge.LNK")) != 0);
+    try testing.expect(c.as_dock_drop_is_droppable_path(L("C:\\Users\\test\\notes.txt")) == 0);
+    try testing.expect(c.as_dock_drop_is_droppable_path(L("C:\\Users\\test\\pic.png")) == 0);
+}
+
+test "pin mutations support file drop insert, drag reorder (A-AC6), and drag-out unpin" {
+    var cfg: c.AsConfig = undefined;
+    c.as_config_init_defaults(&cfg);
+    const initial_count = cfg.dock.pinned_count;
+
+    var pin_exe: c.AsPinnedApp = undefined;
+    try testing.expect(c.as_apps_build_pin_from_file(L("C:\\Windows\\System32\\notepad.exe"), &pin_exe) != 0);
+    try testing.expectEqualSlices(u16, L("exe"), std.mem.sliceTo(&pin_exe.kind, 0));
+
+    // Insert at index 1; duplicate insert must be ignored
+    try testing.expect(c.as_pins_insert(&cfg, &pin_exe, 1) != 0);
+    try testing.expectEqual(initial_count + 1, cfg.dock.pinned_count);
+    try testing.expect(c.as_pins_insert(&cfg, &pin_exe, 1) == 0);
+
+    // Move 3rd item (index 2) to 1st position (index 0)
+    var id0: [260:0]u16 = undefined;
+    var id1: [260:0]u16 = undefined;
+    var id2: [260:0]u16 = undefined;
+    @memcpy(&id0, &cfg.dock.pinned[0].id);
+    @memcpy(&id1, &cfg.dock.pinned[1].id);
+    @memcpy(&id2, &cfg.dock.pinned[2].id);
+
+    const new_order = [_][*:0]const u16{ &id2, &id0, &id1 };
+    try testing.expect(c.as_pins_reorder(&cfg, @ptrCast(&new_order), 3) != 0);
+    try testing.expectEqualSlices(u16, std.mem.sliceTo(&id2, 0), std.mem.sliceTo(&cfg.dock.pinned[0].id, 0));
+    try testing.expectEqualSlices(u16, std.mem.sliceTo(&id0, 0), std.mem.sliceTo(&cfg.dock.pinned[1].id, 0));
+    try testing.expectEqualSlices(u16, std.mem.sliceTo(&id1, 0), std.mem.sliceTo(&cfg.dock.pinned[2].id, 0));
+
+    // Remove dropped pin
+    try testing.expect(c.as_pins_remove_by_id(&cfg, &pin_exe.id) != 0);
+    try testing.expectEqual(initial_count, cfg.dock.pinned_count);
+}
+
+test "milestone 5 status helpers: virtual adapter filter, audio & battery glyphs" {
+    try testing.expect(c.as_status_is_virtual_adapter_name(L("Hyper-V Virtual Ethernet Adapter")) != 0);
+    try testing.expect(c.as_status_is_virtual_adapter_name(L("Clash Meta Tunnel")) != 0);
+    try testing.expect(c.as_status_is_virtual_adapter_name(L("Tailscale Tunnel")) != 0);
+    try testing.expect(c.as_status_is_virtual_adapter_name(L("Realtek Gaming 2.5GbE Family Controller")) == 0);
+    try testing.expect(c.as_status_is_virtual_adapter_name(L("Intel(R) Wi-Fi 6E AX211 160MHz")) == 0);
+
+    try testing.expectEqual(@as(u16, 0xE74F), c.as_status_volume_glyph_for(0.5, 1));
+    try testing.expectEqual(@as(u16, 0xE992), c.as_status_volume_glyph_for(0.0, 0));
+    try testing.expectEqual(@as(u16, 0xE993), c.as_status_volume_glyph_for(0.2, 0));
+    try testing.expectEqual(@as(u16, 0xE994), c.as_status_volume_glyph_for(0.5, 0));
+    try testing.expectEqual(@as(u16, 0xE995), c.as_status_volume_glyph_for(0.9, 0));
+
+    // Charging uses bolt glyph range (0xEBAB..), non-charging uses 0xEBA0..
+    try testing.expect(c.as_status_battery_glyph(80, 1) != c.as_status_battery_glyph(80, 0));
+    try testing.expectEqual(@as(u16, 0xEBA8), c.as_status_battery_glyph(80, 0));
+    try testing.expectEqual(@as(u16, 0xEBB3), c.as_status_battery_glyph(80, 1));
+}
+
+test "milestone 5 calendar math: leap years and Monday-first 42-day grid" {
+    try testing.expectEqual(@as(c_int, 29), c.as_calendar_days_in_month(2024, 2));
+    try testing.expectEqual(@as(c_int, 28), c.as_calendar_days_in_month(2026, 2));
+    try testing.expectEqual(@as(c_int, 28), c.as_calendar_days_in_month(1900, 2));
+    try testing.expectEqual(@as(c_int, 29), c.as_calendar_days_in_month(2000, 2));
+
+    // 2026-11-30 is Monday (0)
+    try testing.expectEqual(@as(c_int, 0), c.as_calendar_weekday_monday0(2026, 11, 30));
+    // 2026-11-01 is Sunday (6 in Monday-first indexing)
+    try testing.expectEqual(@as(c_int, 6), c.as_calendar_weekday_monday0(2026, 11, 1));
+
+    var days: [42]c_int = undefined;
+    var in_month: [42]c.BOOL = undefined;
+    var is_today: [42]c.BOOL = undefined;
+    c.as_calendar_build_month_grid(2026, 11, 2026, 11, 30, &days, &in_month, &is_today);
+    // Index 6 should be Nov 1 (in_month=1), index 0..5 are Oct 26..31 (in_month=0)
+    try testing.expectEqual(@as(c_int, 26), days[0]);
+    try testing.expectEqual(@as(c.BOOL, 0), in_month[0]);
+    try testing.expectEqual(@as(c_int, 1), days[6]);
+    try testing.expectEqual(@as(c.BOOL, 1), in_month[6]);
+    // Nov 30 is at index 6 + 29 = 35 and marked today
+    try testing.expectEqual(@as(c_int, 30), days[35]);
+    try testing.expectEqual(@as(c.BOOL, 1), is_today[35]);
+}
+
+test "milestone 5 CLI parses on-demand native panel flags with anchor coordinates" {
+    const argv_cc = [_][*:0]const u16{ L("AquaShell.exe"), L("--panel-control-center"), L("1420"), L("28") };
+    const cc = c.as_cli_parse(@intCast(argv_cc.len), @ptrCast(&argv_cc));
+    try testing.expect(cc.panel_control_center != 0);
+    try testing.expectEqual(@as(c_long, 1420), cc.panel_anchor.x);
+    try testing.expectEqual(@as(c_long, 28), cc.panel_anchor.y);
+    try testing.expect(cc.unknown_arg == 0);
+
+    const argv_cal = [_][*:0]const u16{ L("AquaShell.exe"), L("--panel-calendar"), L("1850"), L("28") };
+    const cal = c.as_cli_parse(@intCast(argv_cal.len), @ptrCast(&argv_cal));
+    try testing.expect(cal.panel_calendar != 0);
+    try testing.expectEqual(@as(c_long, 1850), cal.panel_anchor.x);
+    try testing.expectEqual(@as(c_long, 28), cal.panel_anchor.y);
+    try testing.expect(cal.unknown_arg == 0);
+}
+
+test "milestone 6 CLI parses --panel-launchpad with cursor coords and previous foreground hwnd" {
+    const argv_lp = [_][*:0]const u16{ L("AquaShell.exe"), L("--panel-launchpad"), L("960"), L("540"), L("1A2B3C") };
+    const lp = c.as_cli_parse(@intCast(argv_lp.len), @ptrCast(&argv_lp));
+    try testing.expect(lp.panel_launchpad != 0);
+    try testing.expectEqual(@as(c_long, 960), lp.panel_anchor.x);
+    try testing.expectEqual(@as(c_long, 540), lp.panel_anchor.y);
+    try testing.expectEqual(@as(usize, 0x1A2B3C), @intFromPtr(lp.panel_prev_hwnd));
+    try testing.expect(lp.unknown_arg == 0);
+}
+
+test "milestone 6 pinyin table & matcher score CJK initials, full pinyin, highlights, and recent boost" {
+    const pinyin_bin = @embedFile("pinyin_bin");
+    try testing.expect(c.as_pinyin_init_from_memory(pinyin_bin.ptr, pinyin_bin.len) != 0);
+    defer c.as_pinyin_shutdown();
+
+    try testing.expect(c.as_pinyin_is_loaded() != 0);
+
+    var key_notepad: c.AsPinyinKey = undefined;
+    c.as_pinyin_build_key(L("记事本"), &key_notepad);
+
+    const m_initials = c.as_pinyin_match(L("记事本"), &key_notepad, L("jsb"));
+    try testing.expectEqual(@as(c_int, 700), m_initials.score);
+    try testing.expectEqual(@as(c_int, 0), m_initials.highlight_start);
+    try testing.expectEqual(@as(c_int, 3), m_initials.highlight_length);
+
+    const m_full = c.as_pinyin_match(L("记事本"), &key_notepad, L("jishiben"));
+    try testing.expectEqual(@as(c_int, 650), m_full.score);
+
+    const m_prefix = c.as_pinyin_match(L("记事本"), &key_notepad, L("记事"));
+    try testing.expectEqual(@as(c_int, 900), m_prefix.score);
+    try testing.expectEqual(@as(c_int, 0), m_prefix.highlight_start);
+    try testing.expectEqual(@as(c_int, 2), m_prefix.highlight_length);
+
+    var key_vsc: c.AsPinyinKey = undefined;
+    c.as_pinyin_build_key(L("Visual Studio Code"), &key_vsc);
+    const m_vsc = c.as_pinyin_match(L("Visual Studio Code"), &key_vsc, L("vsc"));
+    try testing.expectEqual(@as(c_int, 700), m_vsc.score);
+    const m_word = c.as_pinyin_match(L("Visual Studio Code"), &key_vsc, L("code"));
+    try testing.expectEqual(@as(c_int, 800), m_word.score);
+
+    // Recent-20 boost promotes recently launched matching app above older sibling
+    var apps: [2]c.AsAppEntry = std.mem.zeroes([2]c.AsAppEntry);
+    var keys: [2]c.AsPinyinKey = undefined;
+    @memcpy(apps[0].id[0..8], L("af:app.1"));
+    @memcpy(apps[0].name[0..14], L("Microsoft Edge"));
+    @memcpy(apps[1].id[0..8], L("af:app.2"));
+    @memcpy(apps[1].name[0..19], L("Microsoft Edge Beta"));
+    c.as_pinyin_build_key(&apps[0].name, &keys[0]);
+    c.as_pinyin_build_key(&apps[1].name, &keys[1]);
+
+    var recent: c.AsRecentConfig = std.mem.zeroes(c.AsRecentConfig);
+    @memcpy(recent.app_ids[0][0..8], L("af:app.2"));
+    recent.count = 1;
+
+    var matches: [4]c.AsAppMatch = undefined;
+    const found = c.as_search_match_apps(&apps, &keys, 2, L("edge"), &recent, &matches, 4);
+    try testing.expectEqual(@as(c_int, 2), found);
+    try testing.expectEqual(@as(c_int, 1), matches[0].app_index);
+    try testing.expect(matches[0].match.score > matches[1].match.score);
+}
+
+test "milestone 6 launchpad adaptive grid sizing and pagination across 100% and 150% DPI" {
+    var cols: c_int = 0;
+    var rows: c_int = 0;
+
+    // 2560x1600 @ 150% DPI -> viewport ~2560x1243 px -> 7x5 full grid
+    c.as_launchpad_compute_grid(2560, 1243, 144, 7, 5, &cols, &rows);
+    try testing.expectEqual(@as(c_int, 7), cols);
+    try testing.expectEqual(@as(c_int, 5), rows);
+
+    // Compact 1366x768 @ 100% DPI -> viewport 530 px -> adaptive row reduction to 4 rows
+    c.as_launchpad_compute_grid(1366, 530, 96, 7, 5, &cols, &rows);
+    try testing.expectEqual(@as(c_int, 7), cols);
+    try testing.expectEqual(@as(c_int, 4), rows);
+
+    try testing.expectEqual(@as(c_int, 1), c.as_launchpad_page_count(0, 7, 5));
+    try testing.expectEqual(@as(c_int, 1), c.as_launchpad_page_count(35, 7, 5));
+    try testing.expectEqual(@as(c_int, 2), c.as_launchpad_page_count(36, 7, 5));
+    try testing.expectEqual(@as(c_int, 3), c.as_launchpad_page_count(71, 7, 5));
+}
+
+test "launchpad user store add deduplicate reorder remove and JSON roundtrip" {
+    var items: ?[*]c.AsLaunchpadItem = null;
+    var count: c_int = 0;
+    defer if (items) |p| std.c.free(p);
+
+    var a = std.mem.zeroes(c.AsLaunchpadItem);
+    @memcpy(a.name[0..3], L("记事本"));
+    @memcpy(a.target[0..28], L("C:\\Windows\\System32\\note.exe"));
+    @memcpy(a.icon_source[0..28], L("C:\\Windows\\System32\\note.exe"));
+
+    var b = std.mem.zeroes(c.AsLaunchpadItem);
+    @memcpy(b.name[0..4], L("Code"));
+    @memcpy(b.target[0..16], L("C:\\Apps\\Code.exe"));
+    @memcpy(b.args[0..6], L("--fast"));
+    @memcpy(b.icon_source[0..16], L("C:\\Apps\\Code.exe"));
+
+    try testing.expect(c.as_launchpad_store_add_unique(@ptrCast(&items), &count, &a) != 0);
+    // Duplicate target+args is rejected case-insensitively
+    try testing.expect(c.as_launchpad_store_add_unique(@ptrCast(&items), &count, &a) == 0);
+    try testing.expect(c.as_launchpad_store_add_unique(@ptrCast(&items), &count, &b) != 0);
+    try testing.expectEqual(@as(c_int, 2), count);
+
+    // Move item 1 -> 0
+    try testing.expect(c.as_launchpad_store_move(items, count, 1, 0) != 0);
+    try testing.expect(std.mem.eql(u16, items.?[0].name[0..4], L("Code")));
+
+    // Save & reload roundtrip to temp file
+    var tmp_dir: [512]u16 = std.mem.zeroes([512]u16);
+    const n = c.GetTempPathW(512, &tmp_dir);
+    try testing.expect(n > 0);
+    var path_buf: [600]u16 = std.mem.zeroes([600]u16);
+    @memcpy(path_buf[0..n], tmp_dir[0..n]);
+    const suffix = L("aquashell_lp_store_test.json");
+    @memcpy(path_buf[n .. n + suffix.len], suffix);
+
+    try testing.expect(c.as_launchpad_store_save(&path_buf, items, count) != 0);
+    defer _ = c.DeleteFileW(&path_buf);
+
+    var reloaded: ?[*]c.AsLaunchpadItem = null;
+    var reloaded_count: c_int = 0;
+    defer if (reloaded) |p| std.c.free(p);
+    try testing.expect(c.as_launchpad_store_load(&path_buf, @ptrCast(&reloaded), &reloaded_count) != 0);
+    try testing.expectEqual(@as(c_int, 2), reloaded_count);
+    try testing.expect(std.mem.eql(u16, reloaded.?[0].name[0..4], L("Code")));
+    try testing.expect(std.mem.eql(u16, reloaded.?[1].name[0..3], L("记事本")));
+
+    // Remove item 0
+    try testing.expect(c.as_launchpad_store_remove_at(reloaded, &reloaded_count, 0) != 0);
+    try testing.expectEqual(@as(c_int, 1), reloaded_count);
+    try testing.expect(std.mem.eql(u16, reloaded.?[0].name[0..3], L("记事本")));
+}
+
+test "milestone 7 CLI parses --panel-spotlight with cursor coords and previous hwnd" {
+    const argv_sp = [_][*:0]const u16{ L("AquaShell.exe"), L("--panel-spotlight"), L("1280"), L("720"), L("2B3C4D") };
+    const sp = c.as_cli_parse(@intCast(argv_sp.len), @ptrCast(&argv_sp));
+    try testing.expect(sp.panel_spotlight != 0);
+    try testing.expectEqual(@as(c_long, 1280), sp.panel_anchor.x);
+    try testing.expectEqual(@as(c_long, 720), sp.panel_anchor.y);
+    try testing.expectEqual(@as(usize, 0x2B3C4D), @intFromPtr(sp.panel_prev_hwnd));
+    try testing.expect(sp.unknown_arg == 0);
+}
+
+test "milestone 7 hotkey parser handles modifiers, keys, and rejects invalid combos" {
+    var mods: c.UINT = 0;
+    var vk: c.UINT = 0;
+
+    try testing.expect(c.as_hotkey_parse("Alt+Space", &mods, &vk) != 0);
+    try testing.expectEqual(@as(c.UINT, c.MOD_ALT), mods);
+    try testing.expectEqual(@as(c.UINT, c.VK_SPACE), vk);
+
+    try testing.expect(c.as_hotkey_parse("Ctrl+Alt+L", &mods, &vk) != 0);
+    try testing.expectEqual(@as(c.UINT, c.MOD_CONTROL | c.MOD_ALT), mods);
+    try testing.expectEqual(@as(c.UINT, 'L'), vk);
+
+    try testing.expect(c.as_hotkey_parse("Win+Shift+F5", &mods, &vk) != 0);
+    try testing.expectEqual(@as(c.UINT, c.MOD_WIN | c.MOD_SHIFT), mods);
+    try testing.expectEqual(@as(c.UINT, c.VK_F5), vk);
+
+    try testing.expect(c.as_hotkey_parse("Alt+Q", &mods, &vk) != 0);
+    try testing.expectEqual(@as(c.UINT, c.MOD_ALT), mods);
+    try testing.expectEqual(@as(c.UINT, 'Q'), vk);
+
+    // Must require at least one modifier and valid key
+    try testing.expect(c.as_hotkey_parse("Space", &mods, &vk) == 0);
+    try testing.expect(c.as_hotkey_parse("Alt+", &mods, &vk) == 0);
+    try testing.expect(c.as_hotkey_parse("Alt+BogusKey", &mods, &vk) == 0);
+    try testing.expect(c.as_hotkey_parse("", &mods, &vk) == 0);
+}
+
+test "milestone 7 calculator evaluates arithmetic, powers, postfix, functions, full-width, and rejects plain numbers" {
+    var v: f64 = 0;
+    var fmt: [64]u16 = undefined;
+
+    try testing.expect(c.as_calc_try_evaluate(L("12*8+3"), &v) != 0);
+    try testing.expectEqual(@as(f64, 99.0), v);
+    c.as_calc_format(v, &fmt, fmt.len);
+    try testing.expectEqualSlices(u16, L("99"), std.mem.sliceTo(&fmt, 0));
+
+    // Right-associative power: 2^3^2 = 2^9 = 512
+    try testing.expect(c.as_calc_try_evaluate(L("2^3^2"), &v) != 0);
+    try testing.expectEqual(@as(f64, 512.0), v);
+
+    // Full-width Chinese operators & trailing '='
+    try testing.expect(c.as_calc_try_evaluate(L("（10＋5）×2＝"), &v) != 0);
+    try testing.expectEqual(@as(f64, 30.0), v);
+
+    // Postfix % and factorial !
+    try testing.expect(c.as_calc_try_evaluate(L("200 * 50%"), &v) != 0);
+    try testing.expectEqual(@as(f64, 100.0), v);
+    try testing.expect(c.as_calc_try_evaluate(L("5!"), &v) != 0);
+    try testing.expectEqual(@as(f64, 120.0), v);
+
+    // Functions & constants
+    try testing.expect(c.as_calc_try_evaluate(L("sqrt(16) + round(2.6)"), &v) != 0);
+    try testing.expectEqual(@as(f64, 7.0), v);
+    try testing.expect(c.as_calc_try_evaluate(L("17 mod 5"), &v) != 0);
+    try testing.expectEqual(@as(f64, 2.0), v);
+
+    // Plain numbers and invalid expressions must NOT evaluate as calculations
+    try testing.expect(c.as_calc_try_evaluate(L("2026"), &v) == 0);
+    try testing.expect(c.as_calc_try_evaluate(L("1 / 0"), &v) == 0);
+    try testing.expect(c.as_calc_try_evaluate(L("sqrt(-4)"), &v) == 0);
+    try testing.expect(c.as_calc_try_evaluate(L("notepad"), &v) == 0);
+}
+
+test "milestone 7 file index excludes build dirs, walks temp tree, roundtrips binary cache, and queries by name + pinyin" {
+    const pinyin_bin = @embedFile("pinyin_bin");
+    try testing.expect(c.as_pinyin_init_from_memory(pinyin_bin.ptr, pinyin_bin.len) != 0);
+    defer c.as_pinyin_shutdown();
+
+    try testing.expect(c.as_file_index_is_excluded_dir(L("node_modules")) != 0);
+    try testing.expect(c.as_file_index_is_excluded_dir(L(".git")) != 0);
+    try testing.expect(c.as_file_index_is_excluded_dir(L(".hidden")) != 0);
+    try testing.expect(c.as_file_index_is_excluded_dir(L("Documents")) == 0);
+
+    var tmp_root: [512]u16 = std.mem.zeroes([512]u16);
+    const n = c.GetTempPathW(512, &tmp_root);
+    try testing.expect(n > 0);
+
+    var box: [512]u16 = std.mem.zeroes([512]u16);
+    @memcpy(box[0..n], tmp_root[0..n]);
+    const box_name = L("AquaShellM7FileTest");
+    @memcpy(box[n .. n + box_name.len], box_name);
+    _ = c.CreateDirectoryW(&box, null);
+
+    var nm_dir: [512]u16 = std.mem.zeroes([512]u16);
+    @memcpy(nm_dir[0 .. n + box_name.len], box[0 .. n + box_name.len]);
+    const nm_suf = L("\\node_modules");
+    @memcpy(nm_dir[n + box_name.len .. n + box_name.len + nm_suf.len], nm_suf);
+    _ = c.CreateDirectoryW(&nm_dir, null);
+
+    var f1: [512]u16 = std.mem.zeroes([512]u16);
+    @memcpy(f1[0 .. n + box_name.len], box[0 .. n + box_name.len]);
+    const f1_suf = L("\\report.docx");
+    @memcpy(f1[n + box_name.len .. n + box_name.len + f1_suf.len], f1_suf);
+    const h1 = c.CreateFileW(&f1, c.GENERIC_WRITE, 0, null, c.CREATE_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
+    try testing.expect(h1 != c.INVALID_HANDLE_VALUE);
+    _ = c.CloseHandle(h1);
+    defer _ = c.DeleteFileW(&f1);
+
+    var f2: [512]u16 = std.mem.zeroes([512]u16);
+    @memcpy(f2[0 .. n + box_name.len], box[0 .. n + box_name.len]);
+    const f2_suf = L("\\实验报告.pdf");
+    @memcpy(f2[n + box_name.len .. n + box_name.len + f2_suf.len], f2_suf);
+    const h2 = c.CreateFileW(&f2, c.GENERIC_WRITE, 0, null, c.CREATE_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
+    try testing.expect(h2 != c.INVALID_HANDLE_VALUE);
+    _ = c.CloseHandle(h2);
+    defer _ = c.DeleteFileW(&f2);
+
+    var f_ignored: [512]u16 = std.mem.zeroes([512]u16);
+    @memcpy(f_ignored[0 .. n + box_name.len + nm_suf.len], nm_dir[0 .. n + box_name.len + nm_suf.len]);
+    const fi_suf = L("\\report_hidden.js");
+    @memcpy(f_ignored[n + box_name.len + nm_suf.len .. n + box_name.len + nm_suf.len + fi_suf.len], fi_suf);
+    const h3 = c.CreateFileW(&f_ignored, c.GENERIC_WRITE, 0, null, c.CREATE_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
+    try testing.expect(h3 != c.INVALID_HANDLE_VALUE);
+    _ = c.CloseHandle(h3);
+    defer {
+        _ = c.DeleteFileW(&f_ignored);
+        _ = c.RemoveDirectoryW(&nm_dir);
+        _ = c.RemoveDirectoryW(&box);
+    }
+
+    var sp_cfg = std.mem.zeroes(c.AsSpotlightConfig);
+    sp_cfg.search_files = 1;
+    sp_cfg.search_depth = 3;
+    sp_cfg.max_index_entries = 1000;
+    sp_cfg.path_count = 1;
+    @memcpy(sp_cfg.paths[0][0 .. n + box_name.len], box[0 .. n + box_name.len]);
+
+    var cache_file: [512]u16 = std.mem.zeroes([512]u16);
+    @memcpy(cache_file[0..n], tmp_root[0..n]);
+    const cf_suf = L("aquashell_m7_fi.cache");
+    @memcpy(cache_file[n .. n + cf_suf.len], cf_suf);
+    defer _ = c.DeleteFileW(&cache_file);
+
+    var built_cnt: c_int = 0;
+    var trunc: c.BOOL = 0;
+    try testing.expect(c.as_file_index_build_and_save_cache(&sp_cfg, &cache_file, &built_cnt, &trunc) != 0);
+    // Only report.docx and 实验报告.pdf (node_modules and its child must be skipped)
+    try testing.expectEqual(@as(c_int, 2), built_cnt);
+
+    var reloaded: c.AsFileIndex = undefined;
+    c.as_file_index_init(&reloaded);
+    defer c.as_file_index_free(&reloaded);
+    try testing.expect(c.as_file_index_load_cache(&reloaded, &cache_file) != 0);
+    try testing.expectEqual(@as(c_int, 2), reloaded.count);
+
+    var hits: [4]c.AsFileHit = undefined;
+    const hcount = c.as_file_index_query(&reloaded, L("report"), &hits, 4);
+    try testing.expectEqual(@as(c_int, 1), hcount);
+    try testing.expectEqual(@as(c_int, 0), hits[0].highlight_start);
+    try testing.expectEqual(@as(c_int, 6), hits[0].highlight_length);
+
+    // Pinyin initials "sybg" matches 实验报告.pdf
+    const py_count = c.as_file_index_query(&reloaded, L("sybg"), &hits, 4);
+    try testing.expectEqual(@as(c_int, 1), py_count);
+    try testing.expectEqual(@as(c_int, 0), hits[0].highlight_start);
+    try testing.expectEqual(@as(c_int, 4), hits[0].highlight_length);
+}
+
+test "milestone 7 unified spotlight search ranks calculator, pinyin apps, commands, and files" {
+    const pinyin_bin = @embedFile("pinyin_bin");
+    try testing.expect(c.as_pinyin_init_from_memory(pinyin_bin.ptr, pinyin_bin.len) != 0);
+    defer c.as_pinyin_shutdown();
+
+    var apps: [2]c.AsAppEntry = std.mem.zeroes([2]c.AsAppEntry);
+    var keys: [2]c.AsPinyinKey = undefined;
+    @memcpy(apps[0].id[0..11], L("exe:notepad"));
+    @memcpy(apps[0].name[0..3], L("记事本"));
+    @memcpy(apps[1].id[0..8], L("exe:edge"));
+    @memcpy(apps[1].name[0..14], L("Microsoft Edge"));
+    c.as_pinyin_build_key(&apps[0].name, &keys[0]);
+    c.as_pinyin_build_key(&apps[1].name, &keys[1]);
+
+    var recent: c.AsRecentConfig = std.mem.zeroes(c.AsRecentConfig);
+    var res: [10]c.AsSpotlightResult = undefined;
+
+    // 1. Calculator expression ranks first
+    const n_calc = c.as_spotlight_search(L("12*8+3"), 1, &apps, &keys, 2, &recent, null, &res, 10);
+    try testing.expectEqual(@as(c_int, 1), n_calc);
+    try testing.expectEqual(@as(c_uint, c.AS_SR_CALCULATOR), res[0].kind);
+    try testing.expectEqualSlices(u16, L("99"), std.mem.sliceTo(&res[0].calc_value, 0));
+
+    // 2. Pinyin initials "jsb" matches 记事本
+    const n_app = c.as_spotlight_search(L("jsb"), 1, &apps, &keys, 2, &recent, null, &res, 10);
+    try testing.expect(n_app >= 1);
+    try testing.expectEqual(@as(c_uint, c.AS_SR_APP), res[0].kind);
+    try testing.expectEqualSlices(u16, L("记事本"), std.mem.sliceTo(&res[0].title, 0));
+
+    // 3. Command alias "sleep" matches 睡眠
+    const n_cmd = c.as_spotlight_search(L("sleep"), 1, &apps, &keys, 2, &recent, null, &res, 10);
+    try testing.expect(n_cmd >= 1);
+    try testing.expectEqual(@as(c_uint, c.AS_SR_COMMAND), res[0].kind);
+    try testing.expectEqual(@as(c_uint, c.AS_SP_CMD_SLEEP), res[0].command_id);
+}
+
+
+
+
+
+test "milestone 8 CLI parses --panel-settings with optional page" {
+    const argv_a = [_][*:0]const u16{ L("AquaShell.exe"), L("--panel-settings"), L("search") };
+    const a = c.as_cli_parse(@intCast(argv_a.len), @ptrCast(&argv_a));
+    try testing.expect(a.panel_settings != 0);
+    try testing.expectEqualStrings("search", std.mem.sliceTo(&a.panel_settings_page, 0));
+    try testing.expect(a.unknown_arg == 0);
+
+    const argv_b = [_][*:0]const u16{ L("AquaShell.exe"), L("--panel-settings") };
+    const b = c.as_cli_parse(@intCast(argv_b.len), @ptrCast(&argv_b));
+    try testing.expect(b.panel_settings != 0);
+    try testing.expectEqual(@as(u8, 0), b.panel_settings_page[0]);
+}
+
+test "milestone 8 settings page routing covers all six pages and aliases" {
+    try testing.expectEqual(@as(c_int, c.AS_SETTINGS_PAGE_GENERAL), @as(c_int, @intCast(c.as_settings_parse_page(null))));
+    try testing.expectEqual(@as(c_int, c.AS_SETTINGS_PAGE_DOCK), @as(c_int, @intCast(c.as_settings_parse_page("Dock"))));
+    try testing.expectEqual(@as(c_int, c.AS_SETTINGS_PAGE_MENUBAR), @as(c_int, @intCast(c.as_settings_parse_page("menu"))));
+    try testing.expectEqual(@as(c_int, c.AS_SETTINGS_PAGE_LAUNCHPAD), @as(c_int, @intCast(c.as_settings_parse_page("launchpad"))));
+    try testing.expectEqual(@as(c_int, c.AS_SETTINGS_PAGE_SEARCH), @as(c_int, @intCast(c.as_settings_parse_page("spotlight"))));
+    try testing.expectEqual(@as(c_int, c.AS_SETTINGS_PAGE_ABOUT), @as(c_int, @intCast(c.as_settings_parse_page("ABOUT"))));
+    try testing.expectEqual(@as(c_int, c.AS_SETTINGS_PAGE_GENERAL), @as(c_int, @intCast(c.as_settings_parse_page("bogus"))));
+    var i: c_int = 0;
+    while (i < c.AS_SETTINGS_PAGE_COUNT) : (i += 1) {
+        const name = c.as_settings_page_name(@intCast(i));
+        try testing.expectEqual(i, @as(c_int, @intCast(c.as_settings_parse_page(name))));
+    }
+}
+
+test "milestone 8 about page carries the verbatim Apple non-affiliation notice" {
+    const notice = c.as_settings_about_notice_text();
+    const expected = L("AquaShell 是一个独立的开源项目，用于在 Windows 上提供接近 macOS 的桌面交互。它与 Apple Inc. 没有任何从属或合作关系。macOS、Mac 和 Apple 是 Apple Inc. 的商标。本应用不包含 Apple 的专有字体、图标或系统组件。");
+    const got = std.mem.sliceTo(notice, 0);
+    try testing.expectEqualSlices(u16, expected, got);
+}
+
+test "milestone 8 settings helpers: menubar items keep canonical order, pins reorder, search paths dedupe" {
+    var cfg: c.AsConfig = undefined;
+    c.as_config_init_defaults(&cfg);
+
+    try testing.expect(c.as_settings_menubar_has_item(&cfg.menu_bar, "battery") != 0);
+    try testing.expect(c.as_settings_toggle_menubar_item(&cfg.menu_bar, "battery", 0) != 0);
+    try testing.expect(c.as_settings_menubar_has_item(&cfg.menu_bar, "battery") == 0);
+    try testing.expectEqual(@as(c_int, 4), cfg.menu_bar.item_count);
+    _ = c.as_settings_toggle_menubar_item(&cfg.menu_bar, "battery", 1);
+    try testing.expectEqual(@as(c_int, 5), cfg.menu_bar.item_count);
+    try testing.expectEqualStrings("battery", std.mem.sliceTo(&cfg.menu_bar.items[3], 0));
+    try testing.expectEqualStrings("clock", std.mem.sliceTo(&cfg.menu_bar.items[4], 0));
+
+    const first_id = std.mem.sliceTo(&cfg.dock.pinned[0].id, 0);
+    var saved: [64]u16 = undefined;
+    @memcpy(saved[0..first_id.len], first_id);
+    try testing.expectEqual(@as(c_int, 1), c.as_settings_move_pin(&cfg, 0, 1));
+    try testing.expectEqualSlices(u16, saved[0..first_id.len], std.mem.sliceTo(&cfg.dock.pinned[1].id, 0));
+    try testing.expectEqual(@as(c_int, 2), c.as_settings_move_pin(&cfg, 1, 99));
+    try testing.expectEqual(@as(c_int, 0), c.as_settings_move_pin(&cfg, 2, -99));
+    try testing.expectEqualSlices(u16, saved[0..first_id.len], std.mem.sliceTo(&cfg.dock.pinned[0].id, 0));
+
+    const n0 = cfg.spotlight.path_count;
+    try testing.expect(c.as_settings_add_spotlight_path(&cfg.spotlight, L("D:\\Projects")) != 0);
+    try testing.expect(c.as_settings_add_spotlight_path(&cfg.spotlight, L("d:\\projects")) == 0);
+    try testing.expectEqual(n0 + 1, cfg.spotlight.path_count);
+    try testing.expect(c.as_settings_remove_spotlight_path(&cfg.spotlight, 0) != 0);
+    try testing.expectEqual(n0, cfg.spotlight.path_count);
+    try testing.expect(c.as_settings_remove_spotlight_path(&cfg.spotlight, 99) == 0);
+}
+
+test "milestone 8 runtime status file roundtrips hotkeys, counts, and UTF-8 paths" {
+    var tmp_dir: [512]u16 = undefined;
+    const n = c.GetTempPathW(@intCast(tmp_dir.len), &tmp_dir);
+    try testing.expect(n > 0);
+    var path_buf: [600]u16 = undefined;
+    const suffix = L("aquashell-m8-runtime-status.txt");
+    @memcpy(path_buf[0..n], tmp_dir[0..n]);
+    @memcpy(path_buf[n .. n + suffix.len], suffix);
+    path_buf[n + suffix.len] = 0;
+    const path: [*:0]const u16 = @ptrCast(&path_buf);
+
+    var st: c.AsRuntimeStatus = std.mem.zeroes(c.AsRuntimeStatus);
+    @memcpy(st.active_spotlight_hotkey[0..10], "Ctrl+Space");
+    @memcpy(st.active_launchpad_hotkey[0..10], "Ctrl+Alt+L");
+    const bak = L("C:\\用户\\配置.json.bak");
+    @memcpy(st.corrupt_backup[0..bak.len], bak);
+    st.catalog_count = 223;
+    st.file_index_count = 3418;
+    st.file_index_truncated = 1;
+    try testing.expect(c.as_settings_write_runtime_status(path, &st) != 0);
+
+    var back: c.AsRuntimeStatus = undefined;
+    try testing.expect(c.as_settings_read_runtime_status(path, &back) != 0);
+    try testing.expectEqualStrings("Ctrl+Space", std.mem.sliceTo(&back.active_spotlight_hotkey, 0));
+    try testing.expectEqualStrings("Ctrl+Alt+L", std.mem.sliceTo(&back.active_launchpad_hotkey, 0));
+    try testing.expectEqualSlices(u16, bak, std.mem.sliceTo(&back.corrupt_backup, 0));
+    try testing.expectEqual(@as(c_int, 223), back.catalog_count);
+    try testing.expectEqual(@as(c_int, 3418), back.file_index_count);
+    try testing.expect(back.file_index_truncated != 0);
+    _ = c.DeleteFileW(path);
+}
+
+test "milestone 9 fullscreen classification handles D3D QUNS, borderless games, F11, maximized, cloaked & tool overlays" {
+    // Exclusive D3D game (QUNS) -> always fullscreen
+    try testing.expect(c.as_fullscreen_classify_window(0, c.WS_OVERLAPPEDWINDOW, 0, 0, 1, 0) != 0);
+    // Borderless fullscreen game or browser F11 (WS_POPUP, no WS_CAPTION, covers monitor) -> fullscreen
+    try testing.expect(c.as_fullscreen_classify_window(0, c.WS_POPUP, 0, 1, 0, 0) != 0);
+    // Maximized normal desktop app with WS_CAPTION covering monitor (e.g. auto-hide dock + disabled menubar) -> NOT fullscreen
+    try testing.expect(c.as_fullscreen_classify_window(1, c.WS_OVERLAPPEDWINDOW, 0, 1, 0, 0) == 0);
+    // Cloaked UWP/other-desktop window -> NOT fullscreen
+    try testing.expect(c.as_fullscreen_classify_window(0, c.WS_POPUP, 0, 1, 0, 2) == 0);
+    // Floating tool-window overlay (e.g. screenshot tool) without D3D QUNS -> NOT fullscreen
+    try testing.expect(c.as_fullscreen_classify_window(0, c.WS_POPUP, c.WS_EX_TOOLWINDOW, 1, 0, 0) == 0);
+    // Non-covering regular window -> NOT fullscreen
+    try testing.expect(c.as_fullscreen_classify_window(0, c.WS_POPUP, 0, 0, 0, 0) == 0);
+}
+
+test "milestone 9 multi-monitor mixed DPI selection, cursor follow, negative coords, unplug fallback (F-AC3) & clamp" {
+    var mons: [2]c.AsMonitorDesc = std.mem.zeroes([2]c.AsMonitorDesc);
+    // Primary: 2560x1440 @ 150% DPI (144)
+    mons[0].bounds = .{ .left = 0, .top = 0, .right = 2560, .bottom = 1440 };
+    mons[0].work = .{ .left = 0, .top = 0, .right = 2560, .bottom = 1400 };
+    mons[0].dpi = 144;
+    mons[0].is_primary = 1;
+    mons[0].valid = 1;
+    // Secondary to the LEFT (negative X coords!): 1920x1080 @ 100% DPI (96)
+    mons[1].bounds = .{ .left = -1920, .top = 0, .right = 0, .bottom = 1080 };
+    mons[1].work = .{ .left = -1920, .top = 0, .right = 0, .bottom = 1040 };
+    mons[1].dpi = 96;
+    mons[1].is_primary = 0;
+    mons[1].valid = 1;
+
+    // Primary mode always selects primary regardless of cursor position
+    try testing.expectEqual(@as(c_int, 0), c.as_monitor_pick_index(&mons, 2, c.AS_MONITOR_PRIMARY, .{ .x = -500, .y = 300 }, 1));
+    // Cursor-follow selects secondary (100% DPI) when cursor is on left monitor
+    try testing.expectEqual(@as(c_int, 1), c.as_monitor_pick_index(&mons, 2, c.AS_MONITOR_CURSOR, .{ .x = -500, .y = 300 }, 0));
+    // Cursor moves back to primary (150% DPI)
+    try testing.expectEqual(@as(c_int, 0), c.as_monitor_pick_index(&mons, 2, c.AS_MONITOR_CURSOR, .{ .x = 800, .y = 600 }, 1));
+
+    // Secondary monitor unplugged while Dock was on it (prev_index=1) -> must snap back to primary (0)
+    mons[1].valid = 0;
+    try testing.expectEqual(@as(c_int, 0), c.as_monitor_pick_index(&mons, 2, c.AS_MONITOR_CURSOR, .{ .x = -500, .y = 300 }, 1));
+
+    // Off-screen rect clamping keeps bar strictly inside primary monitor bounds
+    const offscreen = c.RECT{ .left = -800, .top = -40, .right = -200, .bottom = 2 };
+    const clamped = c.as_monitor_clamp_rect(offscreen, mons[0].bounds);
+    try testing.expectEqual(@as(c_long, 0), clamped.left);
+    try testing.expectEqual(@as(c_long, 0), clamped.top);
+    try testing.expectEqual(@as(c_long, 600), clamped.right);
+    try testing.expectEqual(@as(c_long, 42), clamped.bottom);
+}
+
+test "milestone 9 virtual desktop GUID check & safe null-hwnd handling" {
+    const empty_g: c.GUID = std.mem.zeroes(c.GUID);
+    try testing.expect(c.as_vdesk_guid_is_empty(&empty_g) != 0);
+    var non_empty: c.GUID = std.mem.zeroes(c.GUID);
+    non_empty.Data1 = 0x12345678;
+    try testing.expect(c.as_vdesk_guid_is_empty(&non_empty) == 0);
+    try testing.expect(c.as_vdesk_is_window_on_other_desktop(null, null) == 0);
+}

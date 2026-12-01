@@ -20,6 +20,7 @@ public sealed partial class ShellHost : IDisposable
     private readonly Application _app;
     private readonly Dispatcher _ui;
     private readonly bool _isAutostart;
+    public bool IsPanelOnly { get; }
     private readonly TaskbarController _taskbar = new();
     private readonly DispatcherTimer _displayDebounce = new() { Interval = TimeSpan.FromMilliseconds(600) };
     private readonly DispatcherTimer _slowTimer = new(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(5) };
@@ -40,11 +41,12 @@ public sealed partial class ShellHost : IDisposable
     public string? ActiveSpotlightHotkey { get; private set; }
     public string? TaskbarProblem { get; private set; }
 
-    public ShellHost(Application app, bool isAutostart)
+    public ShellHost(Application app, bool isAutostart, bool panelOnly = false)
     {
         _app = app;
         _ui = app.Dispatcher;
         _isAutostart = isAutostart;
+        IsPanelOnly = panelOnly;
         Config.Load();
         Icons = new IconService(_ui);
         Catalog = new AppCatalog(_ui, () => Config.Current.Launchpad.ShowAllShortcuts);

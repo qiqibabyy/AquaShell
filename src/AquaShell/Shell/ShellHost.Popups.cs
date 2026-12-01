@@ -1,3 +1,4 @@
+using AquaShell.Apps;
 using AquaShell.Native;
 using AquaShell.UI;
 using AquaShell.UI.Launchpad;
@@ -14,6 +15,71 @@ public sealed partial class ShellHost
     private CalendarPopup? _calendar;
     private DateTime _controlCenterClosedAt;
     private readonly System.Windows.Threading.DispatcherTimer _launchpadRelease = new() { Interval = TimeSpan.FromSeconds(20) };
+
+    internal void StartStandaloneSettings()
+    {
+        ThemeManager.AnimationsEnabled = !Config.Current.General.DisableAnimations;
+        ThemeManager.Initialize(Config.Current.General.Theme);
+        OpenSettings("dock");
+        _settings!.Closed += (_, _) => _ui.BeginInvoke(new Action(Quit));
+    }
+
+    internal void StartStandaloneStatusPanel(bool calendar)
+    {
+        ThemeManager.AnimationsEnabled = !Config.Current.General.DisableAnimations;
+        ThemeManager.Initialize(Config.Current.General.Theme);
+        var monitor = Monitors.Primary();
+        var anchor = new POINT(monitor.Bounds.Right - (int)((calendar ? 8 : 120) * monitor.Scale),
+            monitor.Bounds.Top + (int)(Config.Current.MenuBar.Height * monitor.Scale));
+        if (calendar) ShowCalendar(anchor);
+        else
+        {
+            Status.Start();
+            ToggleControlCenter(anchor);
+        }
+    }
+
+    private void ClosePanelWhenDismissed(PopupWindow panel)
+    {
+        bool queued = false;
+        void QueueQuit()
+        {
+            if (queued) return;
+            queued = true;
+            _ui.BeginInvoke(new Action(Quit));
+        }
+        panel.Dismissed += QueueQuit;
+        panel.Closed += (_, _) => QueueQuit();
+    }
+
+    internal void StartStandaloneLaunchpad()
+    {
+        ThemeManager.AnimationsEnabled = !Config.Current.General.DisableAnimations;
+        ThemeManager.Initialize(Config.Current.General.Theme);
+        Catalog.Start();
+
+        Task<bool>? pendingLaunch = null;
+        _launchpad = new LaunchpadWindow(Catalog, Icons, () => Config.Current.Launchpad,
+            () => Config.Current.Recent.AppIds, app =>
+            {
+                RecordRecent(app.Id);
+                pendingLaunch = Launcher.LaunchAsync(app);
+            });
+        bool exiting = false;
+        async void QuitAfterLaunch()
+        {
+            if (exiting) return;
+            exiting = true;
+            try
+            {
+                if (pendingLaunch != null) await pendingLaunch;
+            }
+            finally { _ = _ui.BeginInvoke(new Action(Quit)); }
+        }
+        _launchpad.Hidden += QuitAfterLaunch;
+        _launchpad.Closed += (_, _) => QuitAfterLaunch();
+        _launchpad.Open();
+    }
 
     /// <summary>
     /// A hidden full-screen Launchpad keeps its render surfaces and ~200 tiles alive (≈100 MB).
@@ -60,7 +126,8 @@ public sealed partial class ShellHost
         if (_controlCenter == null)
         {
             _controlCenter = new ControlCenterWindow(Status.Audio, OpenUri, ToggleTheme);
-            _controlCenter.Dismissed += () => { _controlCenterClosedAt = DateTime.UtcNow; Status.Poll(); };
+            if (IsPanelOnly) ClosePanelWhenDismissed(_controlCenter);
+            else _controlCenter.Dismissed += () => { _controlCenterClosedAt = DateTime.UtcNow; Status.Poll(); };
         }
         // A click on the menu-bar button that just closed the popover should not reopen it.
         if (_controlCenter.IsVisible) { _controlCenter.Dismiss(); return; }
@@ -70,7 +137,11 @@ public sealed partial class ShellHost
 
     private void ShowCalendar(POINT anchor)
     {
-        _calendar ??= new CalendarPopup(() => OpenUri("ms-settings:dateandtime"));
+        if (_calendar == null)
+        {
+            _calendar = new CalendarPopup(() => OpenUri("ms-settings:dateandtime"));
+            if (IsPanelOnly) ClosePanelWhenDismissed(_calendar);
+        }
         if (_calendar.IsVisible) { _calendar.Dismiss(); return; }
         _calendar.ShowAt(new POINT(anchor.X, anchor.Y + 4), alignRight: true);
     }

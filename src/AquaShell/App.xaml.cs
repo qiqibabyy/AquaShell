@@ -13,6 +13,7 @@ public partial class App : Application
 
     private Mutex? _mutex;
     private bool _ownsMutex;
+    private bool _managesDesktop;
     private EventWaitHandle? _activateEvent;
     private EventWaitHandle? _quitEvent;
     private ShellHost? _host;
@@ -22,6 +23,21 @@ public partial class App : Application
     {
         base.OnStartup(e);
         var args = e.Args.Select(a => a.ToLowerInvariant()).ToArray();
+
+        if (args.Length == 2 && args[0] == "--export-native-dock-icons")
+        {
+            try
+            {
+                NativeDockAssets.Export(e.Args[1]);
+                Shutdown(0);
+            }
+            catch (Exception ex)
+            {
+                Log.Error("Native Dock icon export failed", ex);
+                Shutdown(1);
+            }
+            return;
+        }
 
         // Recovery mode (used by AquaShell-Recover.bat, PRD E-AC2): restore and exit, no UI.
         if (args.Contains("--recover"))
@@ -42,6 +58,11 @@ public partial class App : Application
             return;
         }
         if (args.Contains("--quit")) { Shutdown(0); return; }
+        bool launchpadOnly = args.Contains("--native-launchpad");
+        bool settingsOnly = args.Contains("--native-settings");
+        bool controlOnly = args.Contains("--native-control-center");
+        bool calendarOnly = args.Contains("--native-calendar");
+        _managesDesktop = !launchpadOnly && !settingsOnly && !controlOnly && !calendarOnly;
         _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ActivateEventName);
         _quitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, QuitEventName);
         var waitThread = new Thread(() =>
@@ -60,7 +81,7 @@ public partial class App : Application
         AppDomain.CurrentDomain.UnhandledException += (_, ex) =>
         {
             Log.Error("Fatal unhandled exception", ex.ExceptionObject as Exception);
-            EmergencyRestore();
+            if (_managesDesktop) EmergencyRestore();
         };
         TaskScheduler.UnobservedTaskException += (_, ex) =>
         {
@@ -71,7 +92,7 @@ public partial class App : Application
         {
             // Logoff / shutdown (WM_QUERYENDSESSION): put the desktop back first (PRD 2.3).
             Log.Info("Session ending");
-            EmergencyRestore();
+            if (_managesDesktop) EmergencyRestore();
         };
 
         if (Environment.GetEnvironmentVariable("AQUASHELL_SOFTWARE_RENDER") == "1")
@@ -80,15 +101,21 @@ public partial class App : Application
         Log.Info($"AquaShell {typeof(App).Assembly.GetName().Version} starting, args: {string.Join(' ', e.Args)}");
         try
         {
-            _host = new ShellHost(this, isAutostart: args.Contains("--autostart"));
-            _host.Start();
-            if (args.Contains("--selftest")) SelfTest.Run(_host);
+            _host = new ShellHost(this, isAutostart: args.Contains("--autostart"), panelOnly: !_managesDesktop);
+            if (launchpadOnly) _host.StartStandaloneLaunchpad();
+            else if (settingsOnly) _host.StartStandaloneSettings();
+            else if (controlOnly || calendarOnly) _host.StartStandaloneStatusPanel(calendarOnly);
+            else
+            {
+                _host.Start();
+                if (args.Contains("--selftest")) SelfTest.Run(_host);
+            }
         }
         catch (Exception ex)
         {
             Log.Error("Startup failed", ex);
-            EmergencyRestore();
-            MessageBox.Show($"AquaShell 启动失败：{ex.Message}\n\n任务栏已恢复。日志位于 {Paths.LogDir}", "AquaShell", MessageBoxButton.OK, MessageBoxImage.Error);
+            if (_managesDesktop) EmergencyRestore();
+            MessageBox.Show($"AquaShell 启动失败：{ex.Message}\n\n日志位于 {Paths.LogDir}", "AquaShell", MessageBoxButton.OK, MessageBoxImage.Error);
             Shutdown(1);
         }
     }
@@ -114,7 +141,7 @@ public partial class App : Application
         {
             try { _host.Dispose(); }
             catch (Exception ex) { Log.Error("Shutdown cleanup failed", ex); }
-            EmergencyRestore();
+            if (_managesDesktop) EmergencyRestore();
             Log.Info("AquaShell exited");
         }
         _activateEvent?.Dispose();

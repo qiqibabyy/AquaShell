@@ -60,6 +60,7 @@ public sealed partial class ShellHost
         var cfg = Config.Current;
         ThemeManager.AnimationsEnabled = !cfg.General.DisableAnimations;
         ThemeManager.Apply(cfg.General.Theme);
+        if (IsPanelOnly) return;
 
         bool hidingNow = _taskbar.IsActive || TaskbarController.HasPendingRestore;
         if (cfg.General.HideSystemTaskbar != hidingNow)
@@ -88,7 +89,11 @@ public sealed partial class ShellHost
 
     public void RebuildFileIndex() => ThreadPool.QueueUserWorkItem(_ => Files.Rebuild());
 
-    public void OnSecondInstance() => OpenSettings("general");
+    public void OnSecondInstance()
+    {
+        if (!IsPanelOnly || _settings != null) OpenSettings("general");
+        else if (_launchpad?.IsOpen == true) WindowEffects.ForceActivate(_launchpad);
+    }
 
     public void OpenSettings(string page = "general")
     {
@@ -165,6 +170,7 @@ public sealed partial class ShellHost
         Icons.Dispose();
         try { _menuBar?.Close(); } catch { /* ignore */ }
         try { _dock?.Close(); } catch { /* ignore */ }
+        if (IsPanelOnly) return;
         AppBar.RemoveAll();
 
         if (Config.Current.General.RestoreTaskbarOnExit || _forceRestoreOnExit)

@@ -1,0 +1,66 @@
+#ifndef AQUASHELL_UI_DOCK_VIEW_H
+#define AQUASHELL_UI_DOCK_VIEW_H
+
+#include "../native/win32_common.h"
+#include "../apps/window_scan.h"
+#include "../core/config.h"
+
+enum { AS_DOCK_HIT_TRAY = 1000 };
+
+typedef enum {
+    AS_DOCK_ACTION_NONE = 0,
+    AS_DOCK_ACTION_CLICK,
+    AS_DOCK_ACTION_REORDER,
+    AS_DOCK_ACTION_UNPIN
+} AsDockMouseActionKind;
+
+typedef struct {
+    AsDockMouseActionKind kind;
+    int clicked_index;
+    wchar_t unpin_id[260];
+    wchar_t reordered_ids[AS_MAX_PINNED_APPS][260];
+    int reordered_count;
+} AsDockMouseResult;
+
+BOOL as_dock_view_init(HWND hwnd, const AsDockItem *items, int count);
+void as_dock_view_configure(int icon_size, BOOL mag_enabled, double mag_max_scale, int mag_range,
+    BOOL show_dots, BOOL auto_hide);
+void as_dock_view_set_items(const AsDockItem *items, int count);
+void as_dock_view_layout(HWND window, const RECT *work, UINT dpi, BOOL dark, BOOL animations);
+void as_dock_view_refresh_indicators(const AsDockItem *items, int count);
+
+/* Pointer, drag-reorder, drag-out-to-remove, and file drop helpers (PRD A5, A8) */
+void as_dock_view_lbutton_down(HWND window, int x, int y);
+void as_dock_view_move(HWND window, int x, int y);
+void as_dock_view_lbutton_up(HWND window, int x, int y, AsDockMouseResult *out_result);
+void as_dock_view_cancel_drag(HWND window);
+void as_dock_view_leave(HWND window);
+BOOL as_dock_view_is_dragging(void);
+BOOL as_dock_view_is_hovering(void);
+int  as_dock_view_pin_index_at(int client_x);
+
+/* Launch bounce & failure shake animations (PRD A6) */
+void as_dock_view_start_bounce(const wchar_t *key);
+void as_dock_view_stop_bounce(const wchar_t *key);
+void as_dock_view_shake(const wchar_t *key);
+BOOL as_dock_view_is_bouncing(void);
+BOOL as_dock_view_is_key_bouncing(const wchar_t *key);
+
+/* Auto-hide & context menu cooperation (PRD A7, A9) */
+void as_dock_view_set_menu_open(BOOL open);
+void as_dock_view_set_hidden(BOOL hidden);
+void as_dock_view_reveal(void);
+BOOL as_dock_view_is_hidden(void);
+BOOL as_dock_view_can_autohide(void);
+BOOL as_dock_view_item_menu_anchor(HWND window, int item_index, POINT *out_screen_pt);
+
+/* Compositor-clock animation tick & hit-testing */
+BOOL as_dock_view_step(double dt_sec);
+BOOL as_dock_view_is_animating(void);
+int  as_dock_view_hit(int x, int y);
+BOOL as_dock_view_nchit(int client_x, int client_y);
+void as_dock_view_set_topmost(BOOL topmost, BOOL hide_when_not_topmost);
+BOOL as_dock_view_selftest(HWND window, const RECT *work);
+void as_dock_view_shutdown(void);
+
+#endif

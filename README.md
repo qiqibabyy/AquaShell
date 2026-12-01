@@ -1,65 +1,87 @@
 # AquaShell
 
-AquaShell 为 Windows 11 提供 macOS 风格的桌面交互，包括 Dock、菜单栏、启动台、Spotlight、控制中心和设置。工程采用 C#、WPF 和 .NET 8，日常使用普通用户权限。
+AquaShell 为 Windows 11 提供接近 macOS 的桌面交互，包括底部 Dock、顶部菜单栏、Launchpad、Spotlight、控制中心和设置。日常运行仅需普通用户权限（`asInvoker`），支持每显示器 DPI（`PerMonitorV2`）与全屏游戏自动避让。
 
-## 开始使用
+> **架构主线说明**：工程主线已切换至 **Zig + C17 / Win32 + Direct2D / DirectWrite / DirectComposition / WIC 原生壳层**（见 [PRD-native.md](PRD-native.md)），编译产物为无 `.NET` 与无 `GDI+` 常驻依赖的 `zig-out\bin\AquaShell.exe`（约 597.5 KB）。原有的 C# / WPF 实现（`src\AquaShell\`）仅保留作为功能参考；全部面板（控制中心、月历、启动台、Spotlight、设置与关于页）均为原生实现，运行时不再调用 `panels\AquaShell.exe`。
 
-1. 在 Windows 11 x64 上，打开 `dist\AquaShell\AquaShell.exe`。也可解压独立版 ZIP 后运行。独立版自带 .NET 运行时。
-2. 首次启动按向导选择是否登录 Windows 时运行。之后可在 AquaShell 菜单的「设置 → 常规」里修改。
-3. `Alt+Space` 打开 Spotlight，`Ctrl+Alt+L` 打开启动台，`Esc` 关闭相应浮层。快捷键若被占用，应用会提示 Spotlight 采用的备用组合。
-4. Dock 右键可固定或移除应用、切换窗口、打开 Dock 设置。Spotlight 支持应用名称、拼音、文件名和算式，例如 `jsb` 与 `12*8+3`。
+## 壳层互斥策略（重要）
 
-发布目录提供约 64 MiB 的独立版 ZIP 和约 6.4 MiB 的轻量版 ZIP。轻量版需要安装 Windows x64 的 .NET 8 Desktop Runtime。[微软下载页](https://dotnet.microsoft.com/en-us/download/dotnet/8.0)
+**同一时刻只允许一个 AquaShell 壳层管理 Windows 任务栏与桌面工作区：**
+
+- **原生主线**（`zig-out\bin\AquaShell.exe`）使用互斥体 `Local\AquaShell`（退出事件 `Local\AquaShell.Native.Quit`，二次激活事件 `Local\AquaShell.Native.Activate`）。
+- **不可与旧版 WPF 壳层（`dist\AquaShell\AquaShell.exe`）或旧预览版（`dist\AquaShell-NativePreview\AquaShell-NativePreview.exe`）同时运行。** 原生主线启动时会主动检测 `Local\AquaShell.SingleInstance`、`Local\AquaShell.Quit` 与 `Local\AquaShell.NativePreview`；若发现其他壳层正在运行，将提示并拒绝重复接管桌面。
+- 已运行原生主线时再次启动 `AquaShell.exe`，会唤醒已有实例打开设置面板并立即退出新进程。
+
+## 原生主线构建与运行（Zig 0.15+）
+
+前置条件：Windows 10/11 x64 与 **Zig 0.15.2+**（无需安装 `.NET SDK` 或额外 VC++ 运行库即可编译运行原生核心）。
+
+```powershell
+# 构建原生主线（默认 ReleaseSafe，自动复制 assets/ 与 AquaShell-Recover.bat 到 zig-out/bin/）
+zig build
+
+# 切换优化级别（例如 ReleaseFast）
+zig build -Doptimize=ReleaseFast
+
+# 启动原生核心
+zig build run
+
+# 运行无 UI 单元测试（CLI、DPI、配置与防抖、脱敏、应用去重过滤、命令解析、Cloaked 虚拟桌面规则、PE 友好名）
+zig build test --summary all
+
+# 运行 D2D/DComp 渲染、DPI 命中、全屏避让、配置恢复、WIC 图标缓存、24 项 Dock 布局与 1000 次泄漏压测
+zig build selftest
+```
+
+常用命令行参数（针对 `zig-out\bin\AquaShell.exe`）：
+
+- `--quit`：通知运行中的原生实例恢复系统任务栏并干净退出。
+- `--recover`（可选搭配 `--restart-explorer`）：无 UI 紧急恢复系统任务栏原始状态并广播刷新桌面工作区。
+- `--watchdog <pid>`：超轻量崩溃看门狗子进程（约 1.2 MB 专用工作集），在主进程被强制杀死或异常退出时自动还原系统任务栏。
+- `--selftest`：在隔离模式下校验窗口样式、D2D/DComp 渲染、100%/150% DPI 命中、对比度、全屏避让、配置原子写/损坏备份/脱敏及 1,000 次窗口创建销毁无泄漏压测。
+- `--autostart`：登录自启静默模式。
+
+## 全屏避让、多显示器、虚拟桌面与性能验证
+
+- **按显示器独立全屏避让**：菜单栏与 Dock 按各自所在显示器独立判定全屏（支持 D3D 独占全屏、无边框全屏游戏、`F11` 浏览器与演示全屏），前台切换或收到 `ABN_FULLSCREENAPP` 时**先取消 `HWND_TOPMOST` 再隐藏并释放 AppBar**，退出全屏 300 ms 稳定后自动恢复。
+- **多显示器与混合 DPI（`PerMonitorV2`）**：菜单栏与 Dock 均支持配置在主屏或跟随鼠标所在屏（含负坐标布局与热拔出自动回退主屏），并在各自屏独立响应 `WM_DPICHANGED` 与 `WM_DISPLAYCHANGE`。
+- **虚拟桌面尽力切换**：Dock 保留其他虚拟桌面窗口并按 Windows 11/10 版本匹配 `IVirtualDesktopManagerInternal` 尝试切换桌面，右键菜单清晰标注「其他桌面」，不支持的系统版本自动降级不崩溃。
+- **性能与 8 小时稳定性压测**：
+
+```powershell
+# 启动耗时、空载内存、5 面板回落与 60s 空载 CPU 测试
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Measure-Performance.ps1 -IdleSeconds 60 -KeepRunning
+
+# 8 小时连续运行稳定性（CSV 写入 %LOCALAPPDATA%\AquaShell\logs\）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Measure-Performance.ps1 -SoakMinutes 480 -KeepRunning
+```
 
 ## 退出、移除与恢复
 
-在左上角 AquaShell 菜单选择「退出 AquaShell」。默认会恢复系统任务栏和最大化窗口工作区。移除应用前，在「设置 → 常规」关闭登录启动、保持「退出时恢复任务栏」开启，然后退出并删除解压目录。
+在左上角 AquaShell 菜单或 Dock 右键菜单选择「退出 AquaShell」，或运行：
 
-如果 AquaShell 异常关闭且任务栏仍处于自动隐藏，先运行同目录的 `AquaShell-Recover.bat`。也可以在 PowerShell 中运行 `Start-Process .\AquaShell.exe -ArgumentList '--recover' -Wait`。如果工作区仍异常，恢复脚本支持 `explorer` 参数，执行时会重启 Windows 资源管理器。
+```powershell
+Start-Process .\zig-out\bin\AquaShell.exe -ArgumentList '--quit' -Wait
+```
+
+如果进程被强制结束且系统任务栏仍处于自动隐藏，运行同目录的 `AquaShell-Recover.bat`（或加 `explorer` 参数顺带重启资源管理器），也可执行：
+
+```powershell
+Start-Process .\zig-out\bin\AquaShell.exe -ArgumentList '--recover' -Wait
+```
 
 | 数据 | 位置 |
 | --- | --- |
-| 配置 | `%APPDATA%\AquaShell\config.json` |
-| 日志 | `%LOCALAPPDATA%\AquaShell\logs\` |
+| 配置 | `%APPDATA%\AquaShell\config.json`（原子写入、损坏自动备份为 `config.corrupt.<timestamp>.json`、外部修改热重载） |
+| 日志 | `%LOCALAPPDATA%\AquaShell\logs\aquashell-YYYYMMDD.log`（按日滚动、保留 7 天、自动脱敏用户目录） |
 | 图标缓存 | `%LOCALAPPDATA%\AquaShell\icon-cache\` |
+| 任务栏恢复日志 | `%LOCALAPPDATA%\AquaShell\taskbar-state.json`（已与参考实现统一，兼容迁移旧版 `native-taskbar.state`） |
 
-## 构建与测试
+## 历史参考构建（WPF 参考实现与旧预览脚本）
 
-用 .NET 8 SDK 在仓库根目录运行以下 PowerShell 命令。
-
-```powershell
-dotnet test .\AquaShell.sln -c Release
-
-$project = '.\src\AquaShell\AquaShell.csproj'
-dotnet publish $project -c Release -r win-x64 --self-contained true `
-  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
-  -p:EnableCompressionInSingleFile=true -p:DebugType=None -o .\dist\AquaShell
-
-dotnet publish $project -c Release -r win-x64 --self-contained false `
-  -p:PublishSingleFile=true -p:DebugType=None -o .\dist\AquaShell-Framework
-```
-
-在已退出 AquaShell 的交互式 Windows 桌面上，可以运行下列命令执行界面自测。测试依次打开各窗口，采集 60 秒空闲数据，退出时恢复任务栏。日志与截图存放在临时测试目录。
-
-```powershell
-$env:AQUASHELL_DATA_DIR = Join-Path $env:TEMP ('AquaShell-check-' + [guid]::NewGuid().ToString('N'))
-try {
-    $run = Start-Process .\dist\AquaShell\AquaShell.exe -ArgumentList '--autostart','--selftest' -Wait -PassThru
-    Get-Content "$env:AQUASHELL_DATA_DIR\local\logs\aquashell-*.log" -Tail 20
-    "自测退出码 $($run.ExitCode)"
-} finally {
-    Remove-Item Env:AQUASHELL_DATA_DIR
-}
-```
-
-单元测试覆盖配置恢复、快捷键、Dock 固定顺序、计算器、拼音及文件索引。验收项见 [PRD.md](PRD.md)。
-
-## 本机验证范围
-
-2026-11-30 在 Windows 11 x64 上复测了发布版。Dock 右键可打开菜单，设置的六项导航可见。第二次启动会打开已有实例的设置，并保留运行中的任务栏和工作区设置。正常退出和模拟异常结束后的恢复命令均可还原任务栏及工作区。
-
-发布形式为 ZIP 便携包，MSI / NSIS 安装器仍待制作。ARM64、异 DPI 双屏及 8 小时稳定性仍待验收。短时空闲 CPU 达到 PRD 目标，打开各界面后测得的工作集仍高于 200 MB。
+- `src\AquaShell\`（.NET 8 / WPF）仅作行为对照参考：`dotnet test .\AquaShell.sln -c Release`。
+- 过渡期预览脚本 `scripts\Build-NativePreview.ps1` 仍保留可用（`-NativeOnly` 仅重编预览 EXE），但主线开发请统一使用根目录 `zig build`。
 
 ## 许可
 
-源码采用 [MIT 许可](LICENSE)，第三方声明见 `licenses/`。AquaShell 与 Apple Inc. 无从属或合作关系。macOS、Mac 和 Apple 是 Apple Inc. 的商标。Logo 及内置图标为项目资源，界面使用 Windows 提供的字体。
+源码采用 [MIT 许可](LICENSE)，第三方声明见 `licenses/`。AquaShell 是独立开源项目，与 Apple Inc. 没有任何从属或合作关系。macOS、Mac 和 Apple 是 Apple Inc. 的商标。本应用不包含 Apple 的专有字体、图标或系统组件。

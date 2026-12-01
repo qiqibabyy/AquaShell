@@ -23,7 +23,7 @@ public static class SelfTest
             LogMemory("before tour");
 
             var only = Environment.GetEnvironmentVariable("AQUASHELL_SELFTEST_ONLY") ?? "";
-            if (only == "launchpad") goto Launchpad;
+            if (only is "launchpad" or "launchpad-paging") goto Launchpad;
             if (only == "none") goto Idle;
             host.ToggleSpotlight();
             await Task.Delay(400);
@@ -38,6 +38,12 @@ public static class SelfTest
         Launchpad:
             host.ToggleLaunchpad();
             await Task.Delay(1500);
+            if (only == "launchpad-paging")
+            {
+                await host.SelfTestLaunchpadPaging();
+                Log.Info("SELFTEST Launchpad page loading, navigation and search passed");
+                return;
+            }
             Shot(dir, "04-launchpad");
             host.ToggleLaunchpad();
             await Task.Delay(500);

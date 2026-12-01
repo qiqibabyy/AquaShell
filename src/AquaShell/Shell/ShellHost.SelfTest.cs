@@ -9,6 +9,9 @@ public sealed partial class ShellHost
 {
     internal void SelfTestSpotlightQuery(string q) => _spotlight?.SetQuery(q);
 
+    internal Task SelfTestLaunchpadPaging() => _launchpad?.VerifyPagingForSelfTest()
+        ?? throw new InvalidOperationException("Launchpad was not open for the paging test.");
+
     internal void SelfTestControlCenter()
     {
         var m = Monitors.Primary();

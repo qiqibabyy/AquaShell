@@ -1,0 +1,2690 @@
+#include "../native/win32_common.h"
+#include "render.h"
+
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <dxgi1_3.h>
+#include <dxgi1_6.h>
+#include <d2d1_1.h>
+#include <d2d1helper.h>
+#include <dwrite.h>
+#include <dcomp.h>
+#include <dwmapi.h>
+#include <wincodec.h>
+#include <shobjidl.h>
+#include <shellapi.h>
+#include <uxtheme.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
+#ifndef DWMWA_COLOR_NONE
+#define DWMWA_COLOR_NONE 0xFFFFFFFEu
+#endif
+
+typedef DWORD (WINAPI *PFN_DCompositionWaitForCompositorClock)(UINT count, const HANDLE *handles, DWORD timeoutInMs);
+
+typedef struct {
+    int AccentState;
+    int AccentFlags;
+    DWORD GradientColor;
+    int AnimationId;
+} WinAccentPolicy;
+
+typedef struct {
+    int Attribute;
+    PVOID Data;
+    SIZE_T SizeOfData;
+} WinCompAttrData;
+
+typedef BOOL (WINAPI *PFN_SetWindowCompositionAttribute)(HWND hwnd, WinCompAttrData *data);
+
+struct AsBitmap {
+    int width;
+    int height;
+    int stride;
+    uint8_t *pixels; /* 32bpp pre-multiplied BGRA */
+};
+
+struct AsVisual {
+    IDCompositionVisual *visual;
+    IDCompositionScaleTransform *scale_tx;
+    IDCompositionEffectGroup *fx_group;
+    IDCompositionSurface *surface;
+    int surf_w;
+    int surf_h;
+    float x;
+    float y;
+    float scale_x;
+    float scale_y;
+    float opacity;
+    BOOL visible;
+    BOOL attached_to_root;
+    int hit_tag;
+    RECT hit_rect;
+};
+
+enum { AS_MAX_WINDOW_VISUALS = 512 };
+
+struct AsWindow {
+    HWND hwnd;
+    IDCompositionTarget *target;
+    IDCompositionVisual *root;
+    IDCompositionScaleTransform *root_scale_tx;
+    IDCompositionEffectGroup *root_fx;
+    float root_opacity;
+    float root_scale;
+    AsVisual *visuals[AS_MAX_WINDOW_VISUALS];
+    int visual_count;
+    BOOL acrylic_enabled;
+    RECT bounds;
+};
+
+static struct {
+    BOOL initialized;
+    BOOL hardware_gpu;
+    ID3D11Device *d3d_device;
+    ID3D11DeviceContext *d3d_context;
+    IDXGIDevice *dxgi_device;
+    ID2D1Factory1 *d2d_factory;
+    ID2D1Device *d2d_device;
+    ID2D1DeviceContext *d2d_context;
+    IDWriteFactory *dwrite_factory;
+    IWICImagingFactory *wic_factory;
+    IDCompositionDevice *dcomp_device;
+    HMODULE dcomp_module;
+    PFN_DCompositionWaitForCompositorClock wait_clock_fn;
+    PFN_SetWindowCompositionAttribute set_wca_fn;
+    LARGE_INTEGER qpc_freq;
+    int live_windows;
+    int live_visuals;
+    volatile LONG live_bitmaps;
+} g_rc;
+
+template <typename T>
+static inline void safe_release(T *&ptr)
+{
+    if (ptr) {
+        ptr->Release();
+        ptr = nullptr;
+    }
+}
+
+static inline D2D1_COLOR_F to_d2d_color(AsColor c)
+{
+    return D2D1::ColorF(
+        (float)c.r / 255.0f,
+        (float)c.g / 255.0f,
+        (float)c.b / 255.0f,
+        (float)c.a / 255.0f
+    );
+}
+
+static BOOL create_gpu_devices(void)
+{
+    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED;
+    D3D_FEATURE_LEVEL levels[] = {
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0,
+    };
+    D3D_FEATURE_LEVEL chosen = D3D_FEATURE_LEVEL_11_0;
+
+    HRESULT hr = E_FAIL;
+
+    /* On hybrid-GPU laptops (iGPU + dGPU), prefer the power-saving hardware adapter (same as DWM) */
+    IDXGIFactory6 *factory6 = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory6), (void **)&factory6)) && factory6) {
+        for (UINT idx = 0; ; idx++) {
+            IDXGIAdapter1 *adapter = nullptr;
+            if (FAILED(factory6->EnumAdapterByGpuPreference(
+                    idx, DXGI_GPU_PREFERENCE_MINIMUM_POWER, __uuidof(IDXGIAdapter1), (void **)&adapter)) || !adapter) {
+                break;
+            }
+            DXGI_ADAPTER_DESC1 desc = {};
+            if (SUCCEEDED(adapter->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+                hr = D3D11CreateDevice(
+                    adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags,
+                    levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
+                    &g_rc.d3d_device, &chosen, &g_rc.d3d_context);
+                adapter->Release();
+                if (SUCCEEDED(hr)) break;
+            } else {
+                adapter->Release();
+            }
+        }
+        factory6->Release();
+    }
+
+    if (FAILED(hr)) {
+        hr = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+            levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
+            &g_rc.d3d_device, &chosen, &g_rc.d3d_context);
+    }
+    if (SUCCEEDED(hr)) {
+        g_rc.hardware_gpu = TRUE;
+    } else {
+        g_rc.hardware_gpu = FALSE;
+        hr = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags,
+            levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
+            &g_rc.d3d_device, &chosen, &g_rc.d3d_context);
+        if (FAILED(hr)) return FALSE;
+    }
+
+    hr = g_rc.d3d_device->QueryInterface(__uuidof(IDXGIDevice), (void **)&g_rc.dxgi_device);
+    if (FAILED(hr)) return FALSE;
+
+    if (!g_rc.d2d_factory) {
+        D2D1_FACTORY_OPTIONS opts = {};
+        hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1),
+            &opts, (void **)&g_rc.d2d_factory);
+        if (FAILED(hr)) return FALSE;
+    }
+
+    hr = g_rc.d2d_factory->CreateDevice(g_rc.dxgi_device, &g_rc.d2d_device);
+    if (FAILED(hr)) return FALSE;
+
+    hr = g_rc.d2d_device->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &g_rc.d2d_context);
+    if (FAILED(hr)) return FALSE;
+
+    hr = DCompositionCreateDevice(g_rc.dxgi_device, __uuidof(IDCompositionDevice), (void **)&g_rc.dcomp_device);
+    if (FAILED(hr)) return FALSE;
+
+    return TRUE;
+}
+
+extern "C" BOOL as_render_init(void)
+{
+    if (g_rc.initialized) return TRUE;
+
+    QueryPerformanceFrequency(&g_rc.qpc_freq);
+
+    HRESULT hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,
+        __uuidof(IDWriteFactory), (IUnknown **)&g_rc.dwrite_factory);
+    if (FAILED(hr)) {
+        as_render_shutdown();
+        return FALSE;
+    }
+
+    hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+        __uuidof(IWICImagingFactory), (void **)&g_rc.wic_factory);
+    if (FAILED(hr)) {
+        as_render_shutdown();
+        return FALSE;
+    }
+
+    if (!create_gpu_devices()) {
+        as_render_shutdown();
+        return FALSE;
+    }
+
+    g_rc.dcomp_module = LoadLibraryW(L"dcomp.dll");
+    if (g_rc.dcomp_module) {
+        g_rc.wait_clock_fn = reinterpret_cast<PFN_DCompositionWaitForCompositorClock>(
+            reinterpret_cast<void *>(GetProcAddress(g_rc.dcomp_module, "DCompositionWaitForCompositorClock")));
+    }
+
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32) {
+        g_rc.set_wca_fn = reinterpret_cast<PFN_SetWindowCompositionAttribute>(
+            reinterpret_cast<void *>(GetProcAddress(user32, "SetWindowCompositionAttribute")));
+    }
+
+    g_rc.initialized = TRUE;
+    return TRUE;
+}
+
+extern "C" void as_render_shutdown(void)
+{
+    safe_release(g_rc.dcomp_device);
+    safe_release(g_rc.d2d_context);
+    safe_release(g_rc.d2d_device);
+    safe_release(g_rc.d2d_factory);
+    safe_release(g_rc.dxgi_device);
+    safe_release(g_rc.d3d_context);
+    safe_release(g_rc.d3d_device);
+    safe_release(g_rc.dwrite_factory);
+    safe_release(g_rc.wic_factory);
+
+    if (g_rc.dcomp_module) {
+        FreeLibrary(g_rc.dcomp_module);
+        g_rc.dcomp_module = nullptr;
+    }
+    g_rc.wait_clock_fn = nullptr;
+    g_rc.set_wca_fn = nullptr;
+    g_rc.initialized = FALSE;
+}
+
+extern "C" void as_render_trim_memory(void)
+{
+    if (g_rc.dcomp_device) {
+        g_rc.dcomp_device->Commit();
+    }
+    if (g_rc.d2d_device) {
+        g_rc.d2d_device->ClearResources(0);
+    }
+    if (g_rc.d3d_context) {
+        g_rc.d3d_context->ClearState();
+        g_rc.d3d_context->Flush();
+    }
+    if (g_rc.dxgi_device) {
+        IDXGIDevice3 *dxgi3 = nullptr;
+        if (SUCCEEDED(g_rc.dxgi_device->QueryInterface(__uuidof(IDXGIDevice3), (void **)&dxgi3)) && dxgi3) {
+            dxgi3->Trim();
+            dxgi3->Release();
+        }
+    }
+    CoFreeUnusedLibraries();
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+}
+
+extern "C" AsRenderStats as_render_get_stats(void)
+{
+    AsRenderStats s = {};
+    s.live_windows = g_rc.live_windows;
+    s.live_visuals = g_rc.live_visuals;
+    s.live_bitmaps = (int)InterlockedCompareExchange(&g_rc.live_bitmaps, 0, 0);
+    s.initialized = g_rc.initialized;
+    s.using_dcomp_clock = g_rc.wait_clock_fn != nullptr;
+    s.using_hardware_gpu = g_rc.hardware_gpu;
+    return s;
+}
+
+extern "C" double as_render_qpc_seconds(void)
+{
+    LARGE_INTEGER now = {};
+    if (!g_rc.qpc_freq.QuadPart) QueryPerformanceFrequency(&g_rc.qpc_freq);
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart / (double)g_rc.qpc_freq.QuadPart;
+}
+
+extern "C" void as_render_wait_frame(DWORD max_wait_ms)
+{
+    DWORD cap_ms = max_wait_ms ? max_wait_ms : 32;
+    if (g_rc.wait_clock_fn) {
+        DWORD res = g_rc.wait_clock_fn(0, nullptr, cap_ms);
+        if (res == WAIT_OBJECT_0 || res == WAIT_TIMEOUT) {
+            return;
+        }
+    }
+    if (FAILED(DwmFlush())) {
+        Sleep(8);
+    }
+}
+
+/* --- WIC Bitmap Decoding --- */
+
+static AsBitmap *bitmap_from_wic_source_ex(IWICImagingFactory *wic, IWICBitmapSource *source, int target_px)
+{
+    if (!source || !wic) return nullptr;
+
+    UINT src_w = 0, src_h = 0;
+    if (FAILED(source->GetSize(&src_w, &src_h)) || !src_w || !src_h) return nullptr;
+
+    IWICBitmapScaler *scaler = nullptr;
+    IWICBitmapSource *stage = source;
+    stage->AddRef();
+
+    if (target_px > 0 && ((int)src_w != target_px || (int)src_h != target_px)) {
+        const WICBitmapInterpolationMode kHighQualityCubic = static_cast<WICBitmapInterpolationMode>(4);
+        if (SUCCEEDED(wic->CreateBitmapScaler(&scaler)) &&
+            (SUCCEEDED(scaler->Initialize(source, (UINT)target_px, (UINT)target_px, kHighQualityCubic)) ||
+             SUCCEEDED(scaler->Initialize(source, (UINT)target_px, (UINT)target_px, WICBitmapInterpolationModeFant)))) {
+            stage->Release();
+            stage = scaler;
+            src_w = (UINT)target_px;
+            src_h = (UINT)target_px;
+        } else {
+            safe_release(scaler);
+        }
+    }
+
+    IWICFormatConverter *converter = nullptr;
+    if (FAILED(wic->CreateFormatConverter(&converter))) {
+        stage->Release();
+        return nullptr;
+    }
+
+    HRESULT hr = converter->Initialize(
+        stage,
+        GUID_WICPixelFormat32bppPBGRA,
+        WICBitmapDitherTypeNone,
+        nullptr,
+        0.0f,
+        WICBitmapPaletteTypeMedianCut);
+    stage->Release();
+    if (FAILED(hr)) {
+        converter->Release();
+        return nullptr;
+    }
+
+    int stride = (int)src_w * 4;
+    size_t byte_len = (size_t)stride * (size_t)src_h;
+    uint8_t *pixels = (uint8_t *)malloc(byte_len);
+    if (!pixels) {
+        converter->Release();
+        return nullptr;
+    }
+
+    hr = converter->CopyPixels(nullptr, (UINT)stride, (UINT)byte_len, pixels);
+    converter->Release();
+    if (FAILED(hr)) {
+        free(pixels);
+        return nullptr;
+    }
+
+    AsBitmap *bmp = (AsBitmap *)calloc(1, sizeof(AsBitmap));
+    if (!bmp) {
+        free(pixels);
+        return nullptr;
+    }
+    bmp->width = (int)src_w;
+    bmp->height = (int)src_h;
+    bmp->stride = stride;
+    bmp->pixels = pixels;
+    InterlockedIncrement(&g_rc.live_bitmaps);
+    return bmp;
+}
+
+static AsBitmap *bitmap_load_file_with_wic(IWICImagingFactory *wic, const wchar_t *path)
+{
+    if (!path || !path[0] || !wic) return nullptr;
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return nullptr;
+
+    IWICBitmapDecoder *decoder = nullptr;
+    HRESULT hr = wic->CreateDecoderFromFilename(
+        path, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder);
+    if (FAILED(hr)) return nullptr;
+
+    IWICBitmapFrameDecode *frame = nullptr;
+    hr = decoder->GetFrame(0, &frame);
+    decoder->Release();
+    if (FAILED(hr)) return nullptr;
+
+    AsBitmap *bmp = bitmap_from_wic_source_ex(wic, frame, 0);
+    frame->Release();
+    return bmp;
+}
+
+static AsBitmap *bitmap_load_shell_with_wic(IWICImagingFactory *wic, const wchar_t *shell_or_exe,
+    const wchar_t *fallback_icon_file, int icon_index, int target_px)
+{
+    if (!wic) return nullptr;
+    int desired = target_px > 0 ? target_px : 256;
+
+    if (shell_or_exe && shell_or_exe[0]) {
+        wchar_t expanded[AS_PATH_CAP];
+        DWORD len = ExpandEnvironmentStringsW(shell_or_exe, expanded, ARRAYSIZE(expanded));
+        const wchar_t *parse_name = (len && len < ARRAYSIZE(expanded)) ? expanded : shell_or_exe;
+
+        IShellItemImageFactory *img_factory = nullptr;
+        if (SUCCEEDED(SHCreateItemFromParsingName(parse_name, nullptr,
+                __uuidof(IShellItemImageFactory), (void **)&img_factory)) && img_factory) {
+            SIZE sz = { desired, desired };
+            HBITMAP hbmp = nullptr;
+            HRESULT hr = img_factory->GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hbmp);
+            img_factory->Release();
+            if (SUCCEEDED(hr) && hbmp) {
+                IWICBitmap *wic_bmp = nullptr;
+                AsBitmap *result = nullptr;
+                if (SUCCEEDED(wic->CreateBitmapFromHBITMAP(
+                        hbmp, nullptr, WICBitmapUseAlpha, &wic_bmp)) && wic_bmp) {
+                    result = bitmap_from_wic_source_ex(wic, wic_bmp, desired);
+                    wic_bmp->Release();
+                }
+                if (result && result->pixels) {
+                    /* Legacy GDI 32bpp icons without alpha have A=0 everywhere; retry ignoring alpha */
+                    BOOL any_alpha = FALSE;
+                    int total_px = result->width * result->height;
+                    for (int i = 0; i < total_px; i++) {
+                        if (result->pixels[i * 4 + 3] != 0) {
+                            any_alpha = TRUE;
+                            break;
+                        }
+                    }
+                    if (!any_alpha) {
+                        as_bitmap_destroy(result);
+                        result = nullptr;
+                        IWICBitmap *opaque_bmp = nullptr;
+                        if (SUCCEEDED(wic->CreateBitmapFromHBITMAP(
+                                hbmp, nullptr, WICBitmapIgnoreAlpha, &opaque_bmp)) && opaque_bmp) {
+                            result = bitmap_from_wic_source_ex(wic, opaque_bmp, desired);
+                            opaque_bmp->Release();
+                        }
+                    }
+                }
+                DeleteObject(hbmp);
+                if (result) return result;
+            }
+        }
+    }
+
+    HICON icon = nullptr;
+    if (fallback_icon_file && fallback_icon_file[0]) {
+        wchar_t expanded[AS_PATH_CAP];
+        DWORD len = ExpandEnvironmentStringsW(fallback_icon_file, expanded, ARRAYSIZE(expanded));
+        if (len && len < ARRAYSIZE(expanded)) {
+            ExtractIconExW(expanded, icon_index, &icon, nullptr, 1);
+        }
+    }
+    HICON effective = icon ? icon : LoadIconW(nullptr, IDI_APPLICATION);
+    AsBitmap *result = nullptr;
+    if (effective) {
+        IWICBitmap *wic_bmp = nullptr;
+        if (SUCCEEDED(wic->CreateBitmapFromHICON(effective, &wic_bmp)) && wic_bmp) {
+            result = bitmap_from_wic_source_ex(wic, wic_bmp, 0);
+            wic_bmp->Release();
+        }
+    }
+    if (icon) DestroyIcon(icon);
+    return result;
+}
+
+static BOOL bitmap_save_png_with_wic(IWICImagingFactory *wic, const AsBitmap *bmp, const wchar_t *path)
+{
+    if (!bmp || !bmp->pixels || bmp->width <= 0 || bmp->height <= 0 || !path || !path[0] || !wic) {
+        return FALSE;
+    }
+
+    wchar_t tmp[AS_PATH_CAP];
+    int tn = swprintf(tmp, ARRAYSIZE(tmp), L"%ls.%lu.tmp", path, (unsigned long)GetCurrentThreadId());
+    if (tn <= 0 || (size_t)tn >= ARRAYSIZE(tmp)) return FALSE;
+
+    IWICStream *stream = nullptr;
+    if (FAILED(wic->CreateStream(&stream)) || !stream) return FALSE;
+    if (FAILED(stream->InitializeFromFilename(tmp, GENERIC_WRITE))) {
+        stream->Release();
+        return FALSE;
+    }
+
+    IWICBitmapEncoder *encoder = nullptr;
+    if (FAILED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) || !encoder) {
+        stream->Release();
+        DeleteFileW(tmp);
+        return FALSE;
+    }
+
+    BOOL ok = FALSE;
+    IWICBitmapFrameEncode *frame = nullptr;
+    if (SUCCEEDED(encoder->Initialize(stream, WICBitmapEncoderNoCache)) &&
+        SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) && frame &&
+        SUCCEEDED(frame->Initialize(nullptr)) &&
+        SUCCEEDED(frame->SetSize((UINT)bmp->width, (UINT)bmp->height))) {
+        WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppPBGRA;
+        if (SUCCEEDED(frame->SetPixelFormat(&fmt))) {
+            UINT buf_size = (UINT)(bmp->stride * bmp->height);
+            if (SUCCEEDED(frame->WritePixels((UINT)bmp->height, (UINT)bmp->stride, buf_size, bmp->pixels)) &&
+                SUCCEEDED(frame->Commit()) &&
+                SUCCEEDED(encoder->Commit())) {
+                ok = TRUE;
+            }
+        }
+    }
+
+    safe_release(frame);
+    safe_release(encoder);
+    safe_release(stream);
+
+    if (!ok) {
+        DeleteFileW(tmp);
+        return FALSE;
+    }
+    if (!MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+extern "C" AsBitmap *as_bitmap_load_file(const wchar_t *path)
+{
+    return bitmap_load_file_with_wic(g_rc.wic_factory, path);
+}
+
+extern "C" AsBitmap *as_bitmap_load_shell(const wchar_t *shell_or_exe,
+    const wchar_t *fallback_icon_file, int icon_index, int target_px)
+{
+    return bitmap_load_shell_with_wic(g_rc.wic_factory, shell_or_exe, fallback_icon_file, icon_index, target_px);
+}
+
+extern "C" AsBitmap *as_bitmap_from_hicon(HICON icon, int target_px)
+{
+    if (!icon || !g_rc.wic_factory) return nullptr;
+    IWICBitmap *wic_bmp = nullptr;
+    AsBitmap *result = nullptr;
+    if (SUCCEEDED(g_rc.wic_factory->CreateBitmapFromHICON(icon, &wic_bmp)) && wic_bmp) {
+        result = bitmap_from_wic_source_ex(g_rc.wic_factory, wic_bmp, target_px);
+        wic_bmp->Release();
+    }
+    return result;
+}
+
+extern "C" BOOL as_bitmap_save_png_file(const AsBitmap *bmp, const wchar_t *path)
+{
+    return bitmap_save_png_with_wic(g_rc.wic_factory, bmp, path);
+}
+
+extern "C" AsBitmap *as_bitmap_load_file_sta(const wchar_t *path)
+{
+    IWICImagingFactory *wic = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+            __uuidof(IWICImagingFactory), (void **)&wic)) || !wic) {
+        return nullptr;
+    }
+    AsBitmap *bmp = bitmap_load_file_with_wic(wic, path);
+    wic->Release();
+    return bmp;
+}
+
+extern "C" AsBitmap *as_bitmap_load_shell_sta(const wchar_t *shell_or_exe,
+    const wchar_t *fallback_icon_file, int icon_index, int target_px)
+{
+    IWICImagingFactory *wic = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+            __uuidof(IWICImagingFactory), (void **)&wic)) || !wic) {
+        return nullptr;
+    }
+    AsBitmap *bmp = bitmap_load_shell_with_wic(wic, shell_or_exe, fallback_icon_file, icon_index, target_px);
+    wic->Release();
+    return bmp;
+}
+
+extern "C" BOOL as_bitmap_save_png_file_sta(const AsBitmap *bmp, const wchar_t *path)
+{
+    IWICImagingFactory *wic = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+            __uuidof(IWICImagingFactory), (void **)&wic)) || !wic) {
+        return FALSE;
+    }
+    BOOL ok = bitmap_save_png_with_wic(wic, bmp, path);
+    wic->Release();
+    return ok;
+}
+
+extern "C" void as_bitmap_destroy(AsBitmap *bmp)
+{
+    if (!bmp) return;
+    if (bmp->pixels) free(bmp->pixels);
+    free(bmp);
+    InterlockedDecrement(&g_rc.live_bitmaps);
+}
+
+extern "C" SIZE as_bitmap_size(const AsBitmap *bmp)
+{
+    if (!bmp) return SIZE{0, 0};
+    return SIZE{bmp->width, bmp->height};
+}
+
+/* --- DirectComposition Window Target --- */
+
+extern "C" AsWindow *as_window_attach(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd) || !g_rc.dcomp_device) return nullptr;
+
+    AsWindow *win = (AsWindow *)calloc(1, sizeof(AsWindow));
+    if (!win) return nullptr;
+    win->hwnd = hwnd;
+    win->root_opacity = 1.0f;
+    win->root_scale = 1.0f;
+
+    if (FAILED(g_rc.dcomp_device->CreateTargetForHwnd(hwnd, TRUE, &win->target)) ||
+        FAILED(g_rc.dcomp_device->CreateVisual(&win->root)) ||
+        FAILED(win->target->SetRoot(win->root))) {
+        safe_release(win->root);
+        safe_release(win->target);
+        free(win);
+        return nullptr;
+    }
+
+    /* Allow per-pixel alpha composition cleanly across Win10/11 */
+    MARGINS margins = { -1, -1, -1, -1 };
+    DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+    g_rc.live_windows++;
+    return win;
+}
+
+extern "C" void as_window_destroy(AsWindow *win)
+{
+    if (!win) return;
+    while (win->visual_count > 0) {
+        as_visual_destroy(win, win->visuals[win->visual_count - 1]);
+    }
+    if (win->target) {
+        win->target->SetRoot(nullptr);
+    }
+    if (win->root) {
+        win->root->SetTransform((IDCompositionTransform *)nullptr);
+        win->root->SetEffect(nullptr);
+        win->root->RemoveAllVisuals();
+    }
+    safe_release(win->root_scale_tx);
+    safe_release(win->root_fx);
+    safe_release(win->root);
+    safe_release(win->target);
+    if (g_rc.dcomp_device) {
+        g_rc.dcomp_device->Commit();
+        g_rc.dcomp_device->WaitForCommitCompletion();
+    }
+    if (g_rc.d3d_context) {
+        g_rc.d3d_context->Flush();
+    }
+    free(win);
+    g_rc.live_windows--;
+}
+
+extern "C" HWND as_window_hwnd(const AsWindow *win)
+{
+    return win ? win->hwnd : nullptr;
+}
+
+extern "C" void as_window_place_physical(AsWindow *win, RECT physical_rc, BOOL topmost)
+{
+    if (!win || !win->hwnd) return;
+    win->bounds = physical_rc;
+    SetWindowPos(
+        win->hwnd,
+        topmost ? HWND_TOPMOST : HWND_NOTOPMOST,
+        physical_rc.left,
+        physical_rc.top,
+        physical_rc.right - physical_rc.left,
+        physical_rc.bottom - physical_rc.top,
+        SWP_NOACTIVATE);
+}
+
+extern "C" void as_window_set_topmost(AsWindow *win, BOOL topmost, BOOL hide_when_not_topmost)
+{
+    if (!win || !win->hwnd) return;
+    UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    if (!topmost && hide_when_not_topmost) flags |= SWP_HIDEWINDOW;
+    SetWindowPos(win->hwnd, topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+}
+
+extern "C" BOOL as_window_set_acrylic(AsWindow *win, AsColor tint, BOOL dark_frame, AsCornerPreference corners)
+{
+    if (!win || !win->hwnd) return FALSE;
+
+    int dark_val = dark_frame ? 1 : 0;
+    DwmSetWindowAttribute(win->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_val, sizeof(dark_val));
+
+    if (corners != AS_CORNER_DEFAULT) {
+        int corner_val = (int)corners;
+        DwmSetWindowAttribute(win->hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner_val, sizeof(corner_val));
+    }
+
+    DWORD border_none = DWMWA_COLOR_NONE;
+    DwmSetWindowAttribute(win->hwnd, DWMWA_BORDER_COLOR, &border_none, sizeof(border_none));
+
+    MARGINS margins = { -1, -1, -1, -1 };
+    DwmExtendFrameIntoClientArea(win->hwnd, &margins);
+
+    BOOL ok = FALSE;
+    if (g_rc.set_wca_fn) {
+        DWORD alpha = tint.a > 0 ? tint.a : 1;
+        WinAccentPolicy accent = {};
+        accent.AccentState = 4; /* ACCENT_ENABLE_ACRYLICBLURBEHIND */
+        accent.AccentFlags = 2;
+        accent.GradientColor = (alpha << 24) | ((DWORD)tint.b << 16) | ((DWORD)tint.g << 8) | (DWORD)tint.r;
+
+        WinCompAttrData data = {};
+        data.Attribute = 19; /* WCA_ACCENT_POLICY */
+        data.Data = &accent;
+        data.SizeOfData = sizeof(accent);
+        ok = g_rc.set_wca_fn(win->hwnd, &data) != FALSE;
+    }
+
+    win->acrylic_enabled = ok;
+    return ok;
+}
+
+extern "C" BOOL as_window_has_acrylic(const AsWindow *win)
+{
+    return win ? win->acrylic_enabled : FALSE;
+}
+
+extern "C" void as_window_set_root_transform(AsWindow *win, float opacity, float scale, float center_x, float center_y)
+{
+    if (!win || !win->root || !g_rc.dcomp_device) return;
+
+    float op = opacity < 0.0f ? 0.0f : (opacity > 1.0f ? 1.0f : opacity);
+    float sc = scale < 0.1f ? 0.1f : (scale > 4.0f ? 4.0f : scale);
+
+    if (fabsf(sc - 1.0f) < 0.0005f) {
+        if (win->root_scale != 1.0f) {
+            win->root->SetTransform((IDCompositionTransform *)nullptr);
+            win->root_scale = 1.0f;
+        }
+    } else {
+        if (!win->root_scale_tx) {
+            g_rc.dcomp_device->CreateScaleTransform(&win->root_scale_tx);
+        }
+        if (win->root_scale_tx) {
+            win->root_scale_tx->SetCenterX(center_x);
+            win->root_scale_tx->SetCenterY(center_y);
+            win->root_scale_tx->SetScaleX(sc);
+            win->root_scale_tx->SetScaleY(sc);
+            win->root->SetTransform(win->root_scale_tx);
+            win->root_scale = sc;
+        }
+    }
+
+    if (op >= 0.999f) {
+        if (win->root_opacity < 0.999f) {
+            win->root->SetEffect(nullptr);
+            win->root_opacity = 1.0f;
+        }
+    } else {
+        if (!win->root_fx) {
+            g_rc.dcomp_device->CreateEffectGroup(&win->root_fx);
+        }
+        if (win->root_fx) {
+            win->root_fx->SetOpacity(op);
+            win->root->SetEffect(win->root_fx);
+            win->root_opacity = op;
+        }
+    }
+}
+
+extern "C" BOOL as_window_commit(AsWindow *win)
+{
+    (void)win;
+    if (!g_rc.dcomp_device) return FALSE;
+    return SUCCEEDED(g_rc.dcomp_device->Commit());
+}
+
+extern "C" int as_window_hit_test(const AsWindow *win, POINT client_pt, RECT *out_hit_rect)
+{
+    if (!win) return -1;
+    for (int i = win->visual_count - 1; i >= 0; i--) {
+        const AsVisual *v = win->visuals[i];
+        if (!v || !v->visible || v->hit_tag < 0) continue;
+        if (PtInRect(&v->hit_rect, client_pt)) {
+            if (out_hit_rect) *out_hit_rect = v->hit_rect;
+            return v->hit_tag;
+        }
+    }
+    return -1;
+}
+
+/* --- Retained Visual Layer Nodes --- */
+
+extern "C" AsVisual *as_visual_create(AsWindow *win)
+{
+    if (!win || !g_rc.dcomp_device || win->visual_count >= AS_MAX_WINDOW_VISUALS) return nullptr;
+
+    AsVisual *v = (AsVisual *)calloc(1, sizeof(AsVisual));
+    if (!v) return nullptr;
+
+    if (FAILED(g_rc.dcomp_device->CreateVisual(&v->visual)) ||
+        FAILED(g_rc.dcomp_device->CreateScaleTransform(&v->scale_tx))) {
+        safe_release(v->scale_tx);
+        safe_release(v->visual);
+        free(v);
+        return nullptr;
+    }
+
+    v->scale_x = 1.0f;
+    v->scale_y = 1.0f;
+    v->opacity = 1.0f;
+    v->visible = TRUE;
+    v->hit_tag = -1;
+
+    v->scale_tx->SetCenterX(0.0f);
+    v->scale_tx->SetCenterY(0.0f);
+    v->scale_tx->SetScaleX(1.0f);
+    v->scale_tx->SetScaleY(1.0f);
+    v->visual->SetTransform(v->scale_tx);
+    v->visual->SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR);
+    v->visual->SetBorderMode(DCOMPOSITION_BORDER_MODE_SOFT);
+
+    if (SUCCEEDED(win->root->AddVisual(v->visual, FALSE, nullptr))) {
+        v->attached_to_root = TRUE;
+    }
+
+    win->visuals[win->visual_count++] = v;
+    g_rc.live_visuals++;
+    return v;
+}
+
+extern "C" void as_visual_destroy(AsWindow *win, AsVisual *visual)
+{
+    if (!win || !visual) return;
+
+    int idx = -1;
+    for (int i = 0; i < win->visual_count; i++) {
+        if (win->visuals[i] == visual) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx >= 0) {
+        for (int i = idx; i < win->visual_count - 1; i++) {
+            win->visuals[i] = win->visuals[i + 1];
+        }
+        win->visuals[--win->visual_count] = nullptr;
+    }
+
+    if (visual->attached_to_root && win->root && visual->visual) {
+        win->root->RemoveVisual(visual->visual);
+        visual->attached_to_root = FALSE;
+    }
+    if (visual->visual) {
+        visual->visual->SetContent(nullptr);
+        visual->visual->SetTransform((IDCompositionTransform *)nullptr);
+        visual->visual->SetEffect(nullptr);
+    }
+    safe_release(visual->surface);
+    safe_release(visual->fx_group);
+    safe_release(visual->scale_tx);
+    safe_release(visual->visual);
+    free(visual);
+    g_rc.live_visuals--;
+}
+
+static void rebuild_root_z_order(AsWindow *win)
+{
+    if (!win || !win->root) return;
+    win->root->RemoveAllVisuals();
+    for (int i = 0; i < win->visual_count; i++) {
+        AsVisual *v = win->visuals[i];
+        if (!v || !v->visual) continue;
+        if (v->visible) {
+            win->root->AddVisual(v->visual, FALSE, nullptr);
+            v->attached_to_root = TRUE;
+        } else {
+            v->attached_to_root = FALSE;
+        }
+    }
+}
+
+extern "C" void as_visual_set_transform(AsVisual *visual, float x, float y, float scale_x, float scale_y)
+{
+    if (!visual || !visual->visual) return;
+    if (visual->x != x) {
+        visual->x = x;
+        visual->visual->SetOffsetX(x);
+    }
+    if (visual->y != y) {
+        visual->y = y;
+        visual->visual->SetOffsetY(y);
+    }
+    if (visual->scale_tx && (visual->scale_x != scale_x || visual->scale_y != scale_y)) {
+        visual->scale_x = scale_x;
+        visual->scale_y = scale_y;
+        visual->scale_tx->SetScaleX(scale_x);
+        visual->scale_tx->SetScaleY(scale_y);
+    }
+}
+
+extern "C" void as_visual_set_opacity(AsVisual *visual, float alpha)
+{
+    if (!visual || !visual->visual || !g_rc.dcomp_device) return;
+    float clamped = alpha < 0.0f ? 0.0f : (alpha > 1.0f ? 1.0f : alpha);
+    if (fabsf(visual->opacity - clamped) < 0.001f) return;
+    visual->opacity = clamped;
+
+    /* If currently hidden, keep effect opacity at 0 until unhidden */
+    if (!visual->visible) return;
+
+    if (clamped >= 0.999f) {
+        if (visual->fx_group) {
+            visual->visual->SetEffect(nullptr);
+        }
+        return;
+    }
+    if (!visual->fx_group) {
+        if (FAILED(g_rc.dcomp_device->CreateEffectGroup(&visual->fx_group))) return;
+    }
+    visual->fx_group->SetOpacity(clamped);
+    visual->visual->SetEffect(visual->fx_group);
+}
+
+extern "C" void as_visual_set_visible(AsVisual *visual, BOOL visible)
+{
+    if (!visual || !visual->visual) return;
+    BOOL norm = visible ? TRUE : FALSE;
+    if (visual->visible == norm) return;
+    visual->visible = norm;
+
+    /* Fast path: toggle via opacity 0 vs restored opacity without mutating visual sibling order */
+    if (!norm) {
+        if (!visual->fx_group && g_rc.dcomp_device) {
+            g_rc.dcomp_device->CreateEffectGroup(&visual->fx_group);
+        }
+        if (visual->fx_group) {
+            visual->fx_group->SetOpacity(0.0f);
+            visual->visual->SetEffect(visual->fx_group);
+        }
+    } else {
+        if (visual->opacity >= 0.999f) {
+            visual->visual->SetEffect(nullptr);
+        } else if (visual->fx_group) {
+            visual->fx_group->SetOpacity(visual->opacity);
+            visual->visual->SetEffect(visual->fx_group);
+        }
+    }
+    (void)rebuild_root_z_order;
+}
+
+extern "C" void as_visual_set_hit_box(AsVisual *visual, int hit_tag, RECT client_hit_rc)
+{
+    if (!visual) return;
+    visual->hit_tag = hit_tag;
+    visual->hit_rect = client_hit_rc;
+}
+
+/* --- Retained Surface Drawing Helpers --- */
+
+static BOOL ensure_visual_surface(AsVisual *v, int w, int h)
+{
+    if (!v || !v->visual || !g_rc.dcomp_device || w <= 0 || h <= 0) return FALSE;
+    if (v->surface && v->surf_w == w && v->surf_h == h) return TRUE;
+
+    IDCompositionSurface *fresh = nullptr;
+    HRESULT hr = g_rc.dcomp_device->CreateSurface(
+        (UINT)w, (UINT)h,
+        DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_ALPHA_MODE_PREMULTIPLIED,
+        &fresh);
+    if (FAILED(hr) || !fresh) return FALSE;
+
+    v->visual->SetContent(fresh);
+    safe_release(v->surface);
+    v->surface = fresh;
+    v->surf_w = w;
+    v->surf_h = h;
+    return TRUE;
+}
+
+static ID2D1DeviceContext *begin_surface_draw(AsVisual *v, int w, int h)
+{
+    if (!ensure_visual_surface(v, w, h) || !g_rc.d2d_context) return nullptr;
+
+    RECT update_rc = { 0, 0, w, h };
+    IDXGISurface *dxgi_surf = nullptr;
+    POINT offset = {0, 0};
+    if (FAILED(v->surface->BeginDraw(&update_rc, __uuidof(IDXGISurface), (void **)&dxgi_surf, &offset)) || !dxgi_surf) {
+        return nullptr;
+    }
+
+    D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f);
+
+    ID2D1Bitmap1 *target_bmp = nullptr;
+    HRESULT hr = g_rc.d2d_context->CreateBitmapFromDxgiSurface(dxgi_surf, &props, &target_bmp);
+    dxgi_surf->Release();
+    if (FAILED(hr) || !target_bmp) {
+        v->surface->EndDraw();
+        return nullptr;
+    }
+
+    ID2D1DeviceContext *dc = g_rc.d2d_context;
+    dc->SetTarget(target_bmp);
+    target_bmp->Release();
+
+    dc->BeginDraw();
+    dc->SetDpi(96.0f, 96.0f);
+    dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    dc->SetTransform(D2D1::Matrix3x2F::Translation((float)offset.x, (float)offset.y));
+    dc->PushAxisAlignedClip(D2D1::RectF(0.0f, 0.0f, (float)w, (float)h), D2D1_ANTIALIAS_MODE_ALIASED);
+    dc->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    return dc;
+}
+
+static BOOL end_surface_draw(AsVisual *v, ID2D1DeviceContext *dc)
+{
+    dc->PopAxisAlignedClip();
+    HRESULT hr_d2d = dc->EndDraw();
+    dc->SetTarget(nullptr);
+    HRESULT hr_surf = v->surface->EndDraw();
+    return SUCCEEDED(hr_d2d) && SUCCEEDED(hr_surf);
+}
+
+static IDWriteTextFormat *create_text_format(AsTextStyle style)
+{
+    if (!g_rc.dwrite_factory) return nullptr;
+    const wchar_t *family = (style.font_family && style.font_family[0]) ? style.font_family : L"Segoe UI";
+    DWRITE_FONT_WEIGHT weight = style.font_weight >= 600 ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
+    if (style.font_weight >= 700) weight = DWRITE_FONT_WEIGHT_BOLD;
+
+    IDWriteTextFormat *fmt = nullptr;
+    HRESULT hr = g_rc.dwrite_factory->CreateTextFormat(
+        family,
+        nullptr,
+        weight,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        style.font_size_px > 1.0f ? style.font_size_px : 12.0f,
+        L"zh-CN",
+        &fmt);
+    if (FAILED(hr) || !fmt) return nullptr;
+
+    fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    if (style.align == AS_TEXT_ALIGN_CENTER) fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    else if (style.align == AS_TEXT_ALIGN_RIGHT) fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+    else fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+
+    if (style.ellipsis) {
+        IDWriteInlineObject *ellipsis_obj = nullptr;
+        if (SUCCEEDED(g_rc.dwrite_factory->CreateEllipsisTrimmingSign(fmt, &ellipsis_obj))) {
+            DWRITE_TRIMMING trim = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+            fmt->SetTrimming(&trim, ellipsis_obj);
+            ellipsis_obj->Release();
+        }
+    }
+    return fmt;
+}
+
+extern "C" BOOL as_visual_measure_text(const wchar_t *text, AsTextStyle style, float max_w, float max_h, SIZE *out_px)
+{
+    if (!out_px) return FALSE;
+    *out_px = SIZE{0, 0};
+    if (!text || !text[0] || !g_rc.dwrite_factory) return TRUE;
+
+    IDWriteTextFormat *fmt = create_text_format(style);
+    if (!fmt) return FALSE;
+    fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+
+    IDWriteTextLayout *layout = nullptr;
+    HRESULT hr = g_rc.dwrite_factory->CreateTextLayout(
+        text, (UINT32)wcslen(text), fmt,
+        max_w > 0.0f ? max_w : 4096.0f,
+        max_h > 0.0f ? max_h : 256.0f,
+        &layout);
+    fmt->Release();
+    if (FAILED(hr) || !layout) return FALSE;
+
+    DWRITE_TEXT_METRICS metrics = {};
+    hr = layout->GetMetrics(&metrics);
+    layout->Release();
+    if (FAILED(hr)) return FALSE;
+
+    out_px->cx = (LONG)ceilf(metrics.widthIncludingTrailingWhitespace);
+    out_px->cy = (LONG)ceilf(metrics.height);
+    return TRUE;
+}
+
+extern "C" BOOL as_visual_render_solid_bar(AsVisual *visual, int w, int h, AsColor fill, AsColor bottom_border)
+{
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
+    if (!dc) return FALSE;
+
+    if (fill.a > 0) {
+        ID2D1SolidColorBrush *brush = nullptr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(fill), &brush))) {
+            dc->FillRectangle(D2D1::RectF(0.0f, 0.0f, (float)w, (float)h), brush);
+            brush->Release();
+        }
+    }
+    if (bottom_border.a > 0 && h >= 1) {
+        ID2D1SolidColorBrush *line = nullptr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(bottom_border), &line))) {
+            dc->FillRectangle(D2D1::RectF(0.0f, (float)(h - 1), (float)w, (float)h), line);
+            line->Release();
+        }
+    }
+    return end_surface_draw(visual, dc);
+}
+
+extern "C" BOOL as_visual_render_round_rect_in_canvas(AsVisual *visual, int canvas_w, int canvas_h,
+    float rx, float ry, float rw, float rh, float radius,
+    AsColor fill, AsColor border, float border_px)
+{
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, canvas_w, canvas_h);
+    if (!dc) return FALSE;
+
+    float half = border_px > 0.0f ? border_px * 0.5f : 0.0f;
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+        D2D1::RectF(rx + half, ry + half, rx + rw - half, ry + rh - half),
+        radius, radius);
+
+    if (fill.a > 0) {
+        ID2D1SolidColorBrush *brush = nullptr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(fill), &brush))) {
+            dc->FillRoundedRectangle(rr, brush);
+            brush->Release();
+        }
+    }
+    if (border.a > 0 && border_px > 0.0f) {
+        ID2D1SolidColorBrush *pen = nullptr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(border), &pen))) {
+            dc->DrawRoundedRectangle(rr, pen, border_px);
+            pen->Release();
+        }
+    }
+    return end_surface_draw(visual, dc);
+}
+
+extern "C" BOOL as_visual_render_circle(AsVisual *visual, int diameter_px, AsColor fill)
+{
+    int pad_size = diameter_px + 2;
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, pad_size, pad_size);
+    if (!dc) return FALSE;
+
+    ID2D1SolidColorBrush *brush = nullptr;
+    if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(fill), &brush))) {
+        float c = (float)pad_size * 0.5f;
+        float r = (float)diameter_px * 0.5f;
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(c, c), r, r), brush);
+        brush->Release();
+    }
+    return end_surface_draw(visual, dc);
+}
+
+extern "C" BOOL as_visual_render_bitmap(AsVisual *visual, const AsBitmap *bmp, int target_w, int target_h)
+{
+    if (!bmp || !bmp->pixels || target_w <= 0 || target_h <= 0) return FALSE;
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, target_w, target_h);
+    if (!dc) return FALSE;
+
+    D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_NONE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f);
+
+    ID2D1Bitmap1 *d2d_bmp = nullptr;
+    D2D1_SIZE_U src_size = D2D1::SizeU((UINT32)bmp->width, (UINT32)bmp->height);
+    if (SUCCEEDED(dc->CreateBitmap(src_size, bmp->pixels, (UINT32)bmp->stride, &props, &d2d_bmp)) && d2d_bmp) {
+        D2D1_RECT_F dst = D2D1::RectF(0.0f, 0.0f, (float)target_w, (float)target_h);
+        dc->DrawBitmap(
+            d2d_bmp,
+            &dst,
+            1.0f,
+            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+            nullptr,
+            nullptr);
+        d2d_bmp->Release();
+    }
+    return end_surface_draw(visual, dc);
+}
+
+extern "C" BOOL as_visual_render_text(AsVisual *visual, int w, int h, const wchar_t *text, AsTextStyle style)
+{
+    if (w <= 0 || h <= 0) return FALSE;
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
+    if (!dc) return FALSE;
+
+    if (text && text[0]) {
+        IDWriteTextFormat *fmt = create_text_format(style);
+        ID2D1SolidColorBrush *brush = nullptr;
+        if (fmt && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(style.color), &brush))) {
+            dc->DrawText(text, (UINT32)wcslen(text), fmt,
+                D2D1::RectF(0.0f, 0.0f, (float)w, (float)h),
+                brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            brush->Release();
+        }
+        safe_release(fmt);
+    }
+    return end_surface_draw(visual, dc);
+}
+
+extern "C" BOOL as_visual_render_pill_label(AsVisual *visual, const wchar_t *text, AsTextStyle style,
+    int pad_x, int pad_y, int height_px, float radius, AsColor bg_fill, AsColor border, SIZE *out_size)
+{
+    SIZE text_sz = {0, 0};
+    if (!as_visual_measure_text(text, style, 600.0f, (float)height_px, &text_sz)) return FALSE;
+
+    int w = text_sz.cx + 2 * pad_x + 4;
+    int h = height_px;
+    if (out_size) *out_size = SIZE{w, h};
+
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
+    if (!dc) return FALSE;
+
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+        D2D1::RectF(0.5f, 0.5f, (float)w - 0.5f, (float)h - 0.5f), radius, radius);
+
+    ID2D1SolidColorBrush *bg_brush = nullptr;
+    if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(bg_fill), &bg_brush))) {
+        dc->FillRoundedRectangle(rr, bg_brush);
+        bg_brush->Release();
+    }
+    ID2D1SolidColorBrush *bd_brush = nullptr;
+    if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(border), &bd_brush))) {
+        dc->DrawRoundedRectangle(rr, bd_brush, 1.0f);
+        bd_brush->Release();
+    }
+
+    if (text && text[0]) {
+        AsTextStyle centered = style;
+        centered.align = AS_TEXT_ALIGN_CENTER;
+        IDWriteTextFormat *fmt = create_text_format(centered);
+        ID2D1SolidColorBrush *ink = nullptr;
+        if (fmt && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(style.color), &ink))) {
+            (void)pad_y;
+            dc->DrawText(text, (UINT32)wcslen(text), fmt,
+                D2D1::RectF((float)pad_x, 0.0f, (float)(w - pad_x), (float)h),
+                ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            ink->Release();
+        }
+        safe_release(fmt);
+    }
+
+    return end_surface_draw(visual, dc);
+}
+
+extern "C" BOOL as_visual_render_icon_and_text(AsVisual *visual, int w, int h,
+    wchar_t glyph, float glyph_px, AsColor glyph_color, int glyph_box_w,
+    const wchar_t *text, AsTextStyle text_style, int text_left_x, BOOL glyph_on_right)
+{
+    if (w <= 0 || h <= 0) return FALSE;
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
+    if (!dc) return FALSE;
+
+    if (glyph) {
+        wchar_t gs[2] = { glyph, 0 };
+        AsTextStyle gstyle = {};
+        gstyle.font_family = L"Segoe Fluent Icons";
+        gstyle.font_size_px = glyph_px;
+        gstyle.font_weight = 400;
+        gstyle.color = glyph_color;
+        gstyle.align = AS_TEXT_ALIGN_CENTER;
+        IDWriteTextFormat *gfmt = create_text_format(gstyle);
+        ID2D1SolidColorBrush *gbrush = nullptr;
+        if (gfmt && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(glyph_color), &gbrush))) {
+            float gx0 = glyph_on_right ? (float)(w - glyph_box_w) : 0.0f;
+            float gx1 = glyph_on_right ? (float)w : (float)glyph_box_w;
+            dc->DrawText(gs, 1, gfmt, D2D1::RectF(gx0, 0.0f, gx1, (float)h), gbrush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            gbrush->Release();
+        }
+        safe_release(gfmt);
+    }
+
+    if (text && text[0]) {
+        IDWriteTextFormat *tfmt = create_text_format(text_style);
+        ID2D1SolidColorBrush *tbrush = nullptr;
+        if (tfmt && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(text_style.color), &tbrush))) {
+            float tx0 = glyph_on_right ? 0.0f : (float)text_left_x;
+            float tx1 = glyph_on_right ? (float)(w - glyph_box_w - 2) : (float)w;
+            if (tx1 > tx0) {
+                dc->DrawText(text, (UINT32)wcslen(text), tfmt,
+                    D2D1::RectF(tx0, 0.0f, tx1, (float)h), tbrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+            tbrush->Release();
+        }
+        safe_release(tfmt);
+    }
+
+    return end_surface_draw(visual, dc);
+}
+
+extern "C" BOOL as_visual_measure_wrapped_text(const wchar_t *text, AsTextStyle style, float max_w, float max_h, SIZE *out_px)
+{
+    if (!out_px) return FALSE;
+    *out_px = SIZE{0, 0};
+    if (!text || !text[0] || !g_rc.dwrite_factory) return TRUE;
+
+    IDWriteTextFormat *fmt = create_text_format(style);
+    if (!fmt) return FALSE;
+    fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+
+    IDWriteTextLayout *layout = nullptr;
+    HRESULT hr = g_rc.dwrite_factory->CreateTextLayout(
+        text, (UINT32)wcslen(text), fmt,
+        max_w > 0.0f ? max_w : 400.0f,
+        max_h > 0.0f ? max_h : 600.0f,
+        &layout);
+    fmt->Release();
+    if (FAILED(hr) || !layout) return FALSE;
+
+    DWRITE_TEXT_METRICS metrics = {};
+    hr = layout->GetMetrics(&metrics);
+    layout->Release();
+    if (FAILED(hr)) return FALSE;
+
+    out_px->cx = (LONG)ceilf(metrics.widthIncludingTrailingWhitespace);
+    out_px->cy = (LONG)ceilf(metrics.height);
+    return TRUE;
+}
+
+extern "C" BOOL as_visual_render_wrapped_text(AsVisual *visual, int w, int h, const wchar_t *text, AsTextStyle style)
+{
+    if (w <= 0 || h <= 0) return FALSE;
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
+    if (!dc) return FALSE;
+
+    if (text && text[0]) {
+        IDWriteTextFormat *fmt = create_text_format(style);
+        ID2D1SolidColorBrush *brush = nullptr;
+        if (fmt) {
+            fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(style.color), &brush))) {
+                dc->DrawText(text, (UINT32)wcslen(text), fmt,
+                    D2D1::RectF(0.0f, 0.0f, (float)w, (float)h),
+                    brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                brush->Release();
+            }
+            fmt->Release();
+        }
+    }
+    return end_surface_draw(visual, dc);
+}
+
+extern "C" BOOL as_visual_render_menu_row(AsVisual *visual, int w, int h, BOOL hovered, BOOL checked, BOOL enabled,
+    const wchar_t *text, const wchar_t *hint, AsTextStyle style, AsColor hover_bg, AsColor check_color,
+    AsColor hint_color, float radius, int pad_x, int check_col_w)
+{
+    if (w <= 0 || h <= 0) return FALSE;
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
+    if (!dc) return FALSE;
+
+    if (hovered && enabled && hover_bg.a > 0) {
+        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+            D2D1::RectF(0.0f, 0.0f, (float)w, (float)h), radius, radius);
+        ID2D1SolidColorBrush *bg = nullptr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(hover_bg), &bg))) {
+            dc->FillRoundedRectangle(rr, bg);
+            bg->Release();
+        }
+    }
+
+    if (checked) {
+        wchar_t chk[2] = { 0xE73E, 0 };
+        AsTextStyle cstyle = {};
+        cstyle.font_family = L"Segoe Fluent Icons";
+        cstyle.font_size_px = style.font_size_px > 4.0f ? style.font_size_px * 0.85f : 11.0f;
+        cstyle.font_weight = 600;
+        cstyle.color = check_color;
+        cstyle.align = AS_TEXT_ALIGN_CENTER;
+        IDWriteTextFormat *cfmt = create_text_format(cstyle);
+        ID2D1SolidColorBrush *cbrush = nullptr;
+        if (cfmt && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(check_color), &cbrush))) {
+            dc->DrawText(chk, 1, cfmt,
+                D2D1::RectF((float)pad_x, 0.0f, (float)(pad_x + check_col_w), (float)h),
+                cbrush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            cbrush->Release();
+        }
+        safe_release(cfmt);
+    }
+
+    float hint_reserve = 0.0f;
+    if (hint && hint[0]) {
+        AsTextStyle hstyle = style;
+        hstyle.font_weight = 400;
+        hstyle.font_size_px = style.font_size_px > 3.0f ? style.font_size_px - 1.0f : style.font_size_px;
+        hstyle.align = AS_TEXT_ALIGN_RIGHT;
+        hstyle.color = hint_color;
+        SIZE hsz = {0, 0};
+        as_visual_measure_text(hint, hstyle, (float)w * 0.5f, (float)h, &hsz);
+        hint_reserve = (float)hsz.cx + 14.0f;
+
+        IDWriteTextFormat *hfmt = create_text_format(hstyle);
+        ID2D1SolidColorBrush *hbrush = nullptr;
+        if (hfmt && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(hint_color), &hbrush))) {
+            dc->DrawText(hint, (UINT32)wcslen(hint), hfmt,
+                D2D1::RectF((float)w - (float)pad_x - hint_reserve, 0.0f, (float)(w - pad_x), (float)h),
+                hbrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            hbrush->Release();
+        }
+        safe_release(hfmt);
+    }
+
+    if (text && text[0]) {
+        AsColor ink = style.color;
+        if (!enabled && style.font_weight < 600) ink.a = (uint8_t)((unsigned)ink.a * 42u / 100u);
+        AsTextStyle tstyle = style;
+        tstyle.color = ink;
+        tstyle.ellipsis = TRUE;
+        IDWriteTextFormat *tfmt = create_text_format(tstyle);
+        ID2D1SolidColorBrush *tbrush = nullptr;
+        if (tfmt && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(ink), &tbrush))) {
+            float tx0 = (float)(pad_x + check_col_w);
+            float tx1 = (float)(w - pad_x) - hint_reserve;
+            if (tx1 > tx0) {
+                dc->DrawText(text, (UINT32)wcslen(text), tfmt,
+                    D2D1::RectF(tx0, 0.0f, tx1, (float)h),
+                    tbrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+            tbrush->Release();
+        }
+        safe_release(tfmt);
+    }
+
+    return end_surface_draw(visual, dc);
+}
+
+extern "C" BOOL as_visual_render_round_button(AsVisual *visual, int w, int h, const wchar_t *text, AsTextStyle style,
+    float radius, AsColor bg_fill, AsColor border)
+{
+    if (w <= 0 || h <= 0) return FALSE;
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
+    if (!dc) return FALSE;
+
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+        D2D1::RectF(0.5f, 0.5f, (float)w - 0.5f, (float)h - 0.5f), radius, radius);
+
+    if (bg_fill.a > 0) {
+        ID2D1SolidColorBrush *bg = nullptr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(bg_fill), &bg))) {
+            dc->FillRoundedRectangle(rr, bg);
+            bg->Release();
+        }
+    }
+    if (border.a > 0) {
+        ID2D1SolidColorBrush *bd = nullptr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(border), &bd))) {
+            dc->DrawRoundedRectangle(rr, bd, 1.0f);
+            bd->Release();
+        }
+    }
+    if (text && text[0]) {
+        AsTextStyle centered = style;
+        centered.align = AS_TEXT_ALIGN_CENTER;
+        IDWriteTextFormat *fmt = create_text_format(centered);
+        ID2D1SolidColorBrush *ink = nullptr;
+        if (fmt && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(style.color), &ink))) {
+            dc->DrawText(text, (UINT32)wcslen(text), fmt,
+                D2D1::RectF(4.0f, 0.0f, (float)(w - 4), (float)h),
+                ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            ink->Release();
+        }
+        safe_release(fmt);
+    }
+
+    return end_surface_draw(visual, dc);
+}
+
+extern "C" BOOL as_visual_render_toggle_tile(AsVisual *visual, int w, int h,
+    wchar_t glyph, const wchar_t *title, const wchar_t *subtitle,
+    BOOL active, BOOL hovered, BOOL dark, UINT dpi)
+{
+    if (w <= 0 || h <= 0) return FALSE;
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
+    if (!dc) return FALSE;
+
+    float s = (dpi > 0) ? ((float)dpi / 96.0f) : 1.0f;
+    float radius = 12.0f * s;
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+        D2D1::RectF(0.5f, 0.5f, (float)w - 0.5f, (float)h - 0.5f), radius, radius);
+
+    AsColor card_bg = dark
+        ? (hovered ? as_rgba(255, 255, 255, 40) : as_rgba(255, 255, 255, 22))
+        : (hovered ? as_rgba(0, 0, 0, 26) : as_rgba(0, 0, 0, 14));
+    AsColor card_bd = dark
+        ? as_rgba(255, 255, 255, 28)
+        : as_rgba(0, 0, 0, 18);
+
+    ID2D1SolidColorBrush *b = nullptr;
+    if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(card_bg), &b))) {
+        dc->FillRoundedRectangle(rr, b);
+        b->Release();
+    }
+    if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(card_bd), &b))) {
+        dc->DrawRoundedRectangle(rr, b, 1.0f);
+        b->Release();
+    }
+
+    float circle_d = 30.0f * s;
+    float cx = 10.0f * s + circle_d * 0.5f;
+    float cy = (float)h * 0.5f;
+    AsColor badge_bg = active
+        ? as_rgba(10, 132, 255, 255)
+        : (dark ? as_rgba(255, 255, 255, 34) : as_rgba(0, 0, 0, 26));
+    if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(badge_bg), &b))) {
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), circle_d * 0.5f, circle_d * 0.5f), b);
+        b->Release();
+    }
+
+    wchar_t gbuf[2] = { glyph, 0 };
+    AsColor gcolor = active
+        ? as_rgba(255, 255, 255, 255)
+        : (dark ? as_rgba(255, 255, 255, 235) : as_rgba(24, 24, 28, 235));
+    AsTextStyle gstyle = {};
+    gstyle.font_family = L"Segoe Fluent Icons";
+    gstyle.font_size_px = 13.5f * s;
+    gstyle.font_weight = 400;
+    gstyle.color = gcolor;
+    gstyle.align = AS_TEXT_ALIGN_CENTER;
+    IDWriteTextFormat *gfmt = create_text_format(gstyle);
+    if (gfmt && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(gcolor), &b))) {
+        dc->DrawText(gbuf, 1, gfmt,
+            D2D1::RectF(cx - circle_d * 0.5f, cy - circle_d * 0.5f, cx + circle_d * 0.5f, cy + circle_d * 0.5f),
+            b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        b->Release();
+    }
+    safe_release(gfmt);
+
+    float tx = 10.0f * s + circle_d + 9.0f * s;
+    float tx_end = (float)w - 8.0f * s;
+    AsColor title_col = dark ? as_rgba(255, 255, 255, 245) : as_rgba(20, 20, 24, 245);
+    AsColor sub_col = dark ? as_rgba(255, 255, 255, 160) : as_rgba(20, 20, 24, 150);
+
+    if (title && title[0] && tx_end > tx) {
+        AsTextStyle ts = {};
+        ts.font_family = L"Segoe UI Variable Text";
+        ts.font_size_px = 12.0f * s;
+        ts.font_weight = 600;
+        ts.color = title_col;
+        ts.align = AS_TEXT_ALIGN_LEFT;
+        ts.ellipsis = TRUE;
+        IDWriteTextFormat *tf = create_text_format(ts);
+        if (tf && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(title_col), &b))) {
+            float top = (subtitle && subtitle[0]) ? ((float)h * 0.5f - 15.0f * s) : 0.0f;
+            float bot = (subtitle && subtitle[0]) ? ((float)h * 0.5f + 2.0f * s) : (float)h;
+            dc->DrawText(title, (UINT32)wcslen(title), tf,
+                D2D1::RectF(tx, top, tx_end, bot), b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            b->Release();
+        }
+        safe_release(tf);
+    }
+
+    if (subtitle && subtitle[0] && tx_end > tx) {
+        AsTextStyle ss = {};
+        ss.font_family = L"Segoe UI Variable Text";
+        ss.font_size_px = 10.5f * s;
+        ss.font_weight = 400;
+        ss.color = sub_col;
+        ss.align = AS_TEXT_ALIGN_LEFT;
+        ss.ellipsis = TRUE;
+        IDWriteTextFormat *sf = create_text_format(ss);
+        if (sf && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(sub_col), &b))) {
+            dc->DrawText(subtitle, (UINT32)wcslen(subtitle), sf,
+                D2D1::RectF(tx, (float)h * 0.5f + 1.0f * s, tx_end, (float)h * 0.5f + 16.0f * s),
+                b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            b->Release();
+        }
+        safe_release(sf);
+    }
+
+    return end_surface_draw(visual, dc);
+}
+
+extern "C" BOOL as_visual_render_slider(AsVisual *visual, int w, int h,
+    float value_0_1, BOOL enabled, BOOL dark, UINT dpi)
+{
+    if (w <= 0 || h <= 0) return FALSE;
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
+    if (!dc) return FALSE;
+
+    if (value_0_1 < 0.0f) value_0_1 = 0.0f;
+    if (value_0_1 > 1.0f) value_0_1 = 1.0f;
+    float s = (dpi > 0) ? ((float)dpi / 96.0f) : 1.0f;
+
+    float track_h = 18.0f * s;
+    if (track_h > (float)h - 2.0f) track_h = (float)h - 2.0f;
+    float top = ((float)h - track_h) * 0.5f;
+    float r = track_h * 0.5f;
+
+    AsColor track_bg = dark ? as_rgba(255, 255, 255, 38) : as_rgba(0, 0, 0, 26);
+    AsColor fill_bg = enabled
+        ? as_rgba(255, 255, 255, dark ? 232 : 245)
+        : (dark ? as_rgba(255, 255, 255, 90) : as_rgba(0, 0, 0, 60));
+    AsColor accent_fill = enabled
+        ? as_rgba(10, 132, 255, 235)
+        : track_bg;
+
+    ID2D1SolidColorBrush *b = nullptr;
+    D2D1_ROUNDED_RECT full_rr = D2D1::RoundedRect(
+        D2D1::RectF(0.5f, top, (float)w - 0.5f, top + track_h), r, r);
+    if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(track_bg), &b))) {
+        dc->FillRoundedRectangle(full_rr, b);
+        b->Release();
+    }
+
+    float min_w = track_h;
+    float avail = (float)w - 1.0f - min_w;
+    if (avail < 0.0f) avail = 0.0f;
+    float fill_w = min_w + avail * value_0_1;
+
+    D2D1_ROUNDED_RECT fill_rr = D2D1::RoundedRect(
+        D2D1::RectF(0.5f, top, 0.5f + fill_w, top + track_h), r, r);
+    if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(dark ? fill_bg : accent_fill), &b))) {
+        dc->FillRoundedRectangle(fill_rr, b);
+        b->Release();
+    }
+
+    float knob_r = r - 1.5f * s;
+    if (knob_r < 3.0f) knob_r = 3.0f;
+    float knob_cx = 0.5f + fill_w - r;
+    float knob_cy = top + r;
+    AsColor knob_col = as_rgba(255, 255, 255, 255);
+    AsColor knob_bd = dark ? as_rgba(0, 0, 0, 55) : as_rgba(0, 0, 0, 42);
+    if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(knob_col), &b))) {
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knob_cx, knob_cy), knob_r, knob_r), b);
+        b->Release();
+    }
+    if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(knob_bd), &b))) {
+        dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(knob_cx, knob_cy), knob_r, knob_r), b, 1.0f);
+        b->Release();
+    }
+
+    return end_surface_draw(visual, dc);
+}
+
+extern "C" BOOL as_visual_render_calendar_grid(AsVisual *visual, int w, int h,
+    const int days[42], const BOOL in_month[42], const BOOL is_today[42],
+    BOOL dark, UINT dpi)
+{
+    if (w <= 0 || h <= 0 || !days || !in_month || !is_today) return FALSE;
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
+    if (!dc) return FALSE;
+
+    float s = (dpi > 0) ? ((float)dpi / 96.0f) : 1.0f;
+    float cell_w = (float)w / 7.0f;
+    float row_h = (float)h / 7.0f;
+
+    static const wchar_t *k_headers[7] = { L"\x4E00", L"\x4E8C", L"\x4E09", L"\x56DB", L"\x4E94", L"\x516D", L"\x65E5" };
+    AsColor hdr_col = dark ? as_rgba(255, 255, 255, 138) : as_rgba(20, 20, 24, 132);
+    AsColor in_col = dark ? as_rgba(255, 255, 255, 238) : as_rgba(20, 20, 24, 238);
+    AsColor out_col = dark ? as_rgba(255, 255, 255, 78) : as_rgba(20, 20, 24, 72);
+    AsColor today_bg = as_rgba(10, 132, 255, 255);
+    AsColor white_col = as_rgba(255, 255, 255, 255);
+
+    AsTextStyle hstyle = {};
+    hstyle.font_family = L"Segoe UI Variable Text";
+    hstyle.font_size_px = 11.0f * s;
+    hstyle.font_weight = 600;
+    hstyle.color = hdr_col;
+    hstyle.align = AS_TEXT_ALIGN_CENTER;
+    IDWriteTextFormat *hfmt = create_text_format(hstyle);
+
+    AsTextStyle dstyle = hstyle;
+    dstyle.font_size_px = 12.0f * s;
+    dstyle.font_weight = 400;
+    IDWriteTextFormat *dfmt = create_text_format(dstyle);
+
+    AsTextStyle bstyle = dstyle;
+    bstyle.font_weight = 600;
+    IDWriteTextFormat *bfmt = create_text_format(bstyle);
+
+    ID2D1SolidColorBrush *b_hdr = nullptr;
+    ID2D1SolidColorBrush *b_in = nullptr;
+    ID2D1SolidColorBrush *b_out = nullptr;
+    ID2D1SolidColorBrush *b_today = nullptr;
+    ID2D1SolidColorBrush *b_white = nullptr;
+    dc->CreateSolidColorBrush(to_d2d_color(hdr_col), &b_hdr);
+    dc->CreateSolidColorBrush(to_d2d_color(in_col), &b_in);
+    dc->CreateSolidColorBrush(to_d2d_color(out_col), &b_out);
+    dc->CreateSolidColorBrush(to_d2d_color(today_bg), &b_today);
+    dc->CreateSolidColorBrush(to_d2d_color(white_col), &b_white);
+
+    if (hfmt && b_hdr) {
+        for (int c = 0; c < 7; c++) {
+            float x0 = (float)c * cell_w;
+            dc->DrawText(k_headers[c], 1, hfmt,
+                D2D1::RectF(x0, 0.0f, x0 + cell_w, row_h), b_hdr, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        }
+    }
+
+    float circle_r = ((cell_w < row_h ? cell_w : row_h) - 4.0f * s) * 0.5f;
+    if (circle_r < 6.0f) circle_r = 6.0f;
+
+    for (int i = 0; i < 42; i++) {
+        int r = 1 + i / 7;
+        int c = i % 7;
+        float x0 = (float)c * cell_w;
+        float y0 = (float)r * row_h;
+        wchar_t num[8];
+        swprintf(num, ARRAYSIZE(num), L"%d", days[i]);
+
+        if (is_today[i] && b_today && b_white && bfmt) {
+            dc->FillEllipse(
+                D2D1::Ellipse(D2D1::Point2F(x0 + cell_w * 0.5f, y0 + row_h * 0.5f), circle_r, circle_r),
+                b_today);
+            dc->DrawText(num, (UINT32)wcslen(num), bfmt,
+                D2D1::RectF(x0, y0, x0 + cell_w, y0 + row_h), b_white, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        } else if (dfmt) {
+            ID2D1SolidColorBrush *br = in_month[i] ? b_in : b_out;
+            if (br) {
+                dc->DrawText(num, (UINT32)wcslen(num), dfmt,
+                    D2D1::RectF(x0, y0, x0 + cell_w, y0 + row_h), br, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            }
+        }
+    }
+
+    safe_release(b_hdr);
+    safe_release(b_in);
+    safe_release(b_out);
+    safe_release(b_today);
+    safe_release(b_white);
+    safe_release(hfmt);
+    safe_release(dfmt);
+    safe_release(bfmt);
+
+    return end_surface_draw(visual, dc);
+}
+
+extern "C" BOOL as_visual_render_launchpad_tile(AsVisual *visual, int w, int h,
+    const AsBitmap *icon, int icon_px, const wchar_t *name,
+    int hl_start, int hl_len, BOOL hovered, BOOL selected,
+    BOOL show_remove, BOOL remove_hovered, UINT dpi)
+{
+    if (w <= 0 || h <= 0) return FALSE;
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
+    if (!dc) return FALSE;
+
+    float s = (dpi > 0) ? ((float)dpi / 96.0f) : 1.0f;
+
+    if (hovered || selected) {
+        float rad = 14.0f * s;
+        float pad = 2.0f * s;
+        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+            D2D1::RectF(pad, pad, (float)w - pad, (float)h - pad), rad, rad);
+        AsColor bg = selected ? as_rgba(255, 255, 255, 52) : as_rgba(255, 255, 255, 30);
+        ID2D1SolidColorBrush *bg_br = nullptr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(bg), &bg_br))) {
+            dc->FillRoundedRectangle(rr, bg_br);
+            bg_br->Release();
+        }
+        if (selected) {
+            ID2D1SolidColorBrush *bd_br = nullptr;
+            if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(as_rgba(120, 190, 255, 200)), &bd_br))) {
+                dc->DrawRoundedRectangle(rr, bd_br, 1.5f * s);
+                bd_br->Release();
+            }
+        }
+    }
+
+    float ico = (icon_px > 0) ? (float)icon_px : (72.0f * s);
+    float ix = ((float)w - ico) * 0.5f;
+    float iy = 10.0f * s;
+
+    if (icon && icon->pixels && icon->width > 0 && icon->height > 0) {
+        D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_NONE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f, 96.0f);
+        ID2D1Bitmap1 *d2d_bmp = nullptr;
+        D2D1_SIZE_U src_size = D2D1::SizeU((UINT32)icon->width, (UINT32)icon->height);
+        if (SUCCEEDED(dc->CreateBitmap(src_size, icon->pixels, (UINT32)icon->stride, &props, &d2d_bmp)) && d2d_bmp) {
+            D2D1_RECT_F dst = D2D1::RectF(ix, iy, ix + ico, iy + ico);
+            dc->DrawBitmap(d2d_bmp, &dst, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr, nullptr);
+            d2d_bmp->Release();
+        }
+    } else {
+        /* Subtle frosted squircle placeholder while icon loads asynchronously */
+        float ph_r = ico * 0.22f;
+        D2D1_ROUNDED_RECT ph_rr = D2D1::RoundedRect(
+            D2D1::RectF(ix + 4.0f * s, iy + 4.0f * s, ix + ico - 4.0f * s, iy + ico - 4.0f * s), ph_r, ph_r);
+        ID2D1SolidColorBrush *ph_br = nullptr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(as_rgba(255, 255, 255, 28)), &ph_br))) {
+            dc->FillRoundedRectangle(ph_rr, ph_br);
+            ph_br->Release();
+        }
+    }
+
+    if (show_remove) {
+        float btn_r = 10.0f * s;
+        float cx = (float)w - 16.0f * s;
+        float cy = 16.0f * s;
+        D2D1_ELLIPSE ell = D2D1::Ellipse(D2D1::Point2F(cx, cy), btn_r, btn_r);
+        AsColor bg = remove_hovered ? as_rgba(232, 68, 68, 240) : as_rgba(24, 26, 34, 188);
+        ID2D1SolidColorBrush *rb_br = nullptr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(bg), &rb_br))) {
+            dc->FillEllipse(ell, rb_br);
+            rb_br->Release();
+        }
+        ID2D1SolidColorBrush *bd_br = nullptr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(as_rgba(255, 255, 255, remove_hovered ? 210 : 95)), &bd_br))) {
+            dc->DrawEllipse(ell, bd_br, 1.0f * s);
+            bd_br->Release();
+        }
+        ID2D1SolidColorBrush *x_br = nullptr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(as_rgba(255, 255, 255, 245)), &x_br))) {
+            float arm = 3.8f * s;
+            dc->DrawLine(D2D1::Point2F(cx - arm, cy - arm), D2D1::Point2F(cx + arm, cy + arm), x_br, 1.6f * s);
+            dc->DrawLine(D2D1::Point2F(cx + arm, cy - arm), D2D1::Point2F(cx - arm, cy + arm), x_br, 1.6f * s);
+            x_br->Release();
+        }
+    }
+
+    if (name && name[0] && g_rc.dwrite_factory) {
+        UINT32 nlen = (UINT32)wcslen(name);
+        float text_top = iy + ico + 8.0f * s;
+        float text_pad = 6.0f * s;
+        float text_w = (float)w - 2.0f * text_pad;
+        float text_h = (float)h - text_top - 4.0f * s;
+        if (text_w > 8.0f && text_h > 8.0f) {
+            AsTextStyle tstyle = {};
+            tstyle.font_family = L"Microsoft YaHei UI";
+            tstyle.font_size_px = 12.0f * s;
+            tstyle.font_weight = 400;
+            tstyle.color = as_rgba(255, 255, 255, 245);
+            tstyle.align = AS_TEXT_ALIGN_CENTER;
+            tstyle.ellipsis = TRUE;
+
+            IDWriteTextFormat *fmt = create_text_format(tstyle);
+            if (fmt) {
+                fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                IDWriteTextLayout *layout = nullptr;
+                if (SUCCEEDED(g_rc.dwrite_factory->CreateTextLayout(name, nlen, fmt, text_w, text_h, &layout)) && layout) {
+                    /* Soft dark shadow for crisp legibility on bright wallpapers */
+                    ID2D1SolidColorBrush *sh_br = nullptr;
+                    if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(as_rgba(0, 0, 0, 145)), &sh_br))) {
+                        dc->DrawTextLayout(D2D1::Point2F(text_pad, text_top + 1.0f * s), layout, sh_br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        sh_br->Release();
+                    }
+
+                    ID2D1SolidColorBrush *hl_br = nullptr;
+                    if (hl_start >= 0 && hl_len > 0 && (UINT32)(hl_start + hl_len) <= nlen) {
+                        DWRITE_TEXT_RANGE range = { (UINT32)hl_start, (UINT32)hl_len };
+                        layout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
+                        if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(as_rgba(0x9C, 0xD4, 0xFF, 255)), &hl_br)) && hl_br) {
+                            layout->SetDrawingEffect(hl_br, range);
+                        }
+                    }
+
+                    ID2D1SolidColorBrush *fg_br = nullptr;
+                    if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(tstyle.color), &fg_br))) {
+                        dc->DrawTextLayout(D2D1::Point2F(text_pad, text_top), layout, fg_br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        fg_br->Release();
+                    }
+                    safe_release(hl_br);
+                    layout->Release();
+                }
+                fmt->Release();
+            }
+        }
+    }
+
+    return end_surface_draw(visual, dc);
+}
+
+extern "C" BOOL as_visual_render_launchpad_add_tile(AsVisual *visual, int w, int h,
+    int icon_px, const wchar_t *label, BOOL hovered, UINT dpi)
+{
+    if (w <= 0 || h <= 0) return FALSE;
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
+    if (!dc) return FALSE;
+
+    float s = (dpi > 0) ? ((float)dpi / 96.0f) : 1.0f;
+
+    if (hovered) {
+        float rad = 14.0f * s;
+        float pad = 2.0f * s;
+        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+            D2D1::RectF(pad, pad, (float)w - pad, (float)h - pad), rad, rad);
+        ID2D1SolidColorBrush *bg_br = nullptr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(as_rgba(255, 255, 255, 26)), &bg_br))) {
+            dc->FillRoundedRectangle(rr, bg_br);
+            bg_br->Release();
+        }
+    }
+
+    float ico = (icon_px > 0) ? (float)icon_px : (72.0f * s);
+    float ix = ((float)w - ico) * 0.5f;
+    float iy = 10.0f * s;
+    float sq_r = ico * 0.24f;
+    D2D1_ROUNDED_RECT sq = D2D1::RoundedRect(
+        D2D1::RectF(ix + 2.0f * s, iy + 2.0f * s, ix + ico - 2.0f * s, iy + ico - 2.0f * s), sq_r, sq_r);
+
+    ID2D1SolidColorBrush *fill_br = nullptr;
+    if (SUCCEEDED(dc->CreateSolidColorBrush(
+            to_d2d_color(hovered ? as_rgba(255, 255, 255, 42) : as_rgba(255, 255, 255, 22)), &fill_br))) {
+        dc->FillRoundedRectangle(sq, fill_br);
+        fill_br->Release();
+    }
+
+    ID2D1StrokeStyle *dash = nullptr;
+    D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+        D2D1_LINE_JOIN_ROUND, 10.0f, D2D1_DASH_STYLE_DASH, 0.0f);
+    if (g_rc.d2d_factory) {
+        g_rc.d2d_factory->CreateStrokeStyle(&sp, nullptr, 0, &dash);
+    }
+    ID2D1SolidColorBrush *bd_br = nullptr;
+    if (SUCCEEDED(dc->CreateSolidColorBrush(
+            to_d2d_color(hovered ? as_rgba(255, 255, 255, 195) : as_rgba(255, 255, 255, 105)), &bd_br))) {
+        dc->DrawRoundedRectangle(sq, bd_br, 1.5f * s, dash);
+        bd_br->Release();
+    }
+    safe_release(dash);
+
+    /* Crisp centered "+" icon */
+    float cx = ix + ico * 0.5f;
+    float cy = iy + ico * 0.5f;
+    float arm = ico * 0.18f;
+    ID2D1SolidColorBrush *plus_br = nullptr;
+    if (SUCCEEDED(dc->CreateSolidColorBrush(
+            to_d2d_color(hovered ? as_rgba(255, 255, 255, 255) : as_rgba(255, 255, 255, 210)), &plus_br))) {
+        dc->DrawLine(D2D1::Point2F(cx - arm, cy), D2D1::Point2F(cx + arm, cy), plus_br, 2.4f * s);
+        dc->DrawLine(D2D1::Point2F(cx, cy - arm), D2D1::Point2F(cx, cy + arm), plus_br, 2.4f * s);
+        plus_br->Release();
+    }
+
+    if (label && label[0] && g_rc.dwrite_factory) {
+        float text_top = iy + ico + 8.0f * s;
+        float text_pad = 6.0f * s;
+        float text_w = (float)w - 2.0f * text_pad;
+        float text_h = (float)h - text_top - 4.0f * s;
+        if (text_w > 8.0f && text_h > 8.0f) {
+            AsTextStyle tstyle = {};
+            tstyle.font_family = L"Microsoft YaHei UI";
+            tstyle.font_size_px = 12.0f * s;
+            tstyle.font_weight = 500;
+            tstyle.color = hovered ? as_rgba(255, 255, 255, 250) : as_rgba(255, 255, 255, 200);
+            tstyle.align = AS_TEXT_ALIGN_CENTER;
+            tstyle.ellipsis = TRUE;
+            IDWriteTextFormat *fmt = create_text_format(tstyle);
+            if (fmt) {
+                fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                ID2D1SolidColorBrush *fg_br = nullptr;
+                if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(tstyle.color), &fg_br))) {
+                    D2D1_RECT_F tr = D2D1::RectF(text_pad, text_top, text_pad + text_w, text_top + text_h);
+                    dc->DrawText(label, (UINT32)wcslen(label), fmt, tr, fg_br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    fg_br->Release();
+                }
+                fmt->Release();
+            }
+        }
+    }
+
+    return end_surface_draw(visual, dc);
+}
+
+extern "C" BOOL as_visual_render_search_box(AsVisual *visual, int w, int h,
+    const wchar_t *text, const wchar_t *ime_comp, int caret_pos,
+    const wchar_t *placeholder, BOOL show_caret, BOOL clear_hovered,
+    UINT dpi, int *out_caret_x)
+{
+    if (w <= 0 || h <= 0) return FALSE;
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
+    if (!dc) return FALSE;
+
+    float s = (dpi > 0) ? ((float)dpi / 96.0f) : 1.0f;
+    float rad = 8.0f * s;
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+        D2D1::RectF(0.5f, 0.5f, (float)w - 0.5f, (float)h - 0.5f), rad, rad);
+
+    ID2D1SolidColorBrush *br = nullptr;
+    if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(as_rgba(255, 255, 255, 50)), &br))) {
+        dc->FillRoundedRectangle(rr, br);
+        br->Release();
+    }
+    if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(as_rgba(255, 255, 255, 64)), &br))) {
+        dc->DrawRoundedRectangle(rr, br, 1.0f);
+        br->Release();
+    }
+
+    float icon_w = 28.0f * s;
+    float clear_w = 26.0f * s;
+
+    /* Magnifying glass icon (Segoe Fluent Icons \uE721) */
+    {
+        wchar_t g[2] = { 0xE721, 0 };
+        AsTextStyle gs = {};
+        gs.font_family = L"Segoe Fluent Icons";
+        gs.font_size_px = 12.0f * s;
+        gs.font_weight = 400;
+        gs.color = as_rgba(255, 255, 255, 190);
+        gs.align = AS_TEXT_ALIGN_CENTER;
+        IDWriteTextFormat *gfmt = create_text_format(gs);
+        if (gfmt && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(gs.color), &br))) {
+            dc->DrawText(g, 1, gfmt, D2D1::RectF(2.0f * s, 0.0f, icon_w, (float)h), br, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            br->Release();
+        }
+        safe_release(gfmt);
+    }
+
+    size_t tlen = text ? wcslen(text) : 0;
+    size_t clen = ime_comp ? wcslen(ime_comp) : 0;
+    if (caret_pos < 0) caret_pos = 0;
+    if ((size_t)caret_pos > tlen) caret_pos = (int)tlen;
+
+    float text_x0 = icon_w;
+    float text_x1 = (float)w - (tlen > 0 ? clear_w : 10.0f * s);
+    float field_w = text_x1 - text_x0;
+    if (field_w < 12.0f) field_w = 12.0f;
+
+    float caret_screen_x = text_x0 + 1.0f;
+
+    if (tlen == 0 && clen == 0) {
+        /* Centered placeholder */
+        if (placeholder && placeholder[0]) {
+            AsTextStyle ps = {};
+            ps.font_family = L"Microsoft YaHei UI";
+            ps.font_size_px = 13.5f * s;
+            ps.font_weight = 400;
+            ps.color = as_rgba(255, 255, 255, 145);
+            ps.align = AS_TEXT_ALIGN_CENTER;
+            IDWriteTextFormat *pfmt = create_text_format(ps);
+            if (pfmt && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(ps.color), &br))) {
+                dc->DrawText(placeholder, (UINT32)wcslen(placeholder), pfmt,
+                    D2D1::RectF(0.0f, 0.0f, (float)w, (float)h), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                br->Release();
+            }
+            safe_release(pfmt);
+        }
+        if (show_caret) {
+            float cy0 = 6.0f * s;
+            float cy1 = (float)h - 6.0f * s;
+            if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(as_rgba(255, 255, 255, 235)), &br))) {
+                dc->FillRectangle(D2D1::RectF(caret_screen_x, cy0, caret_screen_x + 1.5f * s, cy1), br);
+                br->Release();
+            }
+        }
+    } else if (g_rc.dwrite_factory) {
+        wchar_t combined[384] = {0};
+        size_t pos = 0;
+        for (size_t i = 0; i < (size_t)caret_pos && pos + 1 < ARRAYSIZE(combined); i++) combined[pos++] = text[i];
+        size_t comp_start = pos;
+        for (size_t i = 0; i < clen && pos + 1 < ARRAYSIZE(combined); i++) combined[pos++] = ime_comp[i];
+        size_t comp_end = pos;
+        for (size_t i = (size_t)caret_pos; i < tlen && pos + 1 < ARRAYSIZE(combined); i++) combined[pos++] = text[i];
+        combined[pos] = 0;
+
+        AsTextStyle ts = {};
+        ts.font_family = L"Microsoft YaHei UI";
+        ts.font_size_px = 13.5f * s;
+        ts.font_weight = 400;
+        ts.color = as_rgba(255, 255, 255, 250);
+        ts.align = AS_TEXT_ALIGN_LEFT;
+        IDWriteTextFormat *tfmt = create_text_format(ts);
+        if (tfmt) {
+            IDWriteTextLayout *layout = nullptr;
+            if (SUCCEEDED(g_rc.dwrite_factory->CreateTextLayout(combined, (UINT32)pos, tfmt, 4096.0f, (float)h, &layout)) && layout) {
+                if (comp_end > comp_start) {
+                    DWRITE_TEXT_RANGE comp_range = { (UINT32)comp_start, (UINT32)(comp_end - comp_start) };
+                    layout->SetUnderline(TRUE, comp_range);
+                }
+
+                FLOAT hit_x = 0.0f, hit_y = 0.0f;
+                DWRITE_HIT_TEST_METRICS htm = {};
+                layout->HitTestTextPosition((UINT32)comp_end, FALSE, &hit_x, &hit_y, &htm);
+
+                float scroll_x = 0.0f;
+                if (hit_x > field_w - 4.0f * s) {
+                    scroll_x = hit_x - (field_w - 4.0f * s);
+                }
+                caret_screen_x = text_x0 + hit_x - scroll_x;
+
+                dc->PushAxisAlignedClip(D2D1::RectF(text_x0, 0.0f, text_x1, (float)h), D2D1_ANTIALIAS_MODE_ALIASED);
+                if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(ts.color), &br))) {
+                    dc->DrawTextLayout(D2D1::Point2F(text_x0 - scroll_x, 0.0f), layout, br, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    br->Release();
+                }
+                if (show_caret) {
+                    float cy0 = 6.0f * s;
+                    float cy1 = (float)h - 6.0f * s;
+                    if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(as_rgba(255, 255, 255, 240)), &br))) {
+                        dc->FillRectangle(D2D1::RectF(caret_screen_x, cy0, caret_screen_x + 1.5f * s, cy1), br);
+                        br->Release();
+                    }
+                }
+                dc->PopAxisAlignedClip();
+                layout->Release();
+            }
+            tfmt->Release();
+        }
+    }
+
+    /* Clear (x) button when text is present */
+    if (tlen > 0) {
+        float cx = (float)w - clear_w * 0.5f;
+        float cy = (float)h * 0.5f;
+        float cr = 7.5f * s;
+        AsColor cbg = clear_hovered ? as_rgba(255, 255, 255, 110) : as_rgba(255, 255, 255, 58);
+        if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(cbg), &br))) {
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), cr, cr), br);
+            br->Release();
+        }
+        wchar_t xg[2] = { 0xE711, 0 };
+        AsTextStyle xs = {};
+        xs.font_family = L"Segoe Fluent Icons";
+        xs.font_size_px = 7.5f * s;
+        xs.font_weight = 700;
+        xs.color = as_rgba(255, 255, 255, 240);
+        xs.align = AS_TEXT_ALIGN_CENTER;
+        IDWriteTextFormat *xfmt = create_text_format(xs);
+        if (xfmt && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(xs.color), &br))) {
+            dc->DrawText(xg, 1, xfmt, D2D1::RectF(cx - cr, cy - cr, cx + cr, cy + cr), br, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            br->Release();
+        }
+        safe_release(xfmt);
+    }
+
+    if (out_caret_x) *out_caret_x = (int)caret_screen_x;
+    return end_surface_draw(visual, dc);
+}
+
+extern "C" BOOL as_visual_render_spotlight_search(AsVisual *visual, int w, int h,
+    const wchar_t *text, const wchar_t *ime_comp, int sel_start, int sel_end,
+    int comp_start, int comp_end, const wchar_t *placeholder,
+    BOOL show_caret, BOOL clear_hovered, BOOL dark, UINT dpi, int *out_caret_x)
+{
+    if (w <= 0 || h <= 0) return FALSE;
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
+    if (!dc) return FALSE;
+
+    float s = (dpi > 0) ? ((float)dpi / 96.0f) : 1.0f;
+    float icon_x0 = 14.0f * s;
+    float icon_w = 34.0f * s;
+    float clear_w = 34.0f * s;
+
+    AsColor fg_primary = dark ? as_rgba(246, 246, 248, 255) : as_rgba(18, 18, 20, 255);
+    AsColor fg_muted = dark ? as_rgba(235, 235, 242, 118) : as_rgba(40, 40, 48, 120);
+    AsColor fg_glyph = dark ? as_rgba(238, 238, 244, 188) : as_rgba(36, 36, 44, 185);
+    AsColor sel_bg = dark ? as_rgba(10, 132, 255, 115) : as_rgba(10, 132, 255, 76);
+
+    ID2D1SolidColorBrush *br = nullptr;
+
+    /* Search icon (\uE721) */
+    {
+        wchar_t g[2] = { 0xE721, 0 };
+        AsTextStyle gs = {};
+        gs.font_family = L"Segoe Fluent Icons";
+        gs.font_size_px = 20.0f * s;
+        gs.font_weight = 400;
+        gs.color = fg_glyph;
+        gs.align = AS_TEXT_ALIGN_CENTER;
+        IDWriteTextFormat *gfmt = create_text_format(gs);
+        if (gfmt && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(fg_glyph), &br))) {
+            dc->DrawText(g, 1, gfmt, D2D1::RectF(icon_x0, 0.0f, icon_x0 + icon_w, (float)h), br, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            br->Release();
+        }
+        safe_release(gfmt);
+    }
+
+    size_t tlen = text ? wcslen(text) : 0;
+    size_t clen = ime_comp ? wcslen(ime_comp) : 0;
+    if (sel_start < 0) sel_start = 0;
+    if (sel_end < 0) sel_end = 0;
+    if ((size_t)sel_start > tlen) sel_start = (int)tlen;
+    if ((size_t)sel_end > tlen) sel_end = (int)tlen;
+    if (sel_start > sel_end) { int tmp = sel_start; sel_start = sel_end; sel_end = tmp; }
+
+    float text_x0 = icon_x0 + icon_w + 6.0f * s;
+    float text_x1 = (float)w - ((tlen > 0 || clen > 0) ? (clear_w + 10.0f * s) : 16.0f * s);
+    float field_w = text_x1 - text_x0;
+    if (field_w < 20.0f) field_w = 20.0f;
+
+    float caret_screen_x = text_x0 + 1.0f;
+
+    if (tlen == 0 && clen == 0) {
+        if (placeholder && placeholder[0]) {
+            AsTextStyle ps = {};
+            ps.font_family = L"Microsoft YaHei UI";
+            ps.font_size_px = 20.0f * s;
+            ps.font_weight = 400;
+            ps.color = fg_muted;
+            ps.align = AS_TEXT_ALIGN_LEFT;
+            IDWriteTextFormat *pfmt = create_text_format(ps);
+            if (pfmt && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(fg_muted), &br))) {
+                dc->DrawText(placeholder, (UINT32)wcslen(placeholder), pfmt,
+                    D2D1::RectF(text_x0, 0.0f, text_x1, (float)h), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                br->Release();
+            }
+            safe_release(pfmt);
+        }
+        if (show_caret) {
+            float cy0 = 13.0f * s;
+            float cy1 = (float)h - 13.0f * s;
+            if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(as_rgba(10, 132, 255, 255)), &br))) {
+                dc->FillRectangle(D2D1::RectF(caret_screen_x, cy0, caret_screen_x + 2.0f * s, cy1), br);
+                br->Release();
+            }
+        }
+    } else if (g_rc.dwrite_factory) {
+        /* Build display buffer: if IMM ime_comp is active, splice it at sel_end; otherwise TSF already put it in text */
+        wchar_t combined[512] = {0};
+        size_t pos = 0;
+        size_t ul_start = 0, ul_end = 0;
+        size_t caret_pos_comb = (size_t)sel_end;
+
+        if (clen > 0) {
+            for (size_t i = 0; i < (size_t)sel_end && pos + 1 < ARRAYSIZE(combined); i++) combined[pos++] = text[i];
+            ul_start = pos;
+            for (size_t i = 0; i < clen && pos + 1 < ARRAYSIZE(combined); i++) combined[pos++] = ime_comp[i];
+            ul_end = pos;
+            caret_pos_comb = pos;
+            for (size_t i = (size_t)sel_end; i < tlen && pos + 1 < ARRAYSIZE(combined); i++) combined[pos++] = text[i];
+            combined[pos] = 0;
+        } else {
+            pos = (tlen < ARRAYSIZE(combined) - 1) ? tlen : (ARRAYSIZE(combined) - 1);
+            memcpy(combined, text, pos * sizeof(wchar_t));
+            combined[pos] = 0;
+            if (comp_end > comp_start && comp_start >= 0 && (size_t)comp_end <= pos) {
+                ul_start = (size_t)comp_start;
+                ul_end = (size_t)comp_end;
+            }
+            caret_pos_comb = (size_t)sel_end;
+            if (caret_pos_comb > pos) caret_pos_comb = pos;
+        }
+
+        AsTextStyle ts = {};
+        ts.font_family = L"Microsoft YaHei UI";
+        ts.font_size_px = 20.0f * s;
+        ts.font_weight = 400;
+        ts.color = fg_primary;
+        ts.align = AS_TEXT_ALIGN_LEFT;
+        IDWriteTextFormat *tfmt = create_text_format(ts);
+        if (tfmt) {
+            IDWriteTextLayout *layout = nullptr;
+            if (SUCCEEDED(g_rc.dwrite_factory->CreateTextLayout(combined, (UINT32)pos, tfmt, 8192.0f, (float)h, &layout)) && layout) {
+                if (ul_end > ul_start) {
+                    DWRITE_TEXT_RANGE ur = { (UINT32)ul_start, (UINT32)(ul_end - ul_start) };
+                    layout->SetUnderline(TRUE, ur);
+                }
+
+                FLOAT hit_x = 0.0f, hit_y = 0.0f;
+                DWRITE_HIT_TEST_METRICS htm = {};
+                layout->HitTestTextPosition((UINT32)caret_pos_comb, FALSE, &hit_x, &hit_y, &htm);
+
+                float scroll_x = 0.0f;
+                if (hit_x > field_w - 6.0f * s) {
+                    scroll_x = hit_x - (field_w - 6.0f * s);
+                }
+                caret_screen_x = text_x0 + hit_x - scroll_x;
+
+                dc->PushAxisAlignedClip(D2D1::RectF(text_x0, 0.0f, text_x1, (float)h), D2D1_ANTIALIAS_MODE_ALIASED);
+
+                /* Selection highlight when non-empty range is selected */
+                if (clen == 0 && sel_end > sel_start) {
+                    FLOAT sx0 = 0.0f, sy0 = 0.0f, sx1 = 0.0f, sy1 = 0.0f;
+                    DWRITE_HIT_TEST_METRICS m0 = {}, m1 = {};
+                    layout->HitTestTextPosition((UINT32)sel_start, FALSE, &sx0, &sy0, &m0);
+                    layout->HitTestTextPosition((UINT32)sel_end, FALSE, &sx1, &sy1, &m1);
+                    if (sx1 > sx0 && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(sel_bg), &br))) {
+                        D2D1_ROUNDED_RECT srr = D2D1::RoundedRect(
+                            D2D1::RectF(text_x0 + sx0 - scroll_x, 10.0f * s, text_x0 + sx1 - scroll_x, (float)h - 10.0f * s),
+                            4.0f * s, 4.0f * s);
+                        dc->FillRoundedRectangle(srr, br);
+                        br->Release();
+                    }
+                }
+
+                if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(fg_primary), &br))) {
+                    dc->DrawTextLayout(D2D1::Point2F(text_x0 - scroll_x, 0.0f), layout, br, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    br->Release();
+                }
+
+                if (show_caret) {
+                    float cy0 = 13.0f * s;
+                    float cy1 = (float)h - 13.0f * s;
+                    if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(as_rgba(10, 132, 255, 255)), &br))) {
+                        dc->FillRectangle(D2D1::RectF(caret_screen_x, cy0, caret_screen_x + 2.0f * s, cy1), br);
+                        br->Release();
+                    }
+                }
+
+                dc->PopAxisAlignedClip();
+                layout->Release();
+            }
+            tfmt->Release();
+        }
+    }
+
+    /* Clear (x) button when query is non-empty */
+    if (tlen > 0 || clen > 0) {
+        float cx = (float)w - clear_w * 0.5f - 10.0f * s;
+        float cy = (float)h * 0.5f;
+        float cr = 9.0f * s;
+        AsColor cbg = dark
+            ? (clear_hovered ? as_rgba(255, 255, 255, 92) : as_rgba(255, 255, 255, 42))
+            : (clear_hovered ? as_rgba(0, 0, 0, 56) : as_rgba(0, 0, 0, 26));
+        if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(cbg), &br))) {
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), cr, cr), br);
+            br->Release();
+        }
+        wchar_t xg[2] = { 0xE711, 0 };
+        AsTextStyle xs = {};
+        xs.font_family = L"Segoe Fluent Icons";
+        xs.font_size_px = 8.5f * s;
+        xs.font_weight = 700;
+        xs.color = dark ? as_rgba(246, 246, 248, 245) : as_rgba(28, 28, 32, 235);
+        xs.align = AS_TEXT_ALIGN_CENTER;
+        IDWriteTextFormat *xfmt = create_text_format(xs);
+        if (xfmt && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(xs.color), &br))) {
+            dc->DrawText(xg, 1, xfmt, D2D1::RectF(cx - cr, cy - cr, cx + cr, cy + cr), br, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            br->Release();
+        }
+        safe_release(xfmt);
+    }
+
+    if (out_caret_x) *out_caret_x = (int)caret_screen_x;
+    return end_surface_draw(visual, dc);
+}
+
+extern "C" BOOL as_visual_render_spotlight_row(AsVisual *visual, int w, int h,
+    const AsBitmap *icon, wchar_t fallback_glyph,
+    const wchar_t *title, const wchar_t *subtitle,
+    int hl_start, int hl_len, BOOL is_calculator, BOOL selected, BOOL dark, UINT dpi)
+{
+    if (w <= 0 || h <= 0) return FALSE;
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
+    if (!dc) return FALSE;
+
+    float s = (dpi > 0) ? ((float)dpi / 96.0f) : 1.0f;
+    ID2D1SolidColorBrush *br = nullptr;
+
+    if (selected) {
+        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+            D2D1::RectF(0.0f, 0.0f, (float)w, (float)h), 8.0f * s, 8.0f * s);
+        if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(as_rgba(10, 132, 255, 245)), &br))) {
+            dc->FillRoundedRectangle(rr, br);
+            br->Release();
+        }
+    }
+
+    /* Icon slot (left 44 CSS px) */
+    float icon_col_w = 44.0f * s;
+    float icon_sz = 28.0f * s;
+    if (icon && icon->pixels && icon->width > 0 && icon->height > 0) {
+        D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_NONE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f, 96.0f);
+        ID2D1Bitmap1 *d2d_bmp = nullptr;
+        D2D1_SIZE_U src_sz = D2D1::SizeU((UINT32)icon->width, (UINT32)icon->height);
+        if (SUCCEEDED(dc->CreateBitmap(src_sz, icon->pixels, (UINT32)icon->stride, &props, &d2d_bmp)) && d2d_bmp) {
+            float ix = (icon_col_w - icon_sz) * 0.5f + 4.0f * s;
+            float iy = ((float)h - icon_sz) * 0.5f;
+            D2D1_RECT_F dst = D2D1::RectF(ix, iy, ix + icon_sz, iy + icon_sz);
+            dc->DrawBitmap(d2d_bmp, &dst, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr, nullptr);
+            d2d_bmp->Release();
+        }
+    } else if (fallback_glyph) {
+        wchar_t gs[2] = { fallback_glyph, 0 };
+        AsColor gcol = selected
+            ? as_rgba(255, 255, 255, 255)
+            : (is_calculator ? as_rgba(10, 132, 255, 255)
+                             : (dark ? as_rgba(232, 232, 240, 225) : as_rgba(44, 44, 52, 220)));
+        AsTextStyle gstyle = {};
+        gstyle.font_family = L"Segoe Fluent Icons";
+        gstyle.font_size_px = 19.0f * s;
+        gstyle.font_weight = 400;
+        gstyle.color = gcol;
+        gstyle.align = AS_TEXT_ALIGN_CENTER;
+        IDWriteTextFormat *gfmt = create_text_format(gstyle);
+        if (gfmt && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(gcol), &br))) {
+            dc->DrawText(gs, 1, gfmt, D2D1::RectF(4.0f * s, 0.0f, icon_col_w + 4.0f * s, (float)h), br, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            br->Release();
+        }
+        safe_release(gfmt);
+    }
+
+    AsColor title_col = selected
+        ? as_rgba(255, 255, 255, 255)
+        : (dark ? as_rgba(244, 244, 248, 255) : as_rgba(18, 18, 22, 255));
+    AsColor hl_col = selected
+        ? as_rgba(255, 255, 255, 255)
+        : (dark ? as_rgba(100, 192, 255, 255) : as_rgba(0, 102, 214, 255));
+    AsColor sub_col = selected
+        ? as_rgba(255, 255, 255, 215)
+        : (dark ? as_rgba(204, 204, 214, 155) : as_rgba(72, 72, 82, 165));
+
+    float right_pad = 12.0f * s;
+    float sub_w = 0.0f;
+    float max_sub_w = 290.0f * s;
+    if (subtitle && subtitle[0]) {
+        AsTextStyle sstyle = {};
+        sstyle.font_family = L"Microsoft YaHei UI";
+        sstyle.font_size_px = 12.0f * s;
+        sstyle.font_weight = 400;
+        sstyle.color = sub_col;
+        sstyle.align = AS_TEXT_ALIGN_RIGHT;
+        sstyle.ellipsis = TRUE;
+        SIZE ssz = {0, 0};
+        if (as_visual_measure_text(subtitle, sstyle, max_sub_w, (float)h, &ssz)) {
+            sub_w = (float)ssz.cx + 12.0f * s;
+            if (sub_w > max_sub_w) sub_w = max_sub_w;
+        }
+        IDWriteTextFormat *sfmt = create_text_format(sstyle);
+        if (sfmt && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(sub_col), &br))) {
+            D2D1_RECT_F sr = D2D1::RectF((float)w - right_pad - sub_w, 0.0f, (float)w - right_pad, (float)h);
+            dc->DrawText(subtitle, (UINT32)wcslen(subtitle), sfmt, sr, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            br->Release();
+        }
+        safe_release(sfmt);
+    }
+
+    /* Title with optional bold/accent match highlight */
+    float tx0 = icon_col_w + 8.0f * s;
+    float tx1 = (float)w - right_pad - (sub_w > 0.0f ? sub_w + 8.0f * s : 0.0f);
+    if (title && title[0] && tx1 > tx0 + 16.0f && g_rc.dwrite_factory) {
+        AsTextStyle tstyle = {};
+        tstyle.font_family = L"Microsoft YaHei UI";
+        tstyle.font_size_px = is_calculator ? (18.0f * s) : (14.0f * s);
+        tstyle.font_weight = is_calculator ? 600 : 400;
+        tstyle.color = title_col;
+        tstyle.align = AS_TEXT_ALIGN_LEFT;
+        tstyle.ellipsis = TRUE;
+
+        IDWriteTextFormat *tfmt = create_text_format(tstyle);
+        if (tfmt) {
+            size_t tlen = wcslen(title);
+            IDWriteTextLayout *layout = nullptr;
+            if (SUCCEEDED(g_rc.dwrite_factory->CreateTextLayout(
+                    title, (UINT32)tlen, tfmt, tx1 - tx0, (float)h, &layout)) && layout) {
+                ID2D1SolidColorBrush *hl_br = nullptr;
+                if (!is_calculator && hl_start >= 0 && hl_len > 0 && (size_t)(hl_start + hl_len) <= tlen) {
+                    DWRITE_TEXT_RANGE hr = { (UINT32)hl_start, (UINT32)hl_len };
+                    layout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, hr);
+                    if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(hl_col), &hl_br)) && hl_br) {
+                        layout->SetDrawingEffect(hl_br, hr);
+                    }
+                }
+                if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(title_col), &br))) {
+                    dc->DrawTextLayout(D2D1::Point2F(tx0, 0.0f), layout, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    br->Release();
+                }
+                safe_release(hl_br);
+                layout->Release();
+            }
+            tfmt->Release();
+        }
+    }
+
+    return end_surface_draw(visual, dc);
+}
+
+/* --- Direct2D HWND Canvas (normal resizable windows using the shared D2D/DWrite/WIC engine) --- */
+
+struct AsCanvas {
+    HWND hwnd;
+    ID2D1HwndRenderTarget *rt;
+    ID2D1SolidColorBrush *brush;
+    int width;
+    int height;
+};
+
+static BOOL canvas_ensure_target(AsCanvas *c)
+{
+    if (!c || !c->hwnd || !IsWindow(c->hwnd) || !g_rc.d2d_factory) return FALSE;
+    if (c->rt && c->brush) return TRUE;
+
+    RECT rc = {0, 0, 0, 0};
+    GetClientRect(c->hwnd, &rc);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+
+    D2D1_RENDER_TARGET_PROPERTIES rt_props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+        96.0f, 96.0f);
+    D2D1_HWND_RENDER_TARGET_PROPERTIES hwnd_props = D2D1::HwndRenderTargetProperties(
+        c->hwnd, D2D1::SizeU((UINT32)w, (UINT32)h), D2D1_PRESENT_OPTIONS_NONE);
+
+    if (FAILED(g_rc.d2d_factory->CreateHwndRenderTarget(&rt_props, &hwnd_props, &c->rt)) || !c->rt) {
+        return FALSE;
+    }
+    c->rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+    c->rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    if (FAILED(c->rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &c->brush)) || !c->brush) {
+        safe_release(c->rt);
+        return FALSE;
+    }
+    c->width = w;
+    c->height = h;
+    return TRUE;
+}
+
+extern "C" AsCanvas *as_canvas_create(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd) || !g_rc.d2d_factory) return nullptr;
+    AsCanvas *c = (AsCanvas *)calloc(1, sizeof(AsCanvas));
+    if (!c) return nullptr;
+    c->hwnd = hwnd;
+    if (!canvas_ensure_target(c)) {
+        free(c);
+        return nullptr;
+    }
+    g_rc.live_windows++;
+    return c;
+}
+
+extern "C" void as_canvas_destroy(AsCanvas *canvas)
+{
+    if (!canvas) return;
+    safe_release(canvas->brush);
+    safe_release(canvas->rt);
+    free(canvas);
+    g_rc.live_windows--;
+}
+
+extern "C" void as_canvas_set_dark_frame(HWND hwnd, BOOL dark_frame)
+{
+    if (!hwnd || !IsWindow(hwnd)) return;
+    int dark_val = dark_frame ? 1 : 0;
+    DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_val, sizeof(dark_val));
+    int corner = (int)AS_CORNER_ROUND;
+    DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+}
+
+extern "C" BOOL as_canvas_resize(AsCanvas *canvas, int width_px, int height_px)
+{
+    if (!canvas) return FALSE;
+    if (width_px < 1) width_px = 1;
+    if (height_px < 1) height_px = 1;
+    canvas->width = width_px;
+    canvas->height = height_px;
+    if (!canvas->rt) return canvas_ensure_target(canvas);
+    HRESULT hr = canvas->rt->Resize(D2D1::SizeU((UINT32)width_px, (UINT32)height_px));
+    if (hr == D2DERR_RECREATE_TARGET) {
+        safe_release(canvas->brush);
+        safe_release(canvas->rt);
+        return canvas_ensure_target(canvas);
+    }
+    return SUCCEEDED(hr);
+}
+
+extern "C" BOOL as_canvas_begin(AsCanvas *canvas, AsColor clear_color)
+{
+    if (!canvas || !canvas_ensure_target(canvas)) return FALSE;
+    canvas->rt->BeginDraw();
+    canvas->rt->SetTransform(D2D1::Matrix3x2F::Identity());
+    canvas->rt->Clear(to_d2d_color(clear_color));
+    return TRUE;
+}
+
+extern "C" BOOL as_canvas_end(AsCanvas *canvas)
+{
+    if (!canvas || !canvas->rt) return FALSE;
+    HRESULT hr = canvas->rt->EndDraw();
+    if (hr == D2DERR_RECREATE_TARGET) {
+        safe_release(canvas->brush);
+        safe_release(canvas->rt);
+        return FALSE;
+    }
+    return SUCCEEDED(hr);
+}
+
+extern "C" void as_canvas_push_clip(AsCanvas *canvas, float x, float y, float w, float h)
+{
+    if (!canvas || !canvas->rt) return;
+    canvas->rt->PushAxisAlignedClip(
+        D2D1::RectF(x, y, x + w, y + h), D2D1_ANTIALIAS_MODE_ALIASED);
+}
+
+extern "C" void as_canvas_pop_clip(AsCanvas *canvas)
+{
+    if (!canvas || !canvas->rt) return;
+    canvas->rt->PopAxisAlignedClip();
+}
+
+extern "C" void as_canvas_fill_rect(AsCanvas *canvas, float x, float y, float w, float h, AsColor fill)
+{
+    if (!canvas || !canvas->rt || !canvas->brush || fill.a == 0) return;
+    canvas->brush->SetColor(to_d2d_color(fill));
+    canvas->rt->FillRectangle(D2D1::RectF(x, y, x + w, y + h), canvas->brush);
+}
+
+extern "C" void as_canvas_round_rect(AsCanvas *canvas, float x, float y, float w, float h, float radius,
+    AsColor fill, AsColor border, float border_px)
+{
+    if (!canvas || !canvas->rt || !canvas->brush) return;
+    float inset = border.a > 0 && border_px > 0.0f ? border_px * 0.5f : 0.0f;
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+        D2D1::RectF(x + inset, y + inset, x + w - inset, y + h - inset), radius, radius);
+    if (fill.a > 0) {
+        canvas->brush->SetColor(to_d2d_color(fill));
+        canvas->rt->FillRoundedRectangle(&rr, canvas->brush);
+    }
+    if (border.a > 0 && border_px > 0.0f) {
+        canvas->brush->SetColor(to_d2d_color(border));
+        canvas->rt->DrawRoundedRectangle(&rr, canvas->brush, border_px);
+    }
+}
+
+extern "C" void as_canvas_fill_ellipse(AsCanvas *canvas, float cx, float cy, float rx, float ry, AsColor fill)
+{
+    if (!canvas || !canvas->rt || !canvas->brush || fill.a == 0) return;
+    canvas->brush->SetColor(to_d2d_color(fill));
+    canvas->rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rx, ry), canvas->brush);
+}
+
+extern "C" void as_canvas_line(AsCanvas *canvas, float x1, float y1, float x2, float y2, AsColor color, float stroke_px)
+{
+    if (!canvas || !canvas->rt || !canvas->brush || color.a == 0) return;
+    canvas->brush->SetColor(to_d2d_color(color));
+    canvas->rt->DrawLine(D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2), canvas->brush, stroke_px);
+}
+
+extern "C" void as_canvas_draw_text(AsCanvas *canvas, float x, float y, float w, float h,
+    const wchar_t *text, AsTextStyle style, BOOL wrap)
+{
+    if (!canvas || !canvas->rt || !canvas->brush || !text || !text[0]) return;
+    IDWriteTextFormat *fmt = create_text_format(style);
+    if (!fmt) return;
+    if (wrap) {
+        fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    }
+    canvas->brush->SetColor(to_d2d_color(style.color));
+    canvas->rt->DrawText(
+        text, (UINT32)wcslen(text), fmt,
+        D2D1::RectF(x, y, x + w, y + h),
+        canvas->brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    fmt->Release();
+}
+
+extern "C" void as_canvas_draw_bitmap(AsCanvas *canvas, const AsBitmap *bmp, float x, float y, float w, float h)
+{
+    if (!canvas || !canvas->rt || !bmp || !bmp->pixels || bmp->width <= 0 || bmp->height <= 0) return;
+    D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f);
+    ID2D1Bitmap *d2d_bmp = nullptr;
+    if (SUCCEEDED(canvas->rt->CreateBitmap(
+            D2D1::SizeU((UINT32)bmp->width, (UINT32)bmp->height),
+            bmp->pixels, (UINT32)bmp->stride, &props, &d2d_bmp)) && d2d_bmp) {
+        canvas->rt->DrawBitmap(
+            d2d_bmp,
+            D2D1::RectF(x, y, x + w, y + h),
+            1.0f,
+            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+            nullptr);
+        d2d_bmp->Release();
+    }
+}

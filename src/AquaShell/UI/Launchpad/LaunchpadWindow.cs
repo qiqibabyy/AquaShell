@@ -199,7 +199,14 @@ public sealed partial class LaunchpadWindow : Window
         return IntPtr.Zero;
     }
 
-    private void OnCatalogChanged() => _dirty = true;
+    private void OnCatalogChanged()
+    {
+        _dirty = true;
+        if (!IsOpen) return;
+        Rebuild();
+        GoToPage(_page, animate: false);
+        ApplySearch();
+    }
 
     private void LaunchAndClose(AppEntry app)
     {

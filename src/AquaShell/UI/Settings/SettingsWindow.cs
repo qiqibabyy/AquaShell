@@ -101,22 +101,30 @@ public sealed partial class SettingsWindow : Window
     private void BuildGeneral(StackPanel p)
     {
         p.Children.Add(Header("常规"));
-        p.Children.Add(Card(
-            Toggle("登录 Windows 时启动 AquaShell", Autostart.IsEnabled(), v => { Autostart.Set(v); Save(c => c.General.StartOnBoot = v); }),
+        var general = new List<UIElement>
+        {
             Combo("外观", new[] { ("跟随系统", "system"), ("浅色", "light"), ("深色", "dark") }, Cfg.General.Theme, v => Save(c => c.General.Theme = v)),
             Combo("语言", new[] { ("简体中文", "zh-CN") }, Cfg.General.Language, v => Save(c => c.General.Language = v), "英文界面已预留，后续版本提供"),
             Toggle("自动隐藏 Windows 任务栏", Cfg.General.HideSystemTaskbar, v => Save(c => c.General.HideSystemTaskbar = v), "运行期间把系统任务栏设为自动隐藏，退出时还原"),
             Toggle("退出时恢复任务栏", Cfg.General.RestoreTaskbarOnExit, v => Save(c => c.General.RestoreTaskbarOnExit = v)),
-            Toggle("减少动画", Cfg.General.DisableAnimations, v => Save(c => c.General.DisableAnimations = v), "关闭后所有动画时长为 0；也会遵循 Windows 的“动画效果”设置")));
+            Toggle("减少动画", Cfg.General.DisableAnimations, v => Save(c => c.General.DisableAnimations = v), "开启后跳过动画，也会遵循 Windows 的“动画效果”设置"),
+        };
+        if (!_host.IsPanelOnly)
+            general.Insert(0, Toggle("登录 Windows 时启动 AquaShell", Autostart.IsEnabled(),
+                v => { Autostart.Set(v); Save(c => c.General.StartOnBoot = v); }));
+        p.Children.Add(Card(general.ToArray()));
 
         if (_host.TaskbarProblem is { } problem) p.Children.Add(Note("任务栏：" + problem));
 
-        p.Children.Add(Section("恢复"));
-        p.Children.Add(Note("如果任务栏没有回来，或最大化窗口顶部被遮挡，可以用下面的按钮修复。“重启资源管理器”会让桌面闪一下。"));
-        p.Children.Add(Buttons(
-            Button("修复任务栏", () => _host.RepairTaskbar(restartExplorer: false)),
-            Button("修复并重启资源管理器", () => ConfirmDialog.Ask("重启资源管理器？", "桌面和任务栏会短暂消失再出现。", "重启", () => _host.RepairTaskbar(restartExplorer: true))),
-            Button("恢复 Windows 默认桌面并退出", () => _host.RestoreDesktopAndExit())));
+        if (!_host.IsPanelOnly)
+        {
+            p.Children.Add(Section("恢复"));
+            p.Children.Add(Note("如果任务栏没有回来，或最大化窗口顶部被遮挡，可以用下面的按钮修复。“重启资源管理器”会让桌面闪一下。"));
+            p.Children.Add(Buttons(
+                Button("修复任务栏", () => _host.RepairTaskbar(restartExplorer: false)),
+                Button("修复并重启资源管理器", () => ConfirmDialog.Ask("重启资源管理器？", "桌面和任务栏会短暂消失再出现。", "重启", () => _host.RepairTaskbar(restartExplorer: true))),
+                Button("恢复 Windows 默认桌面并退出", () => _host.RestoreDesktopAndExit())));
+        }
 
         p.Children.Add(Section("文件"));
         p.Children.Add(Buttons(

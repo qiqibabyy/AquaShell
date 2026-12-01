@@ -1,0 +1,141 @@
+#ifndef AQUASHELL_CORE_CONFIG_H
+#define AQUASHELL_CORE_CONFIG_H
+
+#include "../native/win32_common.h"
+
+enum {
+    AS_CONFIG_SCHEMA_VERSION = 1,
+    AS_MAX_PINNED_APPS = 48,
+    AS_MAX_MENUBAR_ITEMS = 12,
+    AS_MAX_SPOTLIGHT_PATHS = 16,
+    AS_MAX_RECENT_APPS = 20,
+    AS_CONFIG_EXTRA_JSON_CAP = 8192
+};
+
+typedef enum {
+    AS_THEME_SYSTEM = 0,
+    AS_THEME_LIGHT = 1,
+    AS_THEME_DARK = 2
+} AsThemeMode;
+
+typedef enum {
+    AS_MONITOR_PRIMARY = 0,
+    AS_MONITOR_CURSOR = 1
+} AsMonitorMode;
+
+typedef struct {
+    wchar_t id[260];
+    wchar_t name[128];
+    wchar_t kind[24];
+    wchar_t target[AS_PATH_CAP];
+    wchar_t args[256];
+    wchar_t working_directory[AS_PATH_CAP];
+    wchar_t app_user_model_id[160];
+    wchar_t icon_cache_key[320];
+    BOOL show_in_launchpad;
+} AsPinnedApp;
+
+typedef struct {
+    char language[16];
+    AsThemeMode theme;
+    BOOL start_on_boot;
+    BOOL hide_system_taskbar;
+    BOOL restore_taskbar_on_exit;
+    BOOL disable_animations;
+    BOOL first_run_completed;
+} AsGeneralConfig;
+
+typedef struct {
+    int icon_size;
+    BOOL magnification_enabled;
+    double magnification_max_scale;
+    int magnification_range;
+    BOOL auto_hide;
+    char position[16];
+    AsMonitorMode monitor;
+    BOOL show_running_indicator;
+    BOOL show_recycle_bin;
+    BOOL show_unpinned_running_apps;
+    BOOL click_minimizes_if_frontmost;
+    AsPinnedApp pinned[AS_MAX_PINNED_APPS];
+    int pinned_count;
+} AsDockConfig;
+
+typedef struct {
+    BOOL enabled;
+    int height;
+    AsMonitorMode monitor;
+    wchar_t clock_format[64];
+    BOOL show_seconds;
+    BOOL tray_icons;      /* host Windows notification-area icons in the menu bar */
+    char items[AS_MAX_MENUBAR_ITEMS][24];
+    int item_count;
+} AsMenuBarConfig;
+
+typedef struct {
+    int columns;
+    int rows;
+    char open_with[32];
+    char hotkey[32];
+    char click_to_open[16];
+    BOOL show_all_shortcuts;
+} AsLaunchpadConfig;
+
+typedef struct {
+    char hotkey[32];
+    BOOL search_files;
+    int search_depth;
+    int max_index_entries;
+    wchar_t paths[AS_MAX_SPOTLIGHT_PATHS][AS_PATH_CAP];
+    int path_count;
+    BOOL enable_calculator;
+    BOOL disable_in_fullscreen;
+} AsSpotlightConfig;
+
+typedef struct {
+    wchar_t app_ids[AS_MAX_RECENT_APPS][320];
+    int count;
+} AsRecentConfig;
+
+typedef struct {
+    int schema_version;
+    AsGeneralConfig general;
+    AsDockConfig dock;
+    AsMenuBarConfig menu_bar;
+    AsLaunchpadConfig launchpad;
+    AsSpotlightConfig spotlight;
+    AsRecentConfig recent;
+    /* Raw comma-free JSON entries ("key": <raw_value>) for unknown top-level fields */
+    char extra_root_fields[AS_CONFIG_EXTRA_JSON_CAP];
+} AsConfig;
+
+void as_config_init_defaults(AsConfig *cfg);
+void as_config_normalize(AsConfig *cfg);
+
+BOOL as_config_parse_json(const char *json_utf8, size_t len, AsConfig *out_cfg);
+size_t as_config_serialize_json(const AsConfig *cfg, char *out_utf8, size_t out_cap);
+
+BOOL as_config_save_to_path(const wchar_t *path, const AsConfig *cfg);
+BOOL as_config_load_from_path(const wchar_t *path, AsConfig *out_cfg,
+    BOOL *out_created_fresh, wchar_t *out_corrupt_backup, size_t backup_cap);
+
+BOOL as_config_recent_push(AsConfig *cfg, const wchar_t *app_id);
+
+/* Singleton runtime store with debounced disk writes and external change detection */
+BOOL as_config_store_init(BOOL read_only_mode);
+void as_config_store_shutdown(void);
+const AsConfig *as_config_store_get(void);
+AsConfig *as_config_store_begin_edit(void);
+BOOL as_config_store_commit_edit(BOOL immediate_flush);
+BOOL as_config_store_was_created_fresh(void);
+const wchar_t *as_config_store_corrupt_backup(void);
+void as_config_store_record_recent(const wchar_t *app_id);
+BOOL as_config_store_is_dirty(void);
+BOOL as_config_store_flush(void);
+BOOL as_config_store_reload_if_changed(void);
+
+BOOL as_config_load(const wchar_t *path_or_null, AsConfig *out_cfg);
+BOOL as_config_save(const wchar_t *path_or_null, const AsConfig *cfg);
+BOOL as_theme_is_dark(AsThemeMode mode);
+
+#endif

@@ -25,6 +25,7 @@ public sealed partial class LaunchpadWindow
     private readonly UniformGrid _resultsGrid = new() { VerticalAlignment = VerticalAlignment.Top };
     private readonly TextBlock _empty = new() { Text = "没有找到应用", FontSize = 16, Opacity = 0.7, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
     private List<AppEntry> _searchResults = new();
+    private IReadOnlyList<AppEntry> _pagedApps = Array.Empty<AppEntry>();
     private bool _dirty = true;
     private (double, double) _builtFor;
     private int _page;
@@ -72,15 +73,14 @@ public sealed partial class LaunchpadWindow
         _strip.Children.Clear();
         var (cols, rows) = GridSize();
         int perPage = cols * rows;
-        var apps = _catalog.Apps;
-        _pageCount = Math.Max(1, (apps.Count + perPage - 1) / perPage);
+        _pagedApps = _catalog.Apps;
+        _pageCount = Math.Max(1, (_pagedApps.Count + perPage - 1) / perPage);
         double pageWidth = _viewport.ActualWidth;
-        double gridWidth = Math.Min(pageWidth - 160, cols * 150);
+        double gridWidth = Math.Clamp(pageWidth - 160, 0, cols * 150);
 
         for (int p = 0; p < _pageCount; p++)
         {
             var grid = new UniformGrid { Columns = cols, Rows = rows, Width = gridWidth, Height = rows * CellHeight, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-            foreach (var app in apps.Skip(p * perPage).Take(perPage)) grid.Children.Add(BuildTile(app, null));
             var page = new Grid { Width = pageWidth, Height = _viewport.ActualHeight };
             page.Children.Add(grid);
             _strip.Children.Add(page);
@@ -143,10 +143,33 @@ public sealed partial class LaunchpadWindow
 
     private void GoToPage(int page, bool animate)
     {
+        if (_strip.Children.Count == 0) return;
         page = Math.Clamp(page, 0, _pageCount - 1);
+        double width = _viewport.ActualWidth;
+        double position = width > 0 ? -_stripShift.X / width : page;
+        bool slide = animate && Math.Abs(page - position) is > 0 and <= 1;
+        int from = slide ? (int)(page > position ? Math.Floor(position) : Math.Ceiling(position)) : page;
+        from = Math.Clamp(from, 0, _pageCount - 1);
+
+        // Only the pages involved in a one-page slide need app tiles. A jump between
+        // distant dots goes straight to its destination without loading intervening icons.
+        for (int i = 0; i < _pageCount; i++)
+        {
+            var grid = PageGrid(i);
+            if (i != page && i != from)
+            {
+                grid.Children.Clear();
+                continue;
+            }
+            if (grid.Children.Count != 0) continue;
+            int perPage = grid.Rows * grid.Columns;
+            foreach (var app in _pagedApps.Skip(i * perPage).Take(perPage))
+                grid.Children.Add(BuildTile(app, null));
+        }
+
         _page = page;
-        double to = -page * _viewport.ActualWidth;
-        if (animate)
+        double to = -page * width;
+        if (slide)
             _stripShift.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(to, ThemeManager.Ms(240)) { EasingFunction = ThemeManager.Ease });
         else
         {
@@ -154,6 +177,45 @@ public sealed partial class LaunchpadWindow
             _stripShift.X = to;
         }
         for (int i = 0; i < _dots.Children.Count; i++) ((Ellipse)_dots.Children[i]).Opacity = i == page ? 0.95 : 0.35;
+    }
+
+    private UniformGrid PageGrid(int index) => (UniformGrid)((Grid)_strip.Children[index]).Children[0];
+
+    internal async Task VerifyPagingForSelfTest()
+    {
+        VerifyPage(0, maxLoadedPages: 1);
+        if (_pageCount <= 1) return;
+
+        GoToPage(1, animate: true);
+        await Task.Delay(300);
+        VerifyPage(1, maxLoadedPages: 2);
+
+        int last = _pageCount - 1;
+        GoToPage(last, animate: false);
+        VerifyPage(last, maxLoadedPages: 1);
+
+        var grid = PageGrid(last);
+        var first = _pagedApps[last * grid.Rows * grid.Columns];
+        _search.Text = first.Name;
+        if (_resultsScroll.Visibility != Visibility.Visible || _searchResults.All(app => app.Id != first.Id))
+            throw new InvalidOperationException("Launchpad search did not find an application on the last page.");
+        _search.Clear();
+        VerifyPage(last, maxLoadedPages: 1);
+
+        GoToPage(0, animate: false);
+        VerifyPage(0, maxLoadedPages: 1);
+    }
+
+    private void VerifyPage(int index, int maxLoadedPages)
+    {
+        var grid = PageGrid(index);
+        int perPage = grid.Rows * grid.Columns;
+        int expected = Math.Max(0, Math.Min(perPage, _pagedApps.Count - index * perPage));
+        int loaded = Enumerable.Range(0, _pageCount).Count(i => PageGrid(i).Children.Count > 0);
+        if (_page != index || grid.Children.Count != expected || loaded > maxLoadedPages ||
+            Math.Abs(_stripShift.X + index * _viewport.ActualWidth) > 0.5 ||
+            _strip.Visibility != Visibility.Visible)
+            throw new InvalidOperationException($"Launchpad did not show page {index + 1} with the expected number of loaded tiles.");
     }
 
     private void WheelPage(int delta)

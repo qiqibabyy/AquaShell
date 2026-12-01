@@ -1,0 +1,855 @@
+#include "tray_host.h"
+#include "../core/log.h"
+#include "../ui/tray_overflow.h"
+#include <shellapi.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+/* ---- Wire formats (Explorer <-> shell32 private protocol, 32-bit handles) ---- */
+
+enum {
+    k_tray_signature = 0x34753423,
+    k_copydata_appbar = 0,
+    k_copydata_notify = 1,
+    k_copydata_icon_identifier = 3,
+    k_timer_hover = 1,
+    k_timer_log = 2,
+    k_timer_rebroadcast = 3,
+    k_hover_delay_ms = 450,
+    k_forward_timeout_ms = 1500
+};
+
+typedef struct {
+    DWORD cbSize;
+    DWORD hWnd;
+    UINT uID;
+    UINT uFlags;
+    UINT uCallbackMessage;
+    DWORD hIcon;
+    WCHAR szTip[128];
+    DWORD dwState;
+    DWORD dwStateMask;
+    WCHAR szInfo[256];
+    UINT uVersion;          /* union { uTimeout; uVersion; } */
+    WCHAR szInfoTitle[64];
+    DWORD dwInfoFlags;
+    GUID guidItem;
+    DWORD hBalloonIcon;
+} AsNotifyIconData32;
+
+typedef struct {
+    DWORD dwSignature;
+    DWORD dwMessage;
+    AsNotifyIconData32 nid;
+} AsShellTrayData;
+
+typedef struct {
+    DWORD dwMagic;
+    DWORD dwMessage;   /* 1 = top-left, 2 = bottom-right */
+    DWORD cbSize;
+    DWORD dwPadding;
+    DWORD hWnd;
+    UINT uID;
+    GUID guidItem;
+} AsNotifyIconIdentifier32;
+
+#define AS_NID_GUID_END ((size_t)(offsetof(AsNotifyIconData32, guidItem) + sizeof(GUID)))
+
+#ifndef NIN_SELECT
+#define NIN_SELECT (WM_USER + 0)
+#endif
+#ifndef NIN_POPUPOPEN
+#define NIN_POPUPOPEN (WM_USER + 6)
+#endif
+#ifndef NIN_POPUPCLOSE
+#define NIN_POPUPCLOSE (WM_USER + 7)
+#endif
+#ifndef NIF_SHOWTIP
+#define NIF_SHOWTIP 0x00000080
+#endif
+
+static const GUID k_guid_null = { 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0 } };
+static const wchar_t k_tray_class[] = L"Shell_TrayWnd";
+static const wchar_t k_notify_class[] = L"TrayNotifyWnd";
+
+static HINSTANCE g_inst;
+static HWND g_tray;
+static HWND g_tray_notify;
+static HWND g_notify_hwnd;
+static UINT g_notify_msg;
+static UINT g_wm_taskbar_created;
+static ULONGLONG g_ignore_tbc_until;
+static BOOL g_change_posted;
+static RECT g_bar_rect;
+static HWND g_last_explorer_tray;
+static HWINEVENTHOOK g_show_hook;
+static DWORD g_reassert_count;
+static int g_startup_rounds;   /* extra TaskbarCreated rounds still to send */
+static int g_bypass_depth;     /* >0 while AquaShell's own SHAppBarMessage must reach Explorer */
+
+static AsTrayIcon g_icons[AS_TRAY_MAX_ICONS];
+static int g_icon_count;
+static DWORD g_next_serial = 1;
+
+/* hover / click state */
+static DWORD g_hover_serial;
+static BOOL g_hover_popup_sent;
+static BOOL g_hover_tip_shown;
+static POINT g_hover_last_pt = { -100000, -100000 };
+static DWORD g_last_ldown_serial;
+static DWORD g_last_ldown_tick;
+static POINT g_last_ldown_pt;
+static BOOL g_suppress_next_select;
+
+/* ---------------------------------------------------------------------- */
+
+static HANDLE handle_from32(DWORD v)
+{
+    return (HANDLE)(LONG_PTR)(LONG)v;
+}
+
+static void to_utf8(const wchar_t *src, char *out, int cap)
+{
+    if (!out || cap <= 0) return;
+    out[0] = 0;
+    if (!src) return;
+    int n = WideCharToMultiByte(CP_UTF8, 0, src, -1, out, cap, NULL, NULL);
+    if (n <= 0) out[0] = 0;
+    out[cap - 1] = 0;
+    for (char *p = out; *p; p++) {
+        if (*p == '\r' || *p == '\n') *p = ' ';
+    }
+}
+
+static void exe_name_for_pid(DWORD pid, wchar_t *out, int cap)
+{
+    out[0] = 0;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) return;
+    wchar_t path[AS_PATH_CAP];
+    DWORD len = ARRAYSIZE(path);
+    if (QueryFullProcessImageNameW(proc, 0, path, &len)) {
+        const wchar_t *base = wcsrchr(path, L'\\');
+        lstrcpynW(out, base ? base + 1 : path, cap);
+    }
+    CloseHandle(proc);
+}
+
+static HWND find_explorer_tray(void)
+{
+    DWORD self = GetCurrentProcessId();
+    HWND h = NULL;
+    while ((h = FindWindowExW(NULL, h, k_tray_class, NULL)) != NULL) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        if (pid != self && !GetPropW(h, L"AquaShell.TrayHost")) return h;
+    }
+    return NULL;
+}
+
+static void post_changed(void)
+{
+    if (g_change_posted || !g_notify_hwnd || !g_notify_msg) return;
+    g_change_posted = PostMessageW(g_notify_hwnd, g_notify_msg, 0, 0);
+}
+
+static BOOL is_visible_entry(const AsTrayIcon *e)
+{
+    if (!e || e->hidden || e->icon == NULL) return FALSE;
+    /* Explorer's own legacy icons with no callback (e.g. the duplicate
+       speaker icon) cannot be interacted with; the menu bar has its own. */
+    if (e->callback_msg == 0 && !_wcsicmp(e->exe, L"explorer.exe")) return FALSE;
+    return TRUE;
+}
+
+static AsTrayIcon *visible_entry(int index)
+{
+    if (index < 0) return NULL;
+    int seen = 0;
+    for (int i = 0; i < g_icon_count; i++) {
+        if (!is_visible_entry(&g_icons[i])) continue;
+        if (seen == index) return &g_icons[i];
+        seen++;
+    }
+    return NULL;
+}
+
+static AsTrayIcon *entry_by_serial(DWORD serial)
+{
+    if (!serial) return NULL;
+    for (int i = 0; i < g_icon_count; i++) {
+        if (g_icons[i].serial == serial) return &g_icons[i];
+    }
+    return NULL;
+}
+
+static void free_entry(AsTrayIcon *e)
+{
+    if (e->icon) { DestroyIcon(e->icon); e->icon = NULL; }
+    if (e->bmp) { as_bitmap_destroy(e->bmp); e->bmp = NULL; }
+}
+
+static void remove_at(int i)
+{
+    if (i < 0 || i >= g_icon_count) return;
+    if (g_icons[i].serial == g_hover_serial) {
+        g_hover_serial = 0;
+        g_hover_popup_sent = FALSE;
+        if (g_hover_tip_shown) { as_tray_tip_hide(); g_hover_tip_shown = FALSE; }
+    }
+    free_entry(&g_icons[i]);
+    if (i + 1 < g_icon_count) {
+        memmove(&g_icons[i], &g_icons[i + 1], (size_t)(g_icon_count - i - 1) * sizeof(AsTrayIcon));
+    }
+    g_icon_count--;
+    memset(&g_icons[g_icon_count], 0, sizeof(AsTrayIcon));
+}
+
+static int find_entry(HWND owner, UINT uid, BOOL use_guid, const GUID *guid)
+{
+    for (int i = 0; i < g_icon_count; i++) {
+        const AsTrayIcon *e = &g_icons[i];
+        if (use_guid) {
+            if (e->has_guid && IsEqualGUID(&e->guid, guid)) return i;
+        } else if (!e->has_guid && e->owner == owner && e->uid == uid) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Forwarding to Explorer                                                  */
+
+static LRESULT forward_to_explorer(UINT msg, WPARAM wp, LPARAM lp)
+{
+    HWND explorer = find_explorer_tray();
+    if (!explorer) return 0;
+    if (msg != WM_COPYDATA && !InSendMessage()) {
+        PostMessageW(explorer, msg, wp, lp);
+        return 0;
+    }
+    DWORD_PTR result = 0;
+    if (!SendMessageTimeoutW(explorer, msg, wp, lp, SMTO_ABORTIFHUNG | SMTO_NORMAL,
+            k_forward_timeout_ms, &result)) {
+        return 0;
+    }
+    return (LRESULT)result;
+}
+
+static void broadcast_taskbar_created(void)
+{
+    if (!g_wm_taskbar_created) return;
+    g_ignore_tbc_until = GetTickCount64() + 2500;
+    SendNotifyMessageW(HWND_BROADCAST, g_wm_taskbar_created, 0, 0);
+}
+
+static void ensure_first_in_zorder(void)
+{
+    if (!g_tray || g_bypass_depth > 0) return;
+    if (FindWindowW(k_tray_class, NULL) != g_tray) {
+        SetWindowPos(g_tray, HWND_TOPMOST, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        g_reassert_count++;
+    }
+}
+
+/* Explorer re-raises its (auto-hidden) taskbar whenever it is shown or
+   repositioned; take the first Shell_TrayWnd slot back immediately. */
+static void CALLBACK on_tray_event(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
+    LONG object, LONG child, DWORD thread, DWORD time)
+{
+    (void)hook; (void)event; (void)child; (void)thread; (void)time;
+    if (!g_tray || !hwnd || object != OBJID_WINDOW) return;
+    if (hwnd == g_tray) return;
+    wchar_t cls[32];
+    if (!GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) || wcscmp(cls, k_tray_class) != 0) return;
+    ensure_first_in_zorder();
+}
+
+static void install_explorer_hook(HWND explorer_tray)
+{
+    if (g_show_hook) { UnhookWinEvent(g_show_hook); g_show_hook = NULL; }
+    DWORD pid = 0;
+    if (!explorer_tray || !GetWindowThreadProcessId(explorer_tray, &pid) || !pid) return;
+    /* Show / hide / reorder from Explorer's process only (no global event storm) */
+    g_show_hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_REORDER, NULL, on_tray_event,
+        pid, 0, WINEVENT_OUTOFCONTEXT);
+}
+
+/*
+ * AquaShell's own appbar calls (ABM_NEW/QUERYPOS/SETPOS/REMOVE for the menu
+ * bar and Dock) must go straight to Explorer.  When shell32 sees that the
+ * Shell_TrayWnd it found lives in the calling process it passes the
+ * QUERYPOS/SETPOS rectangle as an in-process pointer instead of a shared
+ * memory handle, which is meaningless once forwarded to Explorer, so the
+ * reservation silently never happened.  While bypassing, our window drops to
+ * the bottom of the Z-order so FindWindow("Shell_TrayWnd") returns Explorer's.
+ */
+void as_tray_host_appbar_bypass_begin(void)
+{
+    if (!g_tray) return;
+    if (g_bypass_depth++ == 0) {
+        SetWindowPos(g_tray, HWND_BOTTOM, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+}
+
+void as_tray_host_appbar_bypass_end(void)
+{
+    if (g_bypass_depth <= 0) { g_bypass_depth = 0; return; }
+    if (--g_bypass_depth == 0 && g_tray) {
+        SetWindowPos(g_tray, HWND_TOPMOST, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+}
+
+BOOL as_tray_host_own_broadcast_active(void)
+{
+    return GetTickCount64() < g_ignore_tbc_until;
+}
+
+void as_tray_host_keep_first(void)
+{
+    ensure_first_in_zorder();
+}
+
+/* ---------------------------------------------------------------------- */
+/* NOTIFYICON protocol                                                     */
+
+static void apply_fields(AsTrayIcon *e, const AsNotifyIconData32 *nid, size_t nid_bytes)
+{
+    UINT flags = nid->uFlags;
+    if (flags & NIF_MESSAGE) e->callback_msg = nid->uCallbackMessage;
+    if (flags & NIF_ICON) {
+        HICON src = (HICON)handle_from32(nid->hIcon);
+        HICON copy = src ? CopyIcon(src) : NULL;
+        if (e->icon) DestroyIcon(e->icon);
+        e->icon = copy;
+        e->icon_gen++;
+    }
+    if (flags & NIF_TIP) {
+        size_t tip_chars = ARRAYSIZE(nid->szTip);
+        if (nid->cbSize && nid->cbSize < offsetof(AsNotifyIconData32, dwState)) tip_chars = 64;
+        size_t n = 0;
+        while (n + 1 < tip_chars && n + 1 < ARRAYSIZE(e->tip) && nid->szTip[n]) {
+            e->tip[n] = nid->szTip[n];
+            n++;
+        }
+        e->tip[n] = 0;
+        if (flags & NIF_SHOWTIP) e->show_tip = TRUE;
+    }
+    if ((flags & NIF_STATE) && nid_bytes >= offsetof(AsNotifyIconData32, szInfo)) {
+        if (nid->dwStateMask & NIS_HIDDEN) e->hidden = (nid->dwState & NIS_HIDDEN) != 0;
+    }
+    if (flags & NIF_SHOWTIP) e->show_tip = TRUE;
+}
+
+static LRESULT handle_notify_copydata(const COPYDATASTRUCT *cds)
+{
+    if (!cds->lpData || cds->cbData < 8 + offsetof(AsNotifyIconData32, szTip)) return FALSE;
+    const BYTE *bytes = (const BYTE *)cds->lpData;
+    DWORD signature = 0, message = 0;
+    memcpy(&signature, bytes, sizeof(DWORD));
+    memcpy(&message, bytes + 4, sizeof(DWORD));
+    if (signature != k_tray_signature) return FALSE;
+
+    AsNotifyIconData32 nid;
+    memset(&nid, 0, sizeof(nid));
+    size_t nid_bytes = cds->cbData - 8;
+    if (nid_bytes > sizeof(nid)) nid_bytes = sizeof(nid);
+    memcpy(&nid, bytes + 8, nid_bytes);
+    nid.szTip[ARRAYSIZE(nid.szTip) - 1] = 0;
+
+    HWND owner = (HWND)handle_from32(nid.hWnd);
+    BOOL use_guid = (nid.uFlags & NIF_GUID) && nid_bytes >= AS_NID_GUID_END &&
+        !IsEqualGUID(&nid.guidItem, &k_guid_null);
+    int idx = find_entry(owner, nid.uID, use_guid, &nid.guidItem);
+    BOOL ok = FALSE;
+    BOOL changed = FALSE;
+
+    switch (message) {
+    case NIM_ADD: {
+        if (idx < 0) {
+            if (g_icon_count >= AS_TRAY_MAX_ICONS) break;
+            AsTrayIcon *e = &g_icons[g_icon_count++];
+            memset(e, 0, sizeof(*e));
+            e->serial = g_next_serial++;
+            e->owner = owner;
+            e->uid = nid.uID;
+            e->has_guid = use_guid;
+            if (use_guid) e->guid = nid.guidItem;
+            GetWindowThreadProcessId(owner, &e->pid);
+            exe_name_for_pid(e->pid, e->exe, ARRAYSIZE(e->exe));
+            apply_fields(e, &nid, nid_bytes);
+            char tip8[192];
+            char exe8[96];
+            to_utf8(e->tip, tip8, sizeof(tip8));
+            to_utf8(e->exe, exe8, sizeof(exe8));
+            as_log_info("tray: add #%lu exe=%s pid=%lu uid=%u hidden=%d icon=%d tip=\"%s\"",
+                (unsigned long)e->serial, exe8, (unsigned long)e->pid, e->uid,
+                e->hidden ? 1 : 0, e->icon ? 1 : 0, tip8);
+        } else {
+            AsTrayIcon *e = &g_icons[idx];
+            if (owner && IsWindow(owner)) { e->owner = owner; e->uid = nid.uID; }
+            apply_fields(e, &nid, nid_bytes);
+        }
+        ok = TRUE;
+        changed = TRUE;
+        break;
+    }
+    case NIM_MODIFY:
+        if (idx >= 0) {
+            AsTrayIcon *e = &g_icons[idx];
+            if (use_guid && owner && IsWindow(owner)) { e->owner = owner; e->uid = nid.uID; }
+            apply_fields(e, &nid, nid_bytes);
+            ok = TRUE;
+            changed = TRUE;
+        }
+        break;
+    case NIM_DELETE:
+        if (idx >= 0) {
+            char exe8[96];
+            to_utf8(g_icons[idx].exe, exe8, sizeof(exe8));
+            as_log_info("tray: delete #%lu exe=%s", (unsigned long)g_icons[idx].serial, exe8);
+            remove_at(idx);
+            ok = TRUE;
+            changed = TRUE;
+        }
+        break;
+    case NIM_SETFOCUS:
+        ok = TRUE;
+        break;
+    case NIM_SETVERSION:
+        if (idx >= 0) {
+            g_icons[idx].version = nid.uVersion;
+            ok = TRUE;
+        }
+        break;
+    default:
+        break;
+    }
+
+    if (changed) post_changed();
+    return ok;
+}
+
+static LRESULT handle_icon_identifier(const COPYDATASTRUCT *cds, WPARAM wp, LPARAM lp)
+{
+    if (!cds->lpData || cds->cbData < sizeof(AsNotifyIconIdentifier32)) return forward_to_explorer(WM_COPYDATA, wp, lp);
+    AsNotifyIconIdentifier32 id;
+    memcpy(&id, cds->lpData, sizeof(id));
+    if (id.dwMagic != k_tray_signature) return forward_to_explorer(WM_COPYDATA, wp, lp);
+    BOOL use_guid = !IsEqualGUID(&id.guidItem, &k_guid_null);
+    int idx = find_entry((HWND)handle_from32(id.hWnd), id.uID, use_guid, &id.guidItem);
+    if (idx < 0) return forward_to_explorer(WM_COPYDATA, wp, lp);
+    RECT rc = g_icons[idx].screen_rect;
+    if (IsRectEmpty(&rc)) return forward_to_explorer(WM_COPYDATA, wp, lp);
+    if (id.dwMessage == 1) return MAKELRESULT((WORD)(SHORT)rc.left, (WORD)(SHORT)rc.top);
+    if (id.dwMessage == 2) return MAKELRESULT((WORD)(SHORT)rc.right, (WORD)(SHORT)rc.bottom);
+    return 0;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Callbacks to owning apps                                                */
+
+static void send_callback(const AsTrayIcon *e, UINT event, POINT pt)
+{
+    if (!e || !e->callback_msg || !IsWindow(e->owner)) return;
+    WPARAM wp;
+    LPARAM lp;
+    if (e->version >= 4) {
+        wp = MAKEWPARAM((WORD)(SHORT)pt.x, (WORD)(SHORT)pt.y);
+        lp = MAKELPARAM((WORD)event, (WORD)e->uid);
+    } else {
+        wp = (WPARAM)e->uid;
+        lp = (LPARAM)event;
+    }
+    BOOL sent = SendNotifyMessageW(e->owner, e->callback_msg, wp, lp);
+    if (event != WM_MOUSEMOVE) {
+        char exe8[96];
+        to_utf8(e->exe, exe8, sizeof(exe8));
+        as_log_info("tray: callback exe=%s owner=%p msg=0x%X event=0x%X ver=%u wp=0x%llX lp=0x%llX sent=%d err=%lu",
+            exe8, (void *)e->owner, e->callback_msg, event, e->version,
+            (unsigned long long)wp, (unsigned long long)lp, sent ? 1 : 0, sent ? 0UL : GetLastError());
+    }
+}
+
+static void end_hover(void)
+{
+    AsTrayIcon *e = entry_by_serial(g_hover_serial);
+    if (e && g_hover_popup_sent) {
+        POINT pt;
+        GetCursorPos(&pt);
+        send_callback(e, NIN_POPUPCLOSE, pt);
+    }
+    if (g_hover_tip_shown) as_tray_tip_hide();
+    if (g_tray) KillTimer(g_tray, k_timer_hover);
+    g_hover_serial = 0;
+    g_hover_popup_sent = FALSE;
+    g_hover_tip_shown = FALSE;
+    g_hover_last_pt.x = g_hover_last_pt.y = -100000;
+}
+
+void as_tray_host_hover(int index, POINT screen_pt)
+{
+    if (!g_tray) return;
+    AsTrayIcon *e = visible_entry(index);
+    DWORD serial = e ? e->serial : 0;
+    if (serial != g_hover_serial) {
+        end_hover();
+        g_hover_serial = serial;
+        if (serial) SetTimer(g_tray, k_timer_hover, k_hover_delay_ms, NULL);
+    }
+    if (e && (screen_pt.x != g_hover_last_pt.x || screen_pt.y != g_hover_last_pt.y)) {
+        g_hover_last_pt = screen_pt;
+        send_callback(e, WM_MOUSEMOVE, screen_pt);
+    }
+}
+
+static void on_hover_timer(void)
+{
+    KillTimer(g_tray, k_timer_hover);
+    AsTrayIcon *e = entry_by_serial(g_hover_serial);
+    if (!e) return;
+    if (e->version >= 4 && !e->show_tip) {
+        POINT pt;
+        GetCursorPos(&pt);
+        send_callback(e, NIN_POPUPOPEN, pt);
+        g_hover_popup_sent = TRUE;
+    } else if (e->tip[0]) {
+        as_tray_tip_show(e->tip, e->screen_rect);
+        g_hover_tip_shown = TRUE;
+    }
+}
+
+void as_tray_host_mouse(int index, UINT msg, POINT pt)
+{
+    AsTrayIcon *e = visible_entry(index);
+    if (!e) return;
+    if (g_hover_tip_shown) { as_tray_tip_hide(); g_hover_tip_shown = FALSE; }
+    if (g_hover_popup_sent) {
+        send_callback(e, NIN_POPUPCLOSE, pt);
+        g_hover_popup_sent = FALSE;
+    }
+    if (g_tray) KillTimer(g_tray, k_timer_hover);
+
+    /* Hand foreground rights to the owner so its window / TrackPopupMenu
+       can come to the front (we just received the user's input). */
+    if (e->pid) AllowSetForegroundWindow(e->pid);
+
+    switch (msg) {
+    case WM_LBUTTONDOWN: {
+        DWORD now = GetTickCount();
+        int cx = GetSystemMetrics(SM_CXDOUBLECLK);
+        int cy = GetSystemMetrics(SM_CYDOUBLECLK);
+        BOOL dbl = g_last_ldown_serial == e->serial &&
+            (now - g_last_ldown_tick) <= GetDoubleClickTime() &&
+            abs(pt.x - g_last_ldown_pt.x) <= cx && abs(pt.y - g_last_ldown_pt.y) <= cy;
+        if (dbl) {
+            send_callback(e, WM_LBUTTONDBLCLK, pt);
+            g_suppress_next_select = TRUE;
+            g_last_ldown_serial = 0;
+        } else {
+            send_callback(e, WM_LBUTTONDOWN, pt);
+            g_suppress_next_select = FALSE;
+            g_last_ldown_serial = e->serial;
+            g_last_ldown_tick = now;
+            g_last_ldown_pt = pt;
+        }
+        break;
+    }
+    case WM_LBUTTONUP:
+        send_callback(e, WM_LBUTTONUP, pt);
+        if (e->version >= 3 && !g_suppress_next_select) send_callback(e, NIN_SELECT, pt);
+        g_suppress_next_select = FALSE;
+        break;
+    case WM_RBUTTONDOWN:
+        send_callback(e, WM_RBUTTONDOWN, pt);
+        break;
+    case WM_RBUTTONUP:
+        send_callback(e, WM_RBUTTONUP, pt);
+        if (e->version >= 3) send_callback(e, WM_CONTEXTMENU, pt);
+        break;
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONUP:
+        send_callback(e, msg, pt);
+        break;
+    default:
+        break;
+    }
+}
+
+/* ---------------------------------------------------------------------- */
+
+static void purge_dead_owners(void)
+{
+    BOOL changed = FALSE;
+    for (int i = g_icon_count - 1; i >= 0; i--) {
+        if (!IsWindow(g_icons[i].owner)) {
+            char exe8[96];
+            to_utf8(g_icons[i].exe, exe8, sizeof(exe8));
+            as_log_info("tray: purge dead owner #%lu exe=%s", (unsigned long)g_icons[i].serial, exe8);
+            remove_at(i);
+            changed = TRUE;
+        }
+    }
+    if (changed) post_changed();
+}
+
+void as_tray_host_log_icons(const char *reason)
+{
+    int visible = as_tray_host_visible_count();
+    as_log_info("tray: icon list (%s): total=%d visible=%d first_tray=%s reasserts=%lu",
+        reason ? reason : "-", g_icon_count, visible,
+        (g_tray && FindWindowW(k_tray_class, NULL) == g_tray) ? "aquashell" : "explorer",
+        (unsigned long)g_reassert_count);
+    for (int i = 0; i < g_icon_count; i++) {
+        const AsTrayIcon *e = &g_icons[i];
+        char tip8[192];
+        char exe8[96];
+        to_utf8(e->tip, tip8, sizeof(tip8));
+        to_utf8(e->exe, exe8, sizeof(exe8));
+        as_log_info("tray:   [%d] #%lu exe=%s pid=%lu owner=%p uid=%u ver=%u cb=0x%X hidden=%d icon=%d rect=%ld,%ld,%ld,%ld tip=\"%s\"",
+            i, (unsigned long)e->serial, exe8, (unsigned long)e->pid, (void *)e->owner, e->uid, e->version,
+            e->callback_msg, e->hidden ? 1 : 0, e->icon ? 1 : 0,
+            e->screen_rect.left, e->screen_rect.top, e->screen_rect.right, e->screen_rect.bottom, tip8);
+    }
+}
+
+static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (g_wm_taskbar_created && msg == g_wm_taskbar_created) {
+        if (GetTickCount64() >= g_ignore_tbc_until) {
+            /* Explorer restarted: its new tray may now be first in Z-order. */
+            as_log_info("tray: TaskbarCreated from Explorer; re-asserting tray ownership");
+            ensure_first_in_zorder();
+            SetTimer(hwnd, k_timer_rebroadcast, 2000, NULL);
+        }
+        return 0;
+    }
+
+    switch (msg) {
+    case WM_COPYDATA: {
+        const COPYDATASTRUCT *cds = (const COPYDATASTRUCT *)lp;
+        if (!cds) return 0;
+        if (cds->dwData == k_copydata_notify) {
+            LRESULT ours = handle_notify_copydata(cds);
+            forward_to_explorer(WM_COPYDATA, wp, lp);
+            return ours;
+        }
+        if (cds->dwData == k_copydata_icon_identifier) return handle_icon_identifier(cds, wp, lp);
+        /* AppBar (0) and anything else: Explorer stays the authority */
+        return forward_to_explorer(WM_COPYDATA, wp, lp);
+    }
+    case WM_TIMER:
+        if (wp == k_timer_hover) { on_hover_timer(); return 0; }
+        if (wp == k_timer_log) {
+            /* Some apps ignore a TaskbarCreated that arrives soon after a previous
+               one (e.g. right after an AquaShell restart), so ask a few times. */
+            purge_dead_owners();
+            if (g_startup_rounds > 0) {
+                g_startup_rounds--;
+                ensure_first_in_zorder();
+                broadcast_taskbar_created();
+                SetTimer(hwnd, k_timer_log, g_startup_rounds > 0 ? 6000 : 4000, NULL);
+                return 0;
+            }
+            KillTimer(hwnd, k_timer_log);
+            as_tray_host_log_icons("startup");
+            return 0;
+        }
+        if (wp == k_timer_rebroadcast) {
+            KillTimer(hwnd, k_timer_rebroadcast);
+            ensure_first_in_zorder();
+            if (FindWindowW(k_tray_class, NULL) == g_tray) broadcast_taskbar_created();
+            return 0;
+        }
+        return 0;
+    case WM_CLOSE:
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        BeginPaint(hwnd, &ps);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_COMMAND:
+        return forward_to_explorer(msg, wp, lp);
+    default:
+        if (msg >= WM_USER && msg < WM_APP) return forward_to_explorer(msg, wp, lp);
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static BOOL register_classes(HINSTANCE inst)
+{
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    if (!GetClassInfoExW(inst, k_tray_class, &wc)) {
+        memset(&wc, 0, sizeof(wc));
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = tray_wnd_proc;
+        wc.hInstance = inst;
+        wc.lpszClassName = k_tray_class;
+        if (!RegisterClassExW(&wc)) return FALSE;
+    }
+    memset(&wc, 0, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    if (!GetClassInfoExW(inst, k_notify_class, &wc)) {
+        memset(&wc, 0, sizeof(wc));
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = inst;
+        wc.lpszClassName = k_notify_class;
+        if (!RegisterClassExW(&wc)) return FALSE;
+    }
+    return TRUE;
+}
+
+BOOL as_tray_host_start(HINSTANCE instance, HWND notify_hwnd, UINT notify_msg)
+{
+    if (g_tray) return TRUE;
+    g_inst = instance;
+    g_notify_hwnd = notify_hwnd;
+    g_notify_msg = notify_msg;
+    g_change_posted = FALSE;
+    if (!g_wm_taskbar_created) g_wm_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+    if (!register_classes(instance)) {
+        as_log_warn("tray: RegisterClass(Shell_TrayWnd) failed (%lu)", GetLastError());
+        return FALSE;
+    }
+
+    int x = g_bar_rect.left, y = g_bar_rect.top;
+    int w = g_bar_rect.right - g_bar_rect.left, h = g_bar_rect.bottom - g_bar_rect.top;
+    g_tray = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, k_tray_class, L"",
+        WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, x, y, w, h, NULL, NULL, instance, NULL);
+    if (!g_tray) {
+        as_log_warn("tray: CreateWindow(Shell_TrayWnd) failed (%lu)", GetLastError());
+        return FALSE;
+    }
+    g_tray_notify = CreateWindowExW(0, k_notify_class, L"", WS_CHILD, 0, 0, w, h,
+        g_tray, NULL, instance, NULL);
+
+    SetPropW(g_tray, L"AquaShell.TrayHost", (HANDLE)(INT_PTR)1);
+    ChangeWindowMessageFilterEx(g_tray, WM_COPYDATA, MSGFLT_ALLOW, NULL);
+    if (g_wm_taskbar_created) ChangeWindowMessageFilterEx(g_tray, g_wm_taskbar_created, MSGFLT_ALLOW, NULL);
+
+    SetWindowPos(g_tray, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    g_last_explorer_tray = find_explorer_tray();
+    BOOL first = FindWindowW(k_tray_class, NULL) == g_tray;
+    as_log_info("tray: host started (first_in_zorder=%d explorer_tray=%p)", first ? 1 : 0, (void *)g_last_explorer_tray);
+
+    install_explorer_hook(g_last_explorer_tray);
+
+    broadcast_taskbar_created();
+    g_startup_rounds = 2;
+    SetTimer(g_tray, k_timer_log, 3000, NULL);
+    post_changed();
+    return TRUE;
+}
+
+void as_tray_host_stop(void)
+{
+    if (!g_tray) return;
+    end_hover();
+    as_tray_overflow_close();
+    as_tray_tip_hide();
+    if (g_show_hook) { UnhookWinEvent(g_show_hook); g_show_hook = NULL; }
+    HWND tray = g_tray;
+    g_tray = NULL;
+    g_tray_notify = NULL;
+    RemovePropW(tray, L"AquaShell.TrayHost");
+    DestroyWindow(tray);
+    for (int i = 0; i < g_icon_count; i++) free_entry(&g_icons[i]);
+    memset(g_icons, 0, sizeof(g_icons));
+    g_icon_count = 0;
+    /* Ask apps to (re-)register with Explorer's tray; it already mirrors
+       everything we received, so this only repairs anything missed. */
+    broadcast_taskbar_created();
+    as_log_info("tray: host stopped; icons returned to Explorer");
+    if (g_notify_hwnd && IsWindow(g_notify_hwnd) && g_notify_msg) {
+        g_change_posted = FALSE;
+        post_changed();
+    }
+}
+
+void as_tray_host_ack_changed(void)
+{
+    g_change_posted = FALSE;
+}
+
+BOOL as_tray_host_is_running(void)
+{
+    return g_tray != NULL;
+}
+
+void as_tray_host_tick(void)
+{
+    if (!g_tray) return;
+    purge_dead_owners();
+    ensure_first_in_zorder();
+    HWND explorer = find_explorer_tray();
+    if (explorer && explorer != g_last_explorer_tray) {
+        as_log_info("tray: Explorer tray window changed (%p -> %p)", (void *)g_last_explorer_tray, (void *)explorer);
+        g_last_explorer_tray = explorer;
+        install_explorer_hook(explorer);
+        SetTimer(g_tray, k_timer_rebroadcast, 2000, NULL);
+    } else if (!explorer) {
+        g_last_explorer_tray = NULL;
+    }
+}
+
+void as_tray_host_set_bar_rect(RECT physical_rc)
+{
+    g_bar_rect = physical_rc;
+    if (g_tray) {
+        SetWindowPos(g_tray, NULL, physical_rc.left, physical_rc.top,
+            physical_rc.right - physical_rc.left, physical_rc.bottom - physical_rc.top,
+            SWP_NOZORDER | SWP_NOACTIVATE);
+        if (g_tray_notify) {
+            SetWindowPos(g_tray_notify, NULL, 0, 0,
+                physical_rc.right - physical_rc.left, physical_rc.bottom - physical_rc.top,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+}
+
+int as_tray_host_visible_count(void)
+{
+    if (!g_tray) return 0;
+    int n = 0;
+    for (int i = 0; i < g_icon_count; i++) {
+        if (is_visible_entry(&g_icons[i])) n++;
+    }
+    return n;
+}
+
+const AsTrayIcon *as_tray_host_visible_icon(int index)
+{
+    return visible_entry(index);
+}
+
+const AsBitmap *as_tray_host_bitmap(int index, int px)
+{
+    AsTrayIcon *e = visible_entry(index);
+    if (!e || !e->icon || px <= 0) return NULL;
+    if (e->bmp && e->bmp_px == px && e->bmp_gen == e->icon_gen) return e->bmp;
+    if (e->bmp) { as_bitmap_destroy(e->bmp); e->bmp = NULL; }
+    e->bmp = as_bitmap_from_hicon(e->icon, px);
+    e->bmp_px = px;
+    e->bmp_gen = e->icon_gen;
+    return e->bmp;
+}
+
+void as_tray_host_set_icon_rect(int index, RECT screen_rc)
+{
+    AsTrayIcon *e = visible_entry(index);
+    if (e) e->screen_rect = screen_rc;
+}
