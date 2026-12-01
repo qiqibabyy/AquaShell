@@ -3,6 +3,8 @@
 #include "../shell/virtual_desktop.h"
 #include <objbase.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -125,11 +127,21 @@ static DWORD WINAPI launch_thread_proc(LPVOID param)
     sei.lpDirectory = dir;
     sei.nShow = SW_SHOWNORMAL;
 
+    /* Virtual Shell items (This PC, Control Panel) are stored by parsing name */
+    PIDLIST_ABSOLUTE pidl = NULL;
+    if (file[0] == L':' && file[1] == L':' && SUCCEEDED(SHParseDisplayName(file, NULL, &pidl, 0, NULL)) && pidl) {
+        sei.fMask |= SEE_MASK_IDLIST;
+        sei.lpIDList = pidl;
+        sei.lpFile = NULL;
+        sei.lpVerb = NULL;
+    }
+
     BOOL ok = ShellExecuteExW(&sei);
     if (!ok) {
         DWORD err = GetLastError();
         as_log_warn("ShellExecuteExW failed (err=%lu)", (unsigned long)err);
     }
+    if (pidl) CoTaskMemFree(pidl);
 
     if (SUCCEEDED(com_hr)) CoUninitialize();
 
@@ -166,6 +178,119 @@ BOOL as_launcher_open_async(HWND notify_hwnd, UINT msg_result, const wchar_t *do
     HANDLE th = CreateThread(NULL, 0, launch_thread_proc, task, 0, NULL);
     if (!th) {
         free(task);
+        return FALSE;
+    }
+    CloseHandle(th);
+    return TRUE;
+}
+
+enum { k_open_with_max = 16 };
+
+typedef struct {
+    HWND notify_hwnd;
+    UINT msg_result;
+    wchar_t dock_key[AS_PATH_CAP];
+    wchar_t app[AS_PATH_CAP];
+    wchar_t app_args[256];
+    wchar_t aumid[160];
+    wchar_t files[k_open_with_max][AS_PATH_CAP];
+    int file_count;
+} OpenWithTask;
+
+static const GUID k_clsid_activation_manager = {
+    0x45BA127Du, 0x10A8u, 0x46EAu, { 0x8Au, 0xB7u, 0x56u, 0xEAu, 0x90u, 0x78u, 0x94u, 0x3Cu }
+};
+static const GUID k_iid_activation_manager = {
+    0x2E941141u, 0x7F97u, 0x4756u, { 0xBAu, 0x1Du, 0x9Du, 0xECu, 0xDEu, 0x89u, 0x4Au, 0x3Du }
+};
+
+static BOOL activate_packaged_app_for_files(const OpenWithTask *t)
+{
+    IApplicationActivationManager *mgr = NULL;
+    if (FAILED(CoCreateInstance(&k_clsid_activation_manager, NULL, CLSCTX_LOCAL_SERVER,
+            &k_iid_activation_manager, (void **)&mgr)) || !mgr) return FALSE;
+    PIDLIST_ABSOLUTE pidls[k_open_with_max] = {0};
+    UINT parsed = 0;
+    for (int i = 0; i < t->file_count; i++) {
+        if (SUCCEEDED(SHParseDisplayName(t->files[i], NULL, &pidls[parsed], 0, NULL)) && pidls[parsed]) parsed++;
+    }
+    BOOL ok = FALSE;
+    IShellItemArray *items = NULL;
+    if (parsed > 0 && SUCCEEDED(SHCreateShellItemArrayFromIDLists(parsed, (PCIDLIST_ABSOLUTE_ARRAY)pidls, &items)) && items) {
+        DWORD pid = 0;
+        ok = SUCCEEDED(mgr->lpVtbl->ActivateForFile(mgr, t->aumid, items, L"open", &pid));
+        items->lpVtbl->Release(items);
+    }
+    for (UINT i = 0; i < parsed; i++) CoTaskMemFree(pidls[i]);
+    mgr->lpVtbl->Release(mgr);
+    return ok;
+}
+
+static DWORD WINAPI open_with_thread_proc(LPVOID param)
+{
+    OpenWithTask *t = (OpenWithTask *)param;
+    HRESULT com_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    BOOL ok = FALSE;
+    if (t->aumid[0] && !t->app[0]) {
+        ok = activate_packaged_app_for_files(t);
+    } else {
+        size_t cap = ARRAYSIZE(t->app_args) + 2 + (size_t)t->file_count * (AS_PATH_CAP + 3);
+        wchar_t *params = (wchar_t *)calloc(cap, sizeof(wchar_t));
+        if (params) {
+            if (t->app_args[0]) {
+                wcscat(params, t->app_args);
+                wcscat(params, L" ");
+            }
+            for (int i = 0; i < t->file_count; i++) {
+                wcscat(params, L"\"");
+                wcscat(params, t->files[i]);
+                wcscat(params, i + 1 < t->file_count ? L"\" " : L"\"");
+            }
+            wchar_t expanded[AS_PATH_CAP];
+            DWORD n = ExpandEnvironmentStringsW(t->app, expanded, ARRAYSIZE(expanded));
+            SHELLEXECUTEINFOW sei = {0};
+            sei.cbSize = sizeof(sei);
+            sei.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+            sei.lpVerb = L"open";
+            sei.lpFile = (n > 0 && n < ARRAYSIZE(expanded)) ? expanded : t->app;
+            sei.lpParameters = params;
+            sei.nShow = SW_SHOWNORMAL;
+            ok = ShellExecuteExW(&sei);
+            if (!ok) as_log_warn("Open-with ShellExecuteExW failed (err=%lu)", (unsigned long)GetLastError());
+            free(params);
+        }
+    }
+    if (SUCCEEDED(com_hr)) CoUninitialize();
+
+    if (t->notify_hwnd && t->msg_result && IsWindow(t->notify_hwnd)) {
+        size_t len = wcslen(t->dock_key) + 1;
+        wchar_t *key_copy = (wchar_t *)malloc(len * sizeof(wchar_t));
+        if (key_copy) wmemcpy(key_copy, t->dock_key, len);
+        if (!PostMessageW(t->notify_hwnd, t->msg_result, (WPARAM)(ok ? 1 : 0), (LPARAM)key_copy)) free(key_copy);
+    }
+    free(t);
+    return 0;
+}
+
+BOOL as_launcher_open_with_async(HWND notify_hwnd, UINT msg_result, const wchar_t *dock_key,
+    const wchar_t *app, const wchar_t *app_args, const wchar_t *aumid,
+    const wchar_t *const *files, int file_count)
+{
+    if (!files || file_count <= 0 || ((!app || !app[0]) && (!aumid || !aumid[0]))) return FALSE;
+    OpenWithTask *t = (OpenWithTask *)calloc(1, sizeof(OpenWithTask));
+    if (!t) return FALSE;
+    t->notify_hwnd = notify_hwnd;
+    t->msg_result = msg_result;
+    if (dock_key) lstrcpynW(t->dock_key, dock_key, ARRAYSIZE(t->dock_key));
+    if (app) lstrcpynW(t->app, app, ARRAYSIZE(t->app));
+    if (app_args) lstrcpynW(t->app_args, app_args, ARRAYSIZE(t->app_args));
+    if (aumid) lstrcpynW(t->aumid, aumid, ARRAYSIZE(t->aumid));
+    for (int i = 0; i < file_count && t->file_count < k_open_with_max; i++) {
+        if (files[i] && files[i][0]) lstrcpynW(t->files[t->file_count++], files[i], AS_PATH_CAP);
+    }
+    HANDLE th = t->file_count > 0 ? CreateThread(NULL, 0, open_with_thread_proc, t, 0, NULL) : NULL;
+    if (!th) {
+        free(t);
         return FALSE;
     }
     CloseHandle(th);

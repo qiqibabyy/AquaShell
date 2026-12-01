@@ -46,6 +46,17 @@ int as_dock_view_pin_drop_index(POINT pt, BOOL fixed_only);
 void as_dock_view_set_pin_drop_hint(int index);
 void as_dock_view_set_pin_limit_notice(BOOL show);
 
+/* External (OLE) drags: zone_index counts pinned items of one zone; -1 closes the gap */
+void as_dock_view_set_external_drag(BOOL active);
+BOOL as_dock_view_is_external_drag(void);
+BOOL as_dock_view_external_drag_hit(POINT pt);
+int  as_dock_view_zone_drop_index(POINT pt, BOOL files_zone, BOOL *out_outside);
+void as_dock_view_set_drop_gap(BOOL files_zone, int zone_index);
+int  as_dock_view_open_with_target(POINT pt);
+void as_dock_view_set_open_with_hint(int index);
+void as_dock_view_set_drop_notice(const wchar_t *text);
+void as_dock_view_bounce_once(const wchar_t *key);
+
 /* Launch bounce & failure shake animations (PRD A6) */
 void as_dock_view_start_bounce(const wchar_t *key);
 void as_dock_view_stop_bounce(const wchar_t *key);

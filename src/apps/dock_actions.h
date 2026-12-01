@@ -26,6 +26,10 @@ int as_dock_click_select_window(AsDockClickState *state, const wchar_t *key, int
 /* Async STA ShellExecuteEx launcher (never blocks UI; posts (WPARAM)ok, (LPARAM)wchar_t* key to free) */
 BOOL as_launcher_open_async(HWND notify_hwnd, UINT msg_result, const wchar_t *dock_key,
     const wchar_t *file, const wchar_t *args, const wchar_t *working_dir);
+/* Opens files with one app: ShellExecute of app with quoted files, or packaged-app activation by AUMID */
+BOOL as_launcher_open_with_async(HWND notify_hwnd, UINT msg_result, const wchar_t *dock_key,
+    const wchar_t *app, const wchar_t *app_args, const wchar_t *aumid,
+    const wchar_t *const *files, int file_count);
 void as_launcher_reveal_in_explorer(const wchar_t *path);
 void as_recycle_bin_open(void);
 BOOL as_recycle_bin_empty_async(HWND notify_hwnd, UINT msg_done);

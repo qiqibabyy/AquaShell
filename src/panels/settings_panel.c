@@ -10,6 +10,7 @@
 #include "../shell/tray_layout.h"
 #include "../apps/window_scan.h"
 #include "../apps/dock_actions.h"
+#include "../apps/pin_resolve.h"
 #include "../search/file_index.h"
 #include "../ui/confirm_dialog.h"
 #include <windowsx.h>
@@ -711,10 +712,10 @@ static int sp_pick_app_files(HWND owner, wchar_t *buf, size_t cap)
     buf[0] = 0;
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = owner;
-    ofn.lpstrFilter = L"\x5E94\x7528\x7A0B\x5E8F\x6216\x5FEB\x6377\x65B9\x5F0F (*.exe;*.lnk)\0*.exe;*.lnk\0\0";
+    ofn.lpstrFilter = L"\x6240\x6709\x6587\x4EF6 (*.*)\0*.*\0\x5E94\x7528\x7A0B\x5E8F\x6216\x5FEB\x6377\x65B9\x5F0F (*.exe;*.lnk)\0*.exe;*.lnk\0\0";
     ofn.lpstrFile = buf;
     ofn.nMaxFile = (DWORD)cap;
-    ofn.lpstrTitle = L"\x6DFB\x52A0\x5E94\x7528\x5230 Dock";
+    ofn.lpstrTitle = L"\x6DFB\x52A0\x5230 Dock";
     ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_NODEREFERENCELINKS | OFN_HIDEREADONLY;
     return GetOpenFileNameW(&ofn) ? 1 : 0;
 }
@@ -872,9 +873,27 @@ static const wchar_t *pin_kind_label(const AsPinnedApp *pin)
     if (_wcsicmp(pin->kind, L"lnk") == 0 || _wcsicmp(pin->kind, L"shortcut") == 0) return L"\x5FEB\x6377\x65B9\x5F0F";
     if (_wcsicmp(pin->kind, L"aumid") == 0 || _wcsicmp(pin->kind, L"appx") == 0 || _wcsicmp(pin->kind, L"uwp") == 0 || _wcsicmp(pin->kind, L"store") == 0)
         return L"\x5E94\x7528\x5546\x5E97\x5E94\x7528";
+    if (_wcsicmp(pin->kind, L"url") == 0) return L"\x7F51\x5740";
+    if (_wcsicmp(pin->kind, L"folder") == 0 || _wcsicmp(pin->kind, L"shellitem") == 0) return L"\x6587\x4EF6\x5939";
+    if (_wcsicmp(pin->kind, L"document") == 0) return L"\x6587\x6863";
     size_t n = wcslen(pin->target);
     if (n > 4 && _wcsicmp(pin->target + n - 4, L".lnk") == 0) return L"\x5FEB\x6377\x65B9\x5F0F";
     return L"\x7A0B\x5E8F";
+}
+
+static BOOL sp_add_pin_path(SpState *st, const wchar_t *path)
+{
+    AsPinCandidate *c = (AsPinCandidate *)calloc(1, sizeof(*c));
+    if (!c) return FALSE;
+    BOOL added = FALSE;
+    if (as_pin_resolve_parsing_name(path, c) && st->cfg.dock.pinned_count < AS_MAX_PINNED_APPS &&
+        as_pin_find_duplicate(&st->cfg, c) < 0 && as_apps_find_existing_pin(&st->cfg, &c->pin) < 0) {
+        BOOL files_zone = as_pin_is_files_zone(&c->pin);
+        int at = as_pins_zone_insert_index(&st->cfg, files_zone, as_pins_zone_count(&st->cfg, files_zone));
+        added = as_pins_insert(&st->cfg, &c->pin, at);
+    }
+    free(c);
+    return added;
 }
 
 static void sp_add_pins_from_picker(SpState *st)
@@ -886,23 +905,21 @@ static void sp_add_pins_from_picker(SpState *st)
         const wchar_t *first = buf;
         const wchar_t *next = first + wcslen(first) + 1;
         if (!*next) {
-            AsPinnedApp pin;
-            if (as_apps_build_pin_from_file(first, &pin) && as_pins_insert(&st->cfg, &pin, -1)) added++;
+            if (sp_add_pin_path(st, first)) added++;
         } else {
             for (; *next; next += wcslen(next) + 1) {
                 wchar_t full[AS_PATH_CAP];
                 swprintf(full, ARRAYSIZE(full), L"%ls\\%ls", first, next);
-                AsPinnedApp pin;
-                if (as_apps_build_pin_from_file(full, &pin) && as_pins_insert(&st->cfg, &pin, -1)) added++;
+                if (sp_add_pin_path(st, full)) added++;
             }
         }
         if (added > 0) {
             sp_commit(st);
             wchar_t msg[64];
-            swprintf(msg, ARRAYSIZE(msg), L"\x5DF2\x56FA\x5B9A %d \x4E2A\x5E94\x7528", added);
+            swprintf(msg, ARRAYSIZE(msg), L"\x5DF2\x56FA\x5B9A %d \x9879", added);
             sp_notice(st, msg);
         } else {
-            sp_notice(st, L"\x6CA1\x6709\x6DFB\x52A0\xFF1A\x5DF2\x5728 Dock \x4E2D\x6216\x4E0D\x662F .exe / .lnk");
+            sp_notice(st, L"\x6CA1\x6709\x6DFB\x52A0\xFF1A\x5DF2\x5728 Dock \x4E2D\x6216 Dock \x5DF2\x6EE1");
         }
     }
     free(buf);
@@ -963,13 +980,13 @@ static void page_dock(SpState *st)
 
     ui_caption(st, L"\x5DF2\x56FA\x5B9A\x7684\x5E94\x7528");
     ui_group_begin(st);
-    ui_info(st, L"\x62D6\x52A8 Dock \x4E0A\x7684\x56FE\x6807\x53EF\x4EE5\x6392\x5E8F\xFF0C\x62D6\x51FA Dock \x53EF\x4EE5\x79FB\x9664\xFF1B\x4E5F\x53EF\x4EE5\x628A .exe \x6216 .lnk \x4ECE\x8D44\x6E90\x7BA1\x7406\x5668\x62D6\x5230 Dock \x4E0A\x56FA\x5B9A\x3002\x7EA2\x8272\x9879\x76EE\x7684\x8DEF\x5F84\x5DF2\x5931\x6548\x3002", st->pal.sub);
+    ui_info(st, L"\x62D6\x52A8 Dock \x4E0A\x7684\x56FE\x6807\x53EF\x4EE5\x6392\x5E8F\xFF0C\x62D6\x51FA Dock \x53EF\x4EE5\x79FB\x9664\xFF1B\x4E5F\x53EF\x4EE5\x628A\x5E94\x7528\x3001\x6587\x6863\x3001\x6587\x4EF6\x5939\x6216\x7F51\x5740\x62D6\x5230 Dock \x4E0A\x56FA\x5B9A\xFF0C\x6587\x6863\x548C\x7F51\x5740\x653E\x5728\x53F3\x4FA7\x3002\x7EA2\x8272\x9879\x76EE\x7684\x76EE\x6807\x4E0D\x53EF\x7528\x3002", st->pal.sub);
     static const wchar_t *const k_pin_btns[3] = { L"\x4E0A\x79FB", L"\x4E0B\x79FB", L"\x79FB\x9664" };
     for (int i = 0; i < c->dock.pinned_count; i++) {
         const AsPinnedApp *pin = &c->dock.pinned[i];
         wchar_t sub[AS_PATH_CAP + 64];
         const wchar_t *where = (_wcsicmp(pin->kind, L"internal") == 0) ? L"AquaShell" : (pin->target[0] ? pin->target : pin->app_user_model_id);
-        swprintf(sub, ARRAYSIZE(sub), L"%ls \x00B7 %ls%ls", pin_kind_label(pin), where, st->pin_ok[i] ? L"" : L"  \x00B7 \x8DEF\x5F84\x5931\x6548");
+        swprintf(sub, ARRAYSIZE(sub), L"%ls \x00B7 %ls%ls", pin_kind_label(pin), where, st->pin_ok[i] ? L"" : L"  \x00B7 \x26A0 \x76EE\x6807\x4E0D\x53EF\x7528");
         unsigned dis = (i == 0 ? 1u : 0u) | (i == c->dock.pinned_count - 1 ? 2u : 0u);
         int r = ui_list_row(st, 0xE8FC, pin->name[0] ? pin->name : pin->id, sub, st->pin_ok[i] ? st->pal.sub : st->pal.danger, k_pin_btns, 3, dis);
         if (r == 0 || r == 1) {

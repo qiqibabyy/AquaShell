@@ -19,6 +19,7 @@ const c = @cImport({
     @cInclude("apps/app_catalog.h");
     @cInclude("apps/window_scan.h");
     @cInclude("apps/dock_actions.h");
+    @cInclude("apps/pin_resolve.h");
     @cInclude("search/pinyin.h");
     @cInclude("search/calculator.h");
     @cInclude("search/file_index.h");
@@ -29,6 +30,8 @@ const c = @cImport({
     @cInclude("status/menu_status.h");
     @cInclude("ui/dock_drop.h");
     @cInclude("ui/tray_drag.h");
+    @cInclude("objbase.h");
+    @cInclude("oleidl.h");
 });
 
 fn L(comptime s: []const u8) [:0]const u16 {
@@ -390,13 +393,254 @@ test "explorer path detection protects Windows shell from quit action (A-AC7)" {
     try testing.expect(c.as_apps_is_explorer_path(L("")) == 0);
 }
 
-test "dock file drop accepts executables and supported Windows shortcuts" {
+test "dock file drop accepts any classifiable path and never asks for MOVE (A1)" {
     try testing.expect(c.as_dock_drop_is_droppable_path(L("C:\\Tools\\app.exe")) != 0);
     try testing.expect(c.as_dock_drop_is_droppable_path(L("C:\\Users\\test\\Desktop\\Edge.LNK")) != 0);
     try testing.expect(c.as_dock_drop_is_droppable_path(L("C:\\Users\\test\\Desktop\\Site.URL")) != 0);
     try testing.expect(c.as_dock_drop_is_droppable_path(L("C:\\Tools\\Portal.AppRef-ms")) != 0);
-    try testing.expect(c.as_dock_drop_is_droppable_path(L("C:\\Users\\test\\notes.txt")) == 0);
-    try testing.expect(c.as_dock_drop_is_droppable_path(L("C:\\Users\\test\\pic.png")) == 0);
+    try testing.expect(c.as_dock_drop_is_droppable_path(L("C:\\Users\\test\\notes.txt")) != 0);
+    try testing.expect(c.as_dock_drop_is_droppable_path(L("C:\\Users\\test\\pic.png")) != 0);
+    try testing.expect(c.as_dock_drop_is_droppable_path(L("")) == 0);
+
+    const link: c.DWORD = c.DROPEFFECT_LINK;
+    const copy: c.DWORD = c.DROPEFFECT_COPY;
+    const move: c.DWORD = c.DROPEFFECT_MOVE;
+    try testing.expectEqual(link, c.as_dock_drop_pick_effect(link | copy | move));
+    try testing.expectEqual(copy, c.as_dock_drop_pick_effect(copy | move));
+    try testing.expectEqual(@as(c.DWORD, 0), c.as_dock_drop_pick_effect(move));
+    try testing.expectEqual(@as(c.DWORD, 0), c.as_dock_drop_pick_effect(0));
+}
+
+fn pinClass(v: anytype) c_int {
+    return @intCast(v);
+}
+
+fn setWide(dst: anytype, comptime s: []const u8) void {
+    const w = L(s);
+    @memset(dst, 0);
+    @memcpy(dst[0..w.len], w);
+}
+
+test "pin_resolve classifies paths and picks the Dock zone (A1)" {
+    try testing.expectEqual(c.AS_PIN_CLASS_APP, pinClass(c.as_pin_class_for_path(L("C:\\Tools\\app.EXE"), 0)));
+    try testing.expectEqual(c.AS_PIN_CLASS_APP, pinClass(c.as_pin_class_for_path(L("C:\\Desk\\Word.lnk"), 0)));
+    try testing.expectEqual(c.AS_PIN_CLASS_APP, pinClass(c.as_pin_class_for_path(L("C:\\Tools\\build.bat"), 0)));
+    try testing.expectEqual(c.AS_PIN_CLASS_APP, pinClass(c.as_pin_class_for_path(L("C:\\Tools\\fix.ps1"), 0)));
+    try testing.expectEqual(c.AS_PIN_CLASS_DOCUMENT, pinClass(c.as_pin_class_for_path(L("C:\\Docs\\paper.pdf"), 0)));
+    try testing.expectEqual(c.AS_PIN_CLASS_DOCUMENT, pinClass(c.as_pin_class_for_path(L("C:\\Docs\\no_extension"), 0)));
+    try testing.expectEqual(c.AS_PIN_CLASS_URL, pinClass(c.as_pin_class_for_path(L("C:\\Desk\\Bing.url"), 0)));
+    try testing.expectEqual(c.AS_PIN_CLASS_FOLDER, pinClass(c.as_pin_class_for_path(L("C:\\Docs\\a.b"), 1)));
+    try testing.expectEqual(c.AS_PIN_CLASS_UNSUPPORTED, pinClass(c.as_pin_class_for_path(L(""), 0)));
+
+    try testing.expect(c.as_pin_class_uses_files_zone(c.AS_PIN_CLASS_DOCUMENT) != 0);
+    try testing.expect(c.as_pin_class_uses_files_zone(c.AS_PIN_CLASS_FOLDER) != 0);
+    try testing.expect(c.as_pin_class_uses_files_zone(c.AS_PIN_CLASS_URL) != 0);
+    try testing.expect(c.as_pin_class_uses_files_zone(c.AS_PIN_CLASS_APP) == 0);
+
+    var pin = std.mem.zeroes(c.AsPinnedApp);
+    pin.show_in_launchpad = 1;
+    c.as_pin_set_zone(&pin, c.AS_PIN_CLASS_DOCUMENT);
+    try testing.expect(c.as_pin_is_files_zone(&pin) != 0);
+    try testing.expectEqual(@as(c.BOOL, 0), pin.show_in_launchpad);
+    c.as_pin_set_zone(&pin, c.AS_PIN_CLASS_APP);
+    try testing.expect(c.as_pin_is_files_zone(&pin) == 0);
+    try testing.expectEqualSlices(u16, L("apps"), std.mem.sliceTo(&pin.zone, 0));
+}
+
+test "pin_resolve normalizes URLs and builds identities for dedup (A1)" {
+    var out: [512]u16 = undefined;
+    try testing.expect(c.as_pin_normalize_url(L("  HTTPS://user@WWW.Example.COM/Path/#frag "), &out, out.len) != 0);
+    try testing.expectEqualSlices(u16, L("https://example.com/Path"), std.mem.sliceTo(&out, 0));
+    try testing.expect(c.as_pin_normalize_url(L("mailto:A@B.com"), &out, out.len) != 0);
+    try testing.expectEqualSlices(u16, L("mailto:a@b.com"), std.mem.sliceTo(&out, 0));
+    try testing.expect(c.as_pin_normalize_url(L("C:\\Windows"), &out, out.len) == 0);
+    try testing.expect(c.as_pin_url_host(L("https://www.example.com:8080/x"), &out, out.len) != 0);
+    try testing.expectEqualSlices(u16, L("example.com"), std.mem.sliceTo(&out, 0));
+
+    var cand: c.AsPinCandidate = undefined;
+    try testing.expect(c.as_pin_build_url_candidate(L("https://www.bing.com/"), L("Bing.url"), &cand) != 0);
+    try testing.expectEqual(c.AS_PIN_CLASS_URL, pinClass(cand.cls));
+    try testing.expectEqualSlices(u16, L("url"), std.mem.sliceTo(&cand.pin.kind, 0));
+    try testing.expectEqualSlices(u16, L("Bing"), std.mem.sliceTo(&cand.pin.name, 0));
+    try testing.expectEqualSlices(u16, L("url:https://bing.com"), std.mem.sliceTo(&cand.identity, 0));
+    try testing.expect(c.as_pin_is_files_zone(&cand.pin) != 0);
+    try testing.expect(c.as_pin_candidate_can_open_with(&cand) != 0);
+    try testing.expect(c.as_pin_build_url_candidate(L("https://www.bing.com/"), null, &cand) != 0);
+    try testing.expectEqualSlices(u16, L("bing.com"), std.mem.sliceTo(&cand.pin.name, 0));
+    try testing.expect(c.as_pin_build_url_candidate(L("C:\\Users\\a.txt"), null, &cand) == 0);
+
+    var p = std.mem.zeroes(c.AsPinnedApp);
+    setWide(&p.kind, "exe");
+    setWide(&p.target, "C:\\Tools\\App.EXE");
+    c.as_pin_identity_for_pin(&p, &out, out.len);
+    try testing.expectEqualSlices(u16, L("exe:c:\\tools\\app.exe"), std.mem.sliceTo(&out, 0));
+    setWide(&p.kind, "uwp");
+    setWide(&p.target, "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App");
+    c.as_pin_identity_for_pin(&p, &out, out.len);
+    try testing.expectEqualSlices(u16, L("aumid:microsoft.windowscalculator_8wekyb3d8bbwe!app"), std.mem.sliceTo(&out, 0));
+    setWide(&p.kind, "shellitem");
+    setWide(&p.target, "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
+    c.as_pin_identity_for_pin(&p, &out, out.len);
+    try testing.expectEqualSlices(u16, L("pidl:::{20d04fe0-3aea-1069-a2d8-08002b30309d}"), std.mem.sliceTo(&out, 0));
+    setWide(&p.kind, "document");
+    setWide(&p.target, "D:\\Docs\\Plan.PDF");
+    c.as_pin_identity_for_pin(&p, &out, out.len);
+    try testing.expectEqualSlices(u16, L("file:d:\\docs\\plan.pdf"), std.mem.sliceTo(&out, 0));
+}
+
+test "pin zones map to config indexes and duplicates are found by identity (A1)" {
+    const alloc = testing.allocator;
+    const cfg = try alloc.create(c.AsConfig);
+    defer alloc.destroy(cfg);
+    c.as_config_init_defaults(cfg);
+    cfg.dock.pinned_count = 0;
+
+    try testing.expectEqual(@as(c_int, 0), c.as_pins_zone_insert_index(cfg, 0, 0));
+    try testing.expectEqual(@as(c_int, 0), c.as_pins_zone_insert_index(cfg, 1, 0));
+
+    var a = std.mem.zeroes(c.AsPinnedApp);
+    setWide(&a.id, "a");
+    setWide(&a.kind, "exe");
+    setWide(&a.target, "C:\\Tools\\a.exe");
+    c.as_pin_set_zone(&a, c.AS_PIN_CLASS_APP);
+    var f = std.mem.zeroes(c.AsPinnedApp);
+    setWide(&f.id, "f");
+    setWide(&f.kind, "url");
+    setWide(&f.target, "https://bing.com");
+    c.as_pin_set_zone(&f, c.AS_PIN_CLASS_URL);
+
+    try testing.expect(c.as_pins_insert(cfg, &f, -1) != 0);
+    // Only a files-zone pin exists: apps zone index 0 goes before it
+    try testing.expectEqual(@as(c_int, 0), c.as_pins_zone_insert_index(cfg, 0, 0));
+    try testing.expect(c.as_pins_insert(cfg, &a, c.as_pins_zone_insert_index(cfg, 0, 0)) != 0);
+    var b = a;
+    setWide(&b.id, "b");
+    setWide(&b.target, "C:\\Tools\\b.exe");
+    try testing.expect(c.as_pins_insert(cfg, &b, -1) != 0);
+    // Config order is now a, f, b
+    try testing.expectEqual(@as(c_int, 2), c.as_pins_zone_count(cfg, 0));
+    try testing.expectEqual(@as(c_int, 1), c.as_pins_zone_count(cfg, 1));
+    try testing.expectEqual(@as(c_int, 0), c.as_pins_zone_insert_index(cfg, 0, 0));
+    try testing.expectEqual(@as(c_int, 2), c.as_pins_zone_insert_index(cfg, 0, 1));
+    try testing.expectEqual(@as(c_int, 3), c.as_pins_zone_insert_index(cfg, 0, 2));
+    try testing.expectEqual(@as(c_int, 1), c.as_pins_zone_insert_index(cfg, 1, 0));
+    try testing.expectEqual(@as(c_int, 2), c.as_pins_zone_insert_index(cfg, 1, 1));
+
+    var cand: c.AsPinCandidate = undefined;
+    try testing.expect(c.as_pin_build_url_candidate(L("https://www.Bing.com/#top"), null, &cand) != 0);
+    try testing.expectEqual(@as(c_int, 1), c.as_pin_find_duplicate(cfg, &cand));
+    try testing.expect(c.as_pin_build_url_candidate(L("https://cn.bing.com/"), null, &cand) != 0);
+    try testing.expectEqual(@as(c_int, -1), c.as_pin_find_duplicate(cfg, &cand));
+    cand = std.mem.zeroes(c.AsPinCandidate);
+    setWide(&cand.pin.id, "file:c:\\desk\\b.lnk");
+    setWide(&cand.identity, "exe:c:\\tools\\b.exe");
+    try testing.expectEqual(@as(c_int, 2), c.as_pin_find_duplicate(cfg, &cand));
+}
+
+test "config keeps the pin zone field through a JSON round-trip (A1)" {
+    const alloc = testing.allocator;
+    const cfg = try alloc.create(c.AsConfig);
+    defer alloc.destroy(cfg);
+    const reparsed = try alloc.create(c.AsConfig);
+    defer alloc.destroy(reparsed);
+    const sample =
+        \\{ "dock": { "pinned": [
+        \\  { "id": "doc", "name": "Plan", "kind": "document", "target": "D:\\Docs\\plan.pdf", "zone": "FILES" },
+        \\  { "id": "app", "name": "App", "kind": "exe", "target": "C:\\Tools\\a.exe", "zone": "bogus" },
+        \\  { "id": "old", "name": "Old", "kind": "exe", "target": "C:\\Tools\\o.exe" }
+        \\] } }
+    ;
+    try testing.expect(c.as_config_parse_json(sample.ptr, sample.len, cfg) != 0);
+    try testing.expectEqual(@as(c_int, 3), cfg.dock.pinned_count);
+    try testing.expectEqualSlices(u16, L("files"), std.mem.sliceTo(&cfg.dock.pinned[0].zone, 0));
+    try testing.expectEqualSlices(u16, L("apps"), std.mem.sliceTo(&cfg.dock.pinned[1].zone, 0));
+    try testing.expectEqualSlices(u16, L("apps"), std.mem.sliceTo(&cfg.dock.pinned[2].zone, 0));
+
+    const needed = c.as_config_serialize_json(cfg, null, 0);
+    const out = try alloc.alloc(u8, needed + 16);
+    defer alloc.free(out);
+    const written = c.as_config_serialize_json(cfg, out.ptr, out.len);
+    try testing.expect(written > 0);
+    try testing.expect(c.as_config_parse_json(out.ptr, written, reparsed) != 0);
+    try testing.expectEqual(@as(c_int, 3), reparsed.dock.pinned_count);
+    try testing.expectEqualSlices(u16, L("files"), std.mem.sliceTo(&reparsed.dock.pinned[0].zone, 0));
+    try testing.expectEqualSlices(u16, L("document"), std.mem.sliceTo(&reparsed.dock.pinned[0].kind, 0));
+    try testing.expectEqualSlices(u16, L("apps"), std.mem.sliceTo(&reparsed.dock.pinned[1].zone, 0));
+}
+
+test "Dock drop collects Shell items, file paths and web addresses without touching sources (A1)" {
+    const alloc = testing.allocator;
+    const hr = c.CoInitializeEx(null, c.COINIT_APARTMENTTHREADED);
+    defer if (hr >= 0) c.CoUninitialize();
+
+    const temp = try std.process.getEnvVarOwned(alloc, "TEMP");
+    defer alloc.free(temp);
+    const root = try std.fmt.allocPrint(alloc, "{s}\\aquashell-a1-{d}", .{ temp, std.time.milliTimestamp() });
+    defer alloc.free(root);
+    try std.fs.cwd().makePath(root);
+    defer std.fs.cwd().deleteTree(root) catch {};
+    var dir = try std.fs.cwd().openDir(root, .{});
+    defer dir.close();
+    try dir.writeFile(.{ .sub_path = "notes.txt", .data = "hello" });
+    try dir.writeFile(.{ .sub_path = "run.bat", .data = "@echo off\r\n" });
+    try dir.writeFile(.{ .sub_path = "Example.url", .data = "[InternetShortcut]\r\nURL=https://www.example.com/docs/\r\n" });
+    try dir.makeDir("Folder");
+
+    const names = [_][]const u8{ "notes.txt", "run.bat", "Example.url", "Folder" };
+    var wide: [names.len][:0]u16 = undefined;
+    var ptrs: [names.len][*:0]const u16 = undefined;
+    for (names, 0..) |name, i| {
+        const full = try std.fmt.allocPrint(alloc, "{s}\\{s}", .{ root, name });
+        defer alloc.free(full);
+        wide[i] = try std.unicode.utf8ToUtf16LeAllocZ(alloc, full);
+        ptrs[i] = wide[i].ptr;
+    }
+    defer for (wide) |w| alloc.free(w);
+
+    const cands = try alloc.alloc(c.AsPinCandidate, 16);
+    defer alloc.free(cands);
+
+    const shell_obj = c.as_dock_drop_make_test_object(0, @ptrCast(&ptrs), names.len, null);
+    try testing.expect(shell_obj != null);
+    try testing.expectEqual(@as(c_int, 4), c.as_dock_drop_collect(shell_obj, cands.ptr, 16));
+    c.as_dock_drop_release_object(shell_obj);
+    try testing.expectEqual(c.AS_PIN_CLASS_DOCUMENT, pinClass(cands[0].cls));
+    try testing.expect(c.as_pin_is_files_zone(&cands[0].pin) != 0);
+    try testing.expect(c.as_pin_candidate_can_open_with(&cands[0]) != 0);
+    try testing.expectEqual(c.AS_PIN_CLASS_APP, pinClass(cands[1].cls));
+    try testing.expect(c.as_pin_is_files_zone(&cands[1].pin) == 0);
+    try testing.expectEqual(c.AS_PIN_CLASS_URL, pinClass(cands[2].cls));
+    try testing.expectEqualSlices(u16, L("url:https://example.com/docs"), std.mem.sliceTo(&cands[2].identity, 0));
+    try testing.expectEqual(c.AS_PIN_CLASS_FOLDER, pinClass(cands[3].cls));
+    try testing.expect(c.as_pin_is_files_zone(&cands[3].pin) != 0);
+
+    const hdrop_obj = c.as_dock_drop_make_test_object(1, @ptrCast(&ptrs), 1, null);
+    try testing.expect(hdrop_obj != null);
+    try testing.expectEqual(@as(c_int, 1), c.as_dock_drop_collect(hdrop_obj, cands.ptr, 16));
+    c.as_dock_drop_release_object(hdrop_obj);
+    try testing.expectEqual(c.AS_PIN_CLASS_DOCUMENT, pinClass(cands[0].cls));
+    try testing.expectEqualSlices(u16, wide[0], std.mem.sliceTo(&cands[0].pin.target, 0));
+
+    const url_items = [_][*:0]const u16{L("https://www.Example.com/a#b")};
+    const url_obj = c.as_dock_drop_make_test_object(2, @ptrCast(&url_items), 1, L("Example Domain"));
+    try testing.expect(url_obj != null);
+    try testing.expectEqual(@as(c_int, 1), c.as_dock_drop_collect(url_obj, cands.ptr, 16));
+    c.as_dock_drop_release_object(url_obj);
+    try testing.expectEqual(c.AS_PIN_CLASS_URL, pinClass(cands[0].cls));
+    try testing.expectEqualSlices(u16, L("Example Domain"), std.mem.sliceTo(&cands[0].pin.name, 0));
+    try testing.expectEqualSlices(u16, L("url:https://example.com/a"), std.mem.sliceTo(&cands[0].identity, 0));
+
+    const this_pc = [_][*:0]const u16{L("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")};
+    const pc_obj = c.as_dock_drop_make_test_object(0, @ptrCast(&this_pc), 1, null);
+    try testing.expect(pc_obj != null);
+    try testing.expectEqual(@as(c_int, 1), c.as_dock_drop_collect(pc_obj, cands.ptr, 16));
+    c.as_dock_drop_release_object(pc_obj);
+    try testing.expectEqual(c.AS_PIN_CLASS_FOLDER, pinClass(cands[0].cls));
+    try testing.expectEqualSlices(u16, L("shellitem"), std.mem.sliceTo(&cands[0].pin.kind, 0));
+    try testing.expect(c.as_pin_is_files_zone(&cands[0].pin) != 0);
+
+    // Dropping never moves or deletes the user's files
+    for (names) |name| try dir.access(name, .{});
 }
 
 test "Dock pin identities match a legacy AUMID but keep separate profiles" {

@@ -60,6 +60,7 @@ typedef struct {
     wchar_t working_directory[AS_PATH_CAP];
     wchar_t app_user_model_id[160];
     wchar_t icon_cache_key[320];
+    wchar_t zone[8];      /* "apps" (default) | "files" */
     BOOL show_in_launchpad;
 } AsPinnedApp;
 

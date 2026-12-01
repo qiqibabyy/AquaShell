@@ -77,6 +77,8 @@ pub fn build(b: *std.Build) void {
             "src/apps/app_catalog.c",
             "src/apps/window_scan.c",
             "src/apps/dock_actions.c",
+            "src/apps/pin_resolve.c",
+            "src/apps/pin_resolve_shell.c",
             "src/search/pinyin.c",
             "src/search/calculator.c",
             "src/search/file_index.c",
@@ -215,6 +217,8 @@ pub fn build(b: *std.Build) void {
             "src/apps/app_catalog.c",
             "src/apps/window_scan.c",
             "src/apps/dock_actions.c",
+            "src/apps/pin_resolve.c",
+            "src/apps/pin_resolve_shell.c",
             "src/search/pinyin.c",
             "src/search/calculator.c",
             "src/search/file_index.c",
@@ -244,6 +248,8 @@ pub fn build(b: *std.Build) void {
     test_mod.linkSystemLibrary("wlanapi", .{});
     test_mod.linkSystemLibrary("iphlpapi", .{});
     test_mod.linkSystemLibrary("ws2_32", .{});
+    test_mod.linkSystemLibrary("shlwapi", .{});
+    test_mod.linkSystemLibrary("oleaut32", .{});
 
     const unit_tests = b.addTest(.{
         .name = "aquashell-native-tests",

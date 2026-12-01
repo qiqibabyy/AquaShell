@@ -14,6 +14,7 @@
 #include "../apps/icon_cache.h"
 #include "../apps/window_scan.h"
 #include "../apps/dock_actions.h"
+#include "../apps/pin_resolve.h"
 #include "../apps/jumplist.h"
 #include "../apps/login_items.h"
 #include "../panels/panel_launcher.h"
@@ -75,7 +76,10 @@ enum {
     k_timer_pin_notice = 20,
     k_timer_pin_preview = 21,
     k_timer_jump_notice = 22,
+    k_timer_drop_open_with = 23,
     k_attention_tick_ms = 250,
+    k_drop_open_with_delay_ms = 300,
+    k_drop_leave_hide_ms = 600,
     k_fullscreen_exit_delay_ms = 300,
     k_config_debounce_ms = 750,
     k_config_reload_settle_ms = 150,
@@ -130,6 +134,7 @@ enum {
     k_cmd_tray_settings = 227,
     k_cmd_login_item = 228,
     k_cmd_jump_unavailable = 229,
+    k_cmd_copy_url = 230,
     k_cmd_jump_base = 400
 };
 
@@ -144,6 +149,7 @@ typedef struct {
     wchar_t key[AS_PATH_CAP];
     wchar_t pin_id[260];
     wchar_t reveal_path[AS_PATH_CAP];
+    wchar_t url[AS_PATH_CAP];
     HWND windows[AS_MAX_ITEM_WINDOWS];
     int window_count;
     POINT anchor;
@@ -600,6 +606,15 @@ static void open_dock_item(HWND owner, int index)
         return;
     }
 
+    if (item->is_file_zone) {
+        const wchar_t *fkey = item->key ? item->key : L"";
+        if (item->is_broken || !item->target || !item->target[0] ||
+            !as_launcher_open_async(g_menu, k_msg_launch_result, fkey, item->target, item->args, item->working_dir)) {
+            as_dock_view_shake(fkey);
+        }
+        return;
+    }
+
     record_recent_debounced(item);
     const wchar_t *key = item->key ? item->key : (item->label ? item->label : L"");
 
@@ -705,14 +720,23 @@ static void show_pin_limit_notice(void)
     SetTimer(g_dock, k_timer_pin_notice, 2200, NULL);
 }
 
-static BOOL insert_dock_pin(AsConfig *cfg, const AsPinnedApp *pin, int insert_idx)
+/* zone_idx counts pins of the pin's own zone; -1 appends to that zone */
+static BOOL insert_dock_pin(AsConfig *cfg, const AsPinnedApp *pin, int zone_idx)
 {
     if (as_apps_find_existing_pin(cfg, pin) >= 0) return FALSE;
     if (cfg->dock.pinned_count >= AS_MAX_PINNED_APPS) {
         show_pin_limit_notice();
         return FALSE;
     }
-    return as_pins_insert(cfg, pin, insert_idx);
+    BOOL files_zone = as_pin_is_files_zone(pin);
+    if (zone_idx < 0) zone_idx = as_pins_zone_count(cfg, files_zone);
+    return as_pins_insert(cfg, pin, as_pins_zone_insert_index(cfg, files_zone, zone_idx));
+}
+
+static int find_duplicate_pin(const AsConfig *cfg, const AsPinCandidate *c)
+{
+    int dup = as_pin_find_duplicate(cfg, c);
+    return dup >= 0 ? dup : as_apps_find_existing_pin(cfg, &c->pin);
 }
 
 static void pin_running_item_by_key(const wchar_t *key, int insert_idx)
@@ -729,9 +753,8 @@ static void pin_running_item_by_key(const wchar_t *key, int insert_idx)
     }
 }
 
-static void on_dock_drag_over(POINT client_pt, void *ctx)
+static void preview_launchpad_pin_drop(POINT client_pt)
 {
-    (void)ctx;
     if (g_dock_fullscreen) return;
     if (!as_dock_view_nchit(client_pt.x, client_pt.y)) {
         as_dock_view_set_pin_drop_hint(-1);
@@ -743,30 +766,175 @@ static void on_dock_drag_over(POINT client_pt, void *ctx)
     as_dock_view_set_pin_drop_hint(as_dock_view_pin_drop_index(client_pt, FALSE));
 }
 
-static void on_dock_files_dropped(const wchar_t *const *paths, int count, POINT client_pt, void *ctx)
+/* --- Pin anything by dragging onto the Dock (task book P / A1) --- */
+
+static int g_drop_open_with = -1;
+static BOOL g_drop_open_with_armed;
+
+static void set_drop_open_with_target(int index)
+{
+    if (index == g_drop_open_with) return;
+    g_drop_open_with = index;
+    g_drop_open_with_armed = FALSE;
+    as_dock_view_set_open_with_hint(-1);
+    if (!g_dock) return;
+    KillTimer(g_dock, k_timer_drop_open_with);
+    if (index >= 0) SetTimer(g_dock, k_timer_drop_open_with, k_drop_open_with_delay_ms, NULL);
+}
+
+static void end_external_drag(void)
+{
+    set_drop_open_with_target(-1);
+    as_dock_view_set_external_drag(FALSE);
+    POINT cursor = {0, 0};
+    BOOL over_dock = g_dock && GetCursorPos(&cursor) && ScreenToClient(g_dock, &cursor) &&
+        as_dock_view_nchit(cursor.x, cursor.y);
+    if (g_menu && !over_dock && !g_self_test_mode && !g_dock_fullscreen && as_dock_view_can_autohide() &&
+        !as_dock_view_is_hidden()) {
+        SetTimer(g_menu, k_timer_dock_autohide, k_drop_leave_hide_ms, NULL);
+    }
+}
+
+static void on_dock_drag_over(POINT client_pt, const AsPinCandidate *items, int count,
+    AsDockDropFeedback *out, void *ctx)
 {
     (void)ctx;
-    as_dock_view_set_pin_drop_hint(-1);
-    if (!paths || count <= 0 || g_dock_fullscreen) return;
+    if (!items && client_pt.x == -1 && client_pt.y == -1) {
+        end_external_drag();
+        return;
+    }
+    if (!out) return;
+    out->action = AS_DOCK_DROP_REJECT;
+    out->app_name[0] = 0;
+    if (g_dock_fullscreen || !items || count <= 0) return;
 
-    int insert_idx = as_dock_view_pin_index_at(client_pt.x);
-    AsConfig *cfg = as_config_store_begin_edit();
-    if (!cfg) return;
+    cancel_autohide_timer();
+    as_dock_view_set_external_drag(TRUE);
+    if (!as_dock_view_external_drag_hit(client_pt)) {
+        set_drop_open_with_target(-1);
+        as_dock_view_set_drop_gap(FALSE, -1);
+        as_dock_view_set_drop_notice(NULL);
+        return;
+    }
+    as_dock_view_move(NULL, client_pt.x, client_pt.y);
 
-    BOOL any_added = FALSE;
+    BOOL can_open_with = TRUE;
     for (int i = 0; i < count; i++) {
-        AsPinnedApp pin;
-        if (as_apps_build_pin_from_file(paths[i], &pin)) {
-            if (insert_dock_pin(cfg, &pin, insert_idx)) {
-                any_added = TRUE;
-                if (insert_idx >= 0) insert_idx++;
-            }
+        if (!as_pin_candidate_can_open_with(&items[i])) can_open_with = FALSE;
+    }
+    int target = can_open_with ? as_dock_view_open_with_target(client_pt) : -1;
+    set_drop_open_with_target(target);
+    if (target >= 0 && g_drop_open_with_armed && target < g_item_count) {
+        out->action = AS_DOCK_DROP_OPEN_WITH;
+        lstrcpynW(out->app_name, g_items[target].label ? g_items[target].label : L"", ARRAYSIZE(out->app_name));
+        as_dock_view_set_drop_gap(FALSE, -1);
+        as_dock_view_set_drop_notice(NULL);
+        return;
+    }
+
+    const AsConfig *cfg = as_config_store_get();
+    int first_new = -1;
+    for (int i = 0; i < count && first_new < 0; i++) {
+        if (find_duplicate_pin(cfg, &items[i]) < 0) first_new = i;
+    }
+    if (first_new < 0) {
+        out->action = AS_DOCK_DROP_DUPLICATE;
+        as_dock_view_set_drop_gap(FALSE, -1);
+        as_dock_view_set_drop_notice(NULL);
+        return;
+    }
+    if (cfg->dock.pinned_count >= AS_MAX_PINNED_APPS) {
+        out->action = AS_DOCK_DROP_FULL;
+        as_dock_view_set_drop_gap(FALSE, -1);
+        as_dock_view_set_drop_notice(L"Dock \u5DF2\u6EE1\uFF0848 \u4E2A\uFF09");
+        return;
+    }
+
+    BOOL files_zone = as_pin_is_files_zone(&items[first_new].pin);
+    BOOL outside = FALSE;
+    int zone_idx = as_dock_view_zone_drop_index(client_pt, files_zone, &outside);
+    as_dock_view_set_drop_gap(files_zone, zone_idx);
+    as_dock_view_set_drop_notice(files_zone && outside ? L"\u6587\u6863\u4F1A\u653E\u5728\u53F3\u4FA7" : NULL);
+    out->action = AS_DOCK_DROP_PIN;
+}
+
+static void open_drop_with_item(int index, const AsPinCandidate *items, int count)
+{
+    const AsDockItem *it = &g_items[index];
+    const wchar_t *files[AS_PIN_MAX_DROP_ITEMS];
+    int n = 0;
+    for (int i = 0; i < count && n < AS_PIN_MAX_DROP_ITEMS; i++) {
+        if (as_pin_candidate_can_open_with(&items[i])) files[n++] = items[i].pin.target;
+    }
+    const wchar_t *kind = it->pin_kind ? it->pin_kind : L"";
+    BOOL packaged = !_wcsicmp(kind, L"uwp") || !_wcsicmp(kind, L"aumid") ||
+        (it->target && !_wcsnicmp(it->target, L"shell:AppsFolder\\", 17));
+    const wchar_t *aumid = (packaged && it->aumid && it->aumid[0]) ? it->aumid : NULL;
+    const wchar_t *app = NULL;
+    const wchar_t *app_args = NULL;
+    if (!aumid) {
+        if (!_wcsicmp(kind, L"exe") && it->target && it->target[0]) {
+            app = it->target;
+            app_args = it->args;
+        } else if (it->exe_path && it->exe_path[0]) {
+            app = it->exe_path;
+        } else if (it->target && it->target[0] && _wcsnicmp(it->target, L"shell:", 6) != 0) {
+            app = it->target;
+            app_args = it->args;
         }
     }
-    if (any_added) {
-        commit_pin_change_and_refresh();
+    const wchar_t *key = it->key ? it->key : L"";
+    if (n == 0 || (!app && !aumid)) {
+        as_dock_view_shake(key);
+        return;
     }
-    arm_autohide_if_needed();
+    if (it->window_count == 0) start_launch_bounce(key, 0);
+    if (!as_launcher_open_with_async(g_menu, k_msg_launch_result, key, app, app_args, aumid, files, n)) {
+        fail_launch_bounce(key);
+    }
+}
+
+static void on_dock_files_dropped(const AsPinCandidate *items, int count, POINT client_pt, void *ctx)
+{
+    (void)ctx;
+    if (!items || count <= 0 || g_dock_fullscreen) return;
+
+    if (g_drop_open_with_armed && g_drop_open_with >= 0 && g_drop_open_with < g_item_count) {
+        open_drop_with_item(g_drop_open_with, items, count);
+        return;
+    }
+
+    AsConfig *cfg = as_config_store_begin_edit();
+    if (!cfg) return;
+    int apps_idx = as_dock_view_zone_drop_index(client_pt, FALSE, NULL);
+    int files_idx = as_dock_view_zone_drop_index(client_pt, TRUE, NULL);
+    wchar_t bounce_keys[AS_PIN_MAX_DROP_ITEMS][AS_PATH_CAP];
+    int bounce_count = 0;
+    BOOL any_added = FALSE;
+    BOOL full = FALSE;
+    for (int i = 0; i < count; i++) {
+        int dup = find_duplicate_pin(cfg, &items[i]);
+        if (dup >= 0) {
+            if (bounce_count < AS_PIN_MAX_DROP_ITEMS) {
+                swprintf(bounce_keys[bounce_count++], AS_PATH_CAP, L"pin:%ls", cfg->dock.pinned[dup].id);
+            }
+            continue;
+        }
+        if (cfg->dock.pinned_count >= AS_MAX_PINNED_APPS) {
+            full = TRUE;
+            break;
+        }
+        BOOL files_zone = as_pin_is_files_zone(&items[i].pin);
+        int *zone_idx = files_zone ? &files_idx : &apps_idx;
+        int at_zone = *zone_idx >= 0 ? *zone_idx : as_pins_zone_count(cfg, files_zone);
+        if (as_pins_insert(cfg, &items[i].pin, as_pins_zone_insert_index(cfg, files_zone, at_zone))) {
+            any_added = TRUE;
+            if (*zone_idx >= 0) (*zone_idx)++;
+        }
+    }
+    if (any_added) commit_pin_change_and_refresh();
+    for (int b = 0; b < bounce_count; b++) as_dock_view_bounce_once(bounce_keys[b]);
+    if (full) show_pin_limit_notice();
 }
 
 static BOOL build_launchpad_pin(const AsLaunchpadItem *item, AsPinnedApp *pin)
@@ -819,7 +987,7 @@ static LRESULT handle_launchpad_dock_request(HWND sender, const COPYDATASTRUCT *
     POINT pt = req.screen;
     if (g_dock && !g_dock_fullscreen) ScreenToClient(g_dock, &pt);
     if (req.action == AS_LP_DOCK_PREVIEW) {
-        on_dock_drag_over(pt, NULL);
+        preview_launchpad_pin_drop(pt);
         SetTimer(g_dock, k_timer_pin_preview, 450, NULL);
         return 1;
     }
@@ -905,6 +1073,28 @@ static void show_jump_notice(const wchar_t *text)
     SetTimer(g_dock, k_timer_jump_notice, 2400, NULL);
 }
 
+static void copy_text_to_clipboard(const wchar_t *text)
+{
+    if (!text || !text[0]) return;
+    size_t bytes = (wcslen(text) + 1) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!mem) return;
+    void *dst = GlobalLock(mem);
+    if (!dst) {
+        GlobalFree(mem);
+        return;
+    }
+    memcpy(dst, text, bytes);
+    GlobalUnlock(mem);
+    if (!OpenClipboard(g_dock)) {
+        GlobalFree(mem);
+        return;
+    }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
+    CloseClipboard();
+}
+
 static void on_bar_menu_dismiss(void *ctx)
 {
     (void)ctx;
@@ -956,6 +1146,9 @@ static void on_popup_menu_select(int command_id, void *ctx)
     }
     case k_cmd_jump_unavailable:
         show_jump_notice(L"\u9879\u76EE\u4E0D\u53EF\u7528");
+        break;
+    case k_cmd_copy_url:
+        copy_text_to_clipboard(g_menu_ctx.url);
         break;
     case k_cmd_quit_app:
         /* Polite WM_CLOSE only; NEVER TerminateProcess (PRD A7 / A-AC7) */
@@ -1161,6 +1354,30 @@ static void show_dock_context_menu(int dock_index, POINT fallback_screen)
             add_menu_item(entries, &count, ARRAYSIZE(entries), L"\x6253\x5F00", k_cmd_trash_open, TRUE, FALSE, FALSE);
             add_menu_item(entries, &count, ARRAYSIZE(entries),
                 L"\x6E05\x7A7A\x56DE\x6536\x7AD9\x2026", k_cmd_trash_empty, item->trash_full, FALSE, TRUE);
+        } else if (item->is_file_zone) {
+            const wchar_t *target = item->target ? item->target : L"";
+            BOOL is_web = item->pin_kind && !_wcsicmp(item->pin_kind, L"url");
+            add_menu_item(entries, &count, ARRAYSIZE(entries), L"\x6253\x5F00", k_cmd_open_or_show, TRUE, FALSE, FALSE);
+            if (is_web) {
+                if (wcsstr(target, L"://") || !_wcsnicmp(target, L"mailto:", 7)) {
+                    lstrcpynW(g_menu_ctx.url, target, ARRAYSIZE(g_menu_ctx.url));
+                } else if (target[0]) {
+                    GetPrivateProfileStringW(L"InternetShortcut", L"URL", L"", g_menu_ctx.url,
+                        ARRAYSIZE(g_menu_ctx.url), target);
+                }
+                add_menu_item(entries, &count, ARRAYSIZE(entries), L"\x590D\x5236\x7F51\x5740",
+                    k_cmd_copy_url, g_menu_ctx.url[0] != 0, FALSE, FALSE);
+            } else {
+                if (target[0] && wcsncmp(target, L"::", 2) != 0) {
+                    lstrcpynW(g_menu_ctx.reveal_path, target, ARRAYSIZE(g_menu_ctx.reveal_path));
+                }
+                add_menu_item(entries, &count, ARRAYSIZE(entries),
+                    L"\x5728\x8D44\x6E90\x7BA1\x7406\x5668\x4E2D\x663E\x793A", k_cmd_reveal,
+                    g_menu_ctx.reveal_path[0] != 0, FALSE, FALSE);
+            }
+            add_menu_sep(entries, &count, ARRAYSIZE(entries));
+            add_menu_item(entries, &count, ARRAYSIZE(entries), L"\x4ECE Dock \x4E2D\x79FB\x9664", k_cmd_unpin,
+                g_menu_ctx.pin_id[0] != 0, FALSE, FALSE);
         } else {
             if (item->window_count > 1) {
                 add_menu_item(entries, &count, ARRAYSIZE(entries), L"\u7A97\u53E3", 0, FALSE, FALSE, FALSE);
@@ -1215,8 +1432,10 @@ static void show_dock_context_menu(int dock_index, POINT fallback_screen)
                 add_menu_item(entries, &count, ARRAYSIZE(entries), quit_lbl, k_cmd_quit_app, TRUE, FALSE, FALSE);
             }
         }
-        add_menu_sep(entries, &count, ARRAYSIZE(entries));
-        add_menu_item(entries, &count, ARRAYSIZE(entries), L"Dock \x8BBE\x7F6E\x2026", k_cmd_dock_settings, TRUE, FALSE, FALSE);
+        if (!item->is_file_zone) {
+            add_menu_sep(entries, &count, ARRAYSIZE(entries));
+            add_menu_item(entries, &count, ARRAYSIZE(entries), L"Dock \x8BBE\x7F6E\x2026", k_cmd_dock_settings, TRUE, FALSE, FALSE);
+        }
     } else {
         add_menu_item(entries, &count, ARRAYSIZE(entries), L"Dock \x8BBE\x7F6E\x2026", k_cmd_dock_settings, TRUE, FALSE, FALSE);
         add_menu_sep(entries, &count, ARRAYSIZE(entries));
@@ -1228,7 +1447,8 @@ static void show_dock_context_menu(int dock_index, POINT fallback_screen)
     const AsDockConfig *dock_cfg = &as_config_store_get()->dock;
     if (dock_cfg->jump_lists && dock_index >= 0 && dock_index < g_item_count) {
         const AsDockItem *item = &g_items[dock_index];
-        if (!item->is_internal && !item->is_trash && (item->is_pinned || item->window_count > 0)) {
+        if (!item->is_internal && !item->is_trash && !item->is_file_zone &&
+            (item->is_pinned || item->window_count > 0)) {
             AsAppIdentity identity = {0};
             if (!item->window || !as_apps_identity_for_window(item->window, &identity)) {
                 as_apps_dock_item_identity(item, &identity);
@@ -2548,6 +2768,14 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             arm_autohide_if_needed();
             return 0;
         }
+        if (window == g_dock && wparam == k_timer_drop_open_with) {
+            KillTimer(g_dock, k_timer_drop_open_with);
+            if (g_drop_open_with >= 0 && as_dock_view_is_external_drag()) {
+                g_drop_open_with_armed = TRUE;
+                as_dock_view_set_open_with_hint(g_drop_open_with);
+            }
+            return 0;
+        }
         if (window == g_dock && wparam == k_timer_jump_notice) {
             KillTimer(g_dock, k_timer_jump_notice);
             as_tray_drag_pill_hide();
@@ -3272,6 +3500,117 @@ static int run_m4_dock_selftest(HINSTANCE instance)
     return 0;
 }
 
+static int find_pin_by_target(const wchar_t *target)
+{
+    const AsConfig *cfg = as_config_store_get();
+    for (int i = 0; i < cfg->dock.pinned_count; i++) {
+        if (!_wcsicmp(cfg->dock.pinned[i].target, target)) return i;
+    }
+    return -1;
+}
+
+/* One OLE drag through the registered IDropTarget; returns the effect Drop reported */
+static DWORD selftest_drag_drop(IDropTarget *target, IDataObject *data, POINTL pt, DWORD allowed, BOOL *saw_drag)
+{
+    DWORD effect = allowed;
+    target->lpVtbl->DragEnter(target, data, MK_LBUTTON, pt, &effect);
+    *saw_drag = as_dock_view_is_external_drag() && !as_dock_view_is_hidden();
+    effect = allowed;
+    target->lpVtbl->DragOver(target, MK_LBUTTON, pt, &effect);
+    effect = allowed;
+    target->lpVtbl->Drop(target, data, 0, pt, &effect);
+    return effect;
+}
+
+/* A1 SelfTest: pin anything through the real drop target (read-only config, temp files only) */
+static int run_a1_dock_drop_selftest(void)
+{
+    if (as_config_store_get()->dock.pinned_count + 2 > AS_MAX_PINNED_APPS) return 0;
+    wchar_t tmp[MAX_PATH], dir[AS_PATH_CAP], txt[AS_PATH_CAP];
+    if (!GetTempPathW(ARRAYSIZE(tmp), tmp)) return 130;
+    swprintf(dir, ARRAYSIZE(dir), L"%lsaquashell-a1-selftest-%lu", tmp, GetCurrentProcessId());
+    swprintf(txt, ARRAYSIZE(txt), L"%ls\\notes.txt", dir);
+    CreateDirectoryW(dir, NULL);
+    HANDLE fh = CreateFileW(txt, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (fh == INVALID_HANDLE_VALUE) return 131;
+    DWORD wrote = 0;
+    WriteFile(fh, "a1", 2, &wrote, NULL);
+    CloseHandle(fh);
+
+    int rc = 0;
+    if (!as_dock_drop_register(g_dock, on_dock_files_dropped, on_dock_drag_over, NULL)) rc = 132;
+    IDropTarget *target = (IDropTarget *)as_dock_drop_registered_target();
+    if (!rc && !target) rc = 133;
+
+    /* The first drag starts at the auto-hide hot strip and must reveal the Dock */
+    RECT client = {0};
+    GetClientRect(g_dock, &client);
+    POINT hot = { (client.right - client.left) / 2, client.bottom - 1 };
+    ClientToScreen(g_dock, &hot);
+    as_dock_view_set_hidden(TRUE);
+    as_dock_view_step(1.0);
+
+    int before = as_config_store_get()->dock.pinned_count;
+    const wchar_t *files[1] = { txt };
+    for (int round = 0; round < 2 && !rc; round++) {
+        IDataObject *data = (IDataObject *)as_dock_drop_make_test_object(0, files, 1, NULL);
+        if (!data) {
+            rc = 134;
+            break;
+        }
+        BOOL saw_drag = FALSE;
+        DWORD effect = selftest_drag_drop(target, data, (POINTL){ hot.x, hot.y },
+            DROPEFFECT_COPY | DROPEFFECT_MOVE, &saw_drag);
+        data->lpVtbl->Release(data);
+        if (effect != DROPEFFECT_COPY) rc = 135;
+        else if (!saw_drag) rc = 136;
+        else if (as_dock_view_is_external_drag()) rc = 137;
+        else if (as_config_store_get()->dock.pinned_count != before + 1) rc = 138 + round;
+    }
+    int doc = rc ? -1 : find_pin_by_target(txt);
+    if (!rc && (doc < 0 || !as_pin_is_files_zone(&as_config_store_get()->dock.pinned[doc]))) rc = 140;
+    if (!rc) {
+        BOOL found = FALSE;
+        for (int i = 0; i < g_item_count; i++) {
+            if (g_items[i].is_file_zone && g_items[i].target && !_wcsicmp(g_items[i].target, txt)) {
+                found = g_items[i].separator_before || (i > 0 && g_items[i - 1].is_file_zone);
+            }
+        }
+        if (!found) rc = 141;
+    }
+    if (!rc && GetFileAttributesW(txt) == INVALID_FILE_ATTRIBUTES) rc = 142;
+
+    const wchar_t *url = L"https://www.example.com/aquashell-a1-selftest";
+    if (!rc) {
+        IDataObject *data = (IDataObject *)as_dock_drop_make_test_object(2, &url, 1, L"A1 Selftest");
+        BOOL saw_drag = FALSE;
+        DWORD effect = data ? selftest_drag_drop(target, data, (POINTL){ hot.x, hot.y },
+            DROPEFFECT_LINK | DROPEFFECT_COPY | DROPEFFECT_MOVE, &saw_drag) : DROPEFFECT_NONE;
+        if (data) data->lpVtbl->Release(data);
+        int at = find_pin_by_target(url);
+        if (effect != DROPEFFECT_LINK) rc = 143;
+        else if (at < 0 || !as_pin_is_files_zone(&as_config_store_get()->dock.pinned[at]) ||
+            wcscmp(as_config_store_get()->dock.pinned[at].name, L"A1 Selftest") != 0) rc = 144;
+    }
+
+    for (int pass = 0; pass < 2; pass++) {
+        int idx = find_pin_by_target(pass == 0 ? txt : url);
+        if (idx >= 0) {
+            wchar_t id[260];
+            lstrcpynW(id, as_config_store_get()->dock.pinned[idx].id, ARRAYSIZE(id));
+            unpin_by_id(id);
+        }
+    }
+    as_dock_drop_revoke(g_dock);
+    as_dock_view_set_hidden(FALSE);
+    as_dock_view_step(1.0);
+    DeleteFileW(txt);
+    RemoveDirectoryW(dir);
+    if (rc) as_log_warn("SelfTest A1 dock drop failed rc=%d", rc);
+    else as_log_info("SelfTest A1 dock drop: document, duplicate and URL pinned via IDropTarget; source kept");
+    return rc;
+}
+
 /* Milestone 9 SelfTest: Per-bar fullscreen, mixed DPI, unplug fallback, virtual desktop safety & compositor clock pacing */
 static int run_m9_multiscreen_fs_vdesk_selftest(void)
 {
@@ -3408,6 +3747,7 @@ static int run_selftest_assertions(HINSTANCE instance)
     if (m3_rc != 0) return m3_rc;
 
     int m4_rc = run_m4_dock_selftest(instance);
+    if (m4_rc == 0) m4_rc = run_a1_dock_drop_selftest();
     wchar_t startup_test_dir[AS_PATH_CAP];
     if (as_paths_has_data_override() && (!as_paths_local_dir(startup_test_dir, ARRAYSIZE(startup_test_dir), TRUE) ||
             !as_login_item_selftest(startup_test_dir) || !as_jump_list_selftest(startup_test_dir))) return 117;

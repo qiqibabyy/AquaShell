@@ -201,6 +201,11 @@ void as_config_normalize(AsConfig *cfg)
         if (!cfg->dock.pinned[i].kind[0]) {
             lstrcpynW(cfg->dock.pinned[i].kind, L"exe", ARRAYSIZE(cfg->dock.pinned[i].kind));
         }
+        if (_wcsicmp(cfg->dock.pinned[i].zone, L"files") == 0) {
+            lstrcpynW(cfg->dock.pinned[i].zone, L"files", ARRAYSIZE(cfg->dock.pinned[i].zone));
+        } else {
+            lstrcpynW(cfg->dock.pinned[i].zone, L"apps", ARRAYSIZE(cfg->dock.pinned[i].zone));
+        }
         if (valid_pins != i) {
             cfg->dock.pinned[valid_pins] = cfg->dock.pinned[i];
         }
@@ -687,6 +692,7 @@ static BOOL parse_pinned_app_field(const char *key, JsonReader *r, void *ctx)
     if (ascii_icmp(key, "workingDirectory") == 0) return jr_parse_string_or_null_wide(r, p->working_directory, ARRAYSIZE(p->working_directory));
     if (ascii_icmp(key, "appUserModelId") == 0) return jr_parse_string_or_null_wide(r, p->app_user_model_id, ARRAYSIZE(p->app_user_model_id));
     if (ascii_icmp(key, "iconCacheKey") == 0) return jr_parse_string_or_null_wide(r, p->icon_cache_key, ARRAYSIZE(p->icon_cache_key));
+    if (ascii_icmp(key, "zone") == 0) return jr_parse_string_or_null_wide(r, p->zone, ARRAYSIZE(p->zone));
     if (ascii_icmp(key, "showInLaunchpad") == 0) return jr_parse_bool(r, &p->show_in_launchpad);
     return jr_skip_value(r);
 }
@@ -1281,6 +1287,7 @@ size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t o
         jw_cstr(&w, "        \"workingDirectory\": "); jw_escaped_wide(&w, p->working_directory); jw_cstr(&w, ",\r\n");
         jw_cstr(&w, "        \"appUserModelId\": "); jw_escaped_wide(&w, p->app_user_model_id); jw_cstr(&w, ",\r\n");
         jw_cstr(&w, "        \"iconCacheKey\": "); jw_escaped_wide(&w, p->icon_cache_key); jw_cstr(&w, ",\r\n");
+        jw_cstr(&w, "        \"zone\": "); jw_escaped_wide(&w, p->zone[0] ? p->zone : L"apps"); jw_cstr(&w, ",\r\n");
         jw_fmt(&w, "        \"showInLaunchpad\": %s\r\n", p->show_in_launchpad ? "true" : "false");
         jw_cstr(&w, "      }");
     }

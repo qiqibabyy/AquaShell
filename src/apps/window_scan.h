@@ -37,6 +37,7 @@ typedef struct {
     BOOL is_broken;
     BOOL is_trash;
     BOOL trash_full;
+    BOOL is_file_zone;     /* pinned document, folder or web address (right-hand Dock zone) */
     BOOL separator_before;
     int badge_count;       /* > 0: number to show; 0: none */
     BOOL badge_dot;        /* attention without a number */

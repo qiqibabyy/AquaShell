@@ -10,7 +10,7 @@
 
 enum {
     k_max_items = AS_MAX_DOCK_ITEMS,
-    k_max_separators = 2,
+    k_max_separators = 3,
     k_max_leaving = 6,
     k_max_fx = 16,
     k_spacing = 8,
@@ -31,7 +31,8 @@ typedef enum {
     FX_BOUNCING,
     FX_BADGE_BOUNCING,
     FX_BOUNCE_LANDING,
-    FX_SHAKING
+    FX_SHAKING,
+    FX_BOUNCE_ONCE
 } ItemFxKind;
 
 typedef struct {
@@ -64,12 +65,20 @@ static DockBadge g_badges[k_max_items];
 static AsVisual *g_leaving_visuals[k_max_leaving];
 static LeavingGhost g_leaving[k_max_leaving];
 static AsVisual *g_tooltip_visual;
-static AsVisual *g_pin_drop_visual;
-static int g_pin_drop_hint = -1;
-static int g_pin_drop_height;
 static BOOL g_pin_limit_notice;
 static RECT g_pin_tray_rect;
 static int g_fixed_zone_right;
+static int g_files_zone_left;
+
+/* Make-way gap while something is dragged over the Dock, per visual slot */
+static float g_gap_amt[k_max_items + 1];
+static float g_gap_target[k_max_items + 1];
+static BOOL g_gap_after_sep[k_max_items + 1];
+static BOOL g_external_drag;
+static int g_open_with_hint = -1;
+static AsVisual *g_open_with_visual;
+static int g_open_with_size;
+static wchar_t g_drop_notice[64];
 static AsBitmap *g_bitmaps[k_max_items];
 static wchar_t g_bitmap_keys[k_max_items][AS_PATH_CAP];
 static wchar_t g_item_keys[k_max_items][AS_PATH_CAP];
@@ -168,6 +177,11 @@ static const wchar_t *effective_item_key(const AsDockItem *it)
     return it->label ? it->label : L"";
 }
 
+static BOOL in_zone(const AsDockItem *it, BOOL files_zone)
+{
+    return it->is_pinned && !it->is_trash && (it->is_file_zone ? TRUE : FALSE) == (files_zone ? TRUE : FALSE);
+}
+
 static ItemFx *find_fx(const wchar_t *key)
 {
     if (!key || !key[0]) return NULL;
@@ -247,6 +261,12 @@ static double width_at_slot(int slot, BOOL base)
     return (double)px(g_icon_size) * (base ? 1.0 : (double)g_scale[idx]) + (double)px(k_spacing);
 }
 
+static double gap_px(int slot)
+{
+    if (slot < 0 || slot > g_item_count) return 0.0;
+    return (double)g_gap_amt[slot] * ((double)px(g_icon_size) + (double)px(k_spacing));
+}
+
 static double total_width(BOOL base)
 {
     double width = 2.0 * (double)px(k_inset);
@@ -254,6 +274,9 @@ static double total_width(BOOL base)
         int idx = g_order[slot];
         if (g_items[idx].separator_before) width += (double)px(k_trash_gap);
         width += width_at_slot(slot, base);
+    }
+    if (!base) {
+        for (int slot = 0; slot <= g_item_count; slot++) width += gap_px(slot);
     }
     return width;
 }
@@ -264,6 +287,7 @@ static double map_base_pointer(void)
     double rendered = logical;
     for (int slot = 0; slot < g_item_count; ++slot) {
         int idx = g_order[slot];
+        rendered += gap_px(slot);
         if (g_items[idx].separator_before) {
             logical += (double)px(k_trash_gap);
             rendered += (double)px(k_trash_gap);
@@ -395,6 +419,12 @@ static void sync_input_region(const RECT *tray_rc, int hide_shift_px)
             rgn_or_rect(rgn, rc, 2);
         }
         if (g_tooltip_on) rgn_or_rect(rgn, g_tooltip_rc, 2);
+        if (g_external_drag && tray_rc) {
+            RECT drag_rc = *tray_rc;
+            InflateRect(&drag_rc, px(48), px(24));
+            drag_rc.bottom = g_dimensions.cy;
+            rgn_or_rect(rgn, drag_rc, 0);
+        }
     }
 
     offset_region_to_window(hwnd, rgn);
@@ -530,6 +560,9 @@ static void commit_visual_layout(void)
     double x = left + (double)px(k_inset);
     g_pin_tray_rect = (RECT){ tray_left, tray_top, tray_left + tray_w, bottom };
     g_fixed_zone_right = (int)round(x);
+    g_files_zone_left = tray_left + tray_w;
+    BOOL files_left_set = FALSE;
+    BOOL apps_done = FALSE;
     int sep_used = 0;
 
     const wchar_t *tooltip_text = NULL;
@@ -547,6 +580,17 @@ static void commit_visual_layout(void)
         int idx = g_order[slot];
         const AsDockItem *it = &g_items[idx];
 
+        if (!files_left_set && (it->is_file_zone || it->is_trash)) {
+            g_files_zone_left = (int)round(x);
+            files_left_set = TRUE;
+        }
+        BOOL gap_after_sep = it->separator_before && g_gap_after_sep[slot];
+        if (!gap_after_sep) x += gap_px(slot);
+        if (!apps_done && !in_zone(it, FALSE)) {
+            apps_done = TRUE;
+            g_fixed_zone_right = (int)round(x);
+        }
+
         if (it->separator_before && sep_used < k_max_separators) {
             int sep_h = px(g_icon_size - 8);
             if (sep_h < 12) sep_h = 12;
@@ -559,6 +603,7 @@ static void commit_visual_layout(void)
         } else if (it->separator_before) {
             x += (double)px(k_trash_gap);
         }
+        if (gap_after_sep) x += gap_px(slot);
 
         double cell = width_at_slot(slot, FALSE);
         float size_f = (float)px(g_icon_size) * g_scale[idx];
@@ -637,8 +682,9 @@ static void commit_visual_layout(void)
         }
 
         x += cell;
-        if (it->is_pinned) g_fixed_zone_right = (int)round(x);
+        if (!apps_done) g_fixed_zone_right = (int)round(x);
     }
+    if (!apps_done) g_fixed_zone_right = (int)round(x + gap_px(g_item_count));
 
     for (int s = sep_used; s < k_max_separators; s++) {
         as_visual_set_visible(g_sep_visuals[s], FALSE);
@@ -658,27 +704,31 @@ static void commit_visual_layout(void)
         }
     }
 
-    if (g_pin_drop_hint >= 0 && g_hide_t < 0.05f) {
-        if (!g_pin_drop_visual) g_pin_drop_visual = as_visual_create(g_win);
-        if (g_pin_drop_visual) {
-            int h = px(g_icon_size);
-            if (g_pin_drop_height != h &&
-                as_visual_render_solid_bar(g_pin_drop_visual, px(3), h,
-                    as_rgba(10, 132, 255, 255), as_rgba(0, 0, 0, 0))) {
-                g_pin_drop_height = h;
+    if (g_open_with_hint >= 0 && g_open_with_hint < g_item_count && g_hide_t < 0.05f) {
+        if (!g_open_with_visual) g_open_with_visual = as_visual_create(g_win);
+        RECT irc = g_item_icon_rc[g_open_with_hint];
+        int ring = (int)(irc.right - irc.left) + px(8);
+        if (g_open_with_visual && ring > 0) {
+            if (g_open_with_size != ring &&
+                as_visual_render_round_rect_in_canvas(g_open_with_visual, ring + 4, ring + 4, 2.0f, 2.0f,
+                    (float)ring, (float)ring, (float)ring * 0.24f,
+                    as_rgba(10, 132, 255, 46), as_rgba(10, 132, 255, 230), (float)px(2))) {
+                g_open_with_size = ring;
             }
-            int marker_x = g_fixed_zone_right;
-            if (g_pin_drop_hint < g_item_count && g_items[g_order[g_pin_drop_hint]].is_pinned) {
-                marker_x = g_item_icon_rc[g_order[g_pin_drop_hint]].left - px(4);
-            }
-            as_visual_set_transform(g_pin_drop_visual, (float)marker_x, (float)(icon_floor - h), 1, 1);
-            as_visual_set_visible(g_pin_drop_visual, TRUE);
+            as_visual_set_transform(g_open_with_visual,
+                (float)(irc.left - px(4) - 2), (float)(irc.top - px(4) - 2), 1.0f, 1.0f);
+            as_visual_set_visible(g_open_with_visual, TRUE);
         }
-    } else {
-        as_visual_set_visible(g_pin_drop_visual, FALSE);
+    } else if (g_open_with_visual) {
+        as_visual_set_visible(g_open_with_visual, FALSE);
+    }
+    if (g_drop_notice[0] && g_hide_t < 0.5f) {
+        tooltip_text = g_drop_notice;
+        tooltip_cx = g_dimensions.cx / 2;
+        tooltip_top = icon_floor - px(g_icon_size);
     }
     if (g_pin_limit_notice && g_hide_t < 0.5f) {
-        tooltip_text = L"Dock \u6700\u591A\u56FA\u5B9A 48 \u9879";
+        tooltip_text = L"Dock \u5DF2\u6EE1\uFF0848 \u4E2A\uFF09";
         tooltip_cx = g_dimensions.cx / 2;
         tooltip_top = icon_floor - px(g_icon_size);
     }
@@ -784,6 +834,9 @@ static BOOL check_any_animation_active(void)
     }
     float target_hide = g_hidden_target ? 1.0f : 0.0f;
     if (fabsf(g_hide_linear - target_hide) > 0.002f) return TRUE;
+    for (int s = 0; s <= g_item_count; s++) {
+        if (fabsf(g_gap_amt[s] - g_gap_target[s]) > 0.002f) return TRUE;
+    }
     for (int i = 0; i < g_item_count; i++) {
         if (fabsf(g_scale[i] - g_target[i]) > 0.002f) return TRUE;
         if (g_fade_alpha[i] < 0.998f) return TRUE;
@@ -813,6 +866,10 @@ void as_dock_view_set_items(const AsDockItem *dock_items, int count)
     }
 
     g_items = dock_items;
+    if (count != g_item_count) {
+        for (int s = 0; s <= k_max_items; s++) g_gap_amt[s] = g_gap_target[s] = 0.0f;
+        g_open_with_hint = -1;
+    }
     g_item_count = count;
     g_hovered = -1;
     g_press_item = -1;
@@ -964,6 +1021,7 @@ BOOL as_dock_view_nchit(int client_x, int client_y)
 {
     if (!g_win) return FALSE;
     if (g_dragging) return TRUE;
+    if (g_external_drag && as_dock_view_external_drag_hit((POINT){ client_x, client_y })) return TRUE;
 
     /* When auto-hidden, only a 3 logical px hot strip along the bottom edge accepts pointer entry */
     if (g_hide_t > 0.5f) {
@@ -977,46 +1035,191 @@ BOOL as_dock_view_nchit(int client_x, int client_y)
     return as_window_hit_test(g_win, (POINT){ client_x, client_y }, NULL) >= 0;
 }
 
-int as_dock_view_pin_index_at(int client_x)
+/* First visual slot of a zone and its pinned item count; an empty files zone sits before the trash */
+static void zone_range(BOOL files_zone, int *out_first, int *out_count)
+{
+    int first = -1;
+    int count = 0;
+    for (int slot = 0; slot < g_item_count; slot++) {
+        if (!in_zone(&g_items[g_order[slot]], files_zone)) continue;
+        if (first < 0) first = slot;
+        count++;
+    }
+    if (first < 0) {
+        first = 0;
+        if (files_zone) {
+            first = g_item_count;
+            for (int slot = 0; slot < g_item_count; slot++) {
+                if (g_items[g_order[slot]].is_trash) {
+                    first = slot;
+                    break;
+                }
+            }
+        }
+    }
+    *out_first = first;
+    *out_count = count;
+}
+
+static int zone_index_at_base(int client_x, BOOL files_zone)
 {
     double bw = total_width(TRUE);
     double x = ((double)g_dimensions.cx - bw) * 0.5 + (double)px(k_inset);
-    int pin_idx = 0;
+    int zone_idx = 0;
 
     for (int slot = 0; slot < g_item_count; slot++) {
         int idx = g_order[slot];
-        if (!g_items[idx].is_pinned) break;
         if (g_items[idx].separator_before) x += (double)px(k_trash_gap);
         double cell = width_at_slot(slot, TRUE);
-        if (g_dragging && idx == g_drag_item) {
-            x += cell;
-            continue;
+        if (in_zone(&g_items[idx], files_zone) && !(g_dragging && idx == g_drag_item) &&
+            x + cell * 0.5 < (double)client_x) {
+            zone_idx++;
         }
-        double center = x + cell * 0.5;
-        if (center < (double)client_x) pin_idx++;
         x += cell;
     }
-    return pin_idx;
+    return zone_idx;
+}
+
+static int rendered_zone_index(int client_x, BOOL files_zone)
+{
+    int index = 0;
+    for (int slot = 0; slot < g_item_count; slot++) {
+        int idx = g_order[slot];
+        if (!in_zone(&g_items[idx], files_zone) || (g_dragging && idx == g_drag_item)) continue;
+        const RECT *icon = &g_item_icon_rc[idx];
+        if (client_x < (icon->left + icon->right) / 2) break;
+        index++;
+    }
+    return index;
+}
+
+int as_dock_view_pin_index_at(int client_x)
+{
+    return zone_index_at_base(client_x, FALSE);
 }
 
 int as_dock_view_pin_drop_index(POINT pt, BOOL fixed_only)
 {
     if (!g_win || g_hide_t > 0.5f || !PtInRect(&g_pin_tray_rect, pt) ||
         (fixed_only && pt.x > g_fixed_zone_right)) return -1;
-    int index = 0;
-    while (index < g_item_count && g_items[g_order[index]].is_pinned) {
-        const RECT *icon = &g_item_icon_rc[g_order[index]];
-        if (pt.x < (icon->left + icon->right) / 2) break;
-        index++;
+    return rendered_zone_index(pt.x, FALSE);
+}
+
+int as_dock_view_zone_drop_index(POINT pt, BOOL files_zone, BOOL *out_outside)
+{
+    if (out_outside) *out_outside = FALSE;
+    if (!g_win || g_item_count <= 0) return -1;
+    if (out_outside) *out_outside = files_zone ? pt.x < g_files_zone_left : pt.x > g_fixed_zone_right;
+    return rendered_zone_index(pt.x, files_zone);
+}
+
+static void apply_gap_targets(void)
+{
+    if (!g_animate) {
+        for (int s = 0; s <= k_max_items; s++) g_gap_amt[s] = g_gap_target[s];
+        g_animating = check_any_animation_active();
+        commit_visual_layout();
+    } else {
+        g_animating = TRUE;
     }
-    return index;
+}
+
+void as_dock_view_set_drop_gap(BOOL files_zone, int zone_index)
+{
+    int slot = -1;
+    if (zone_index >= 0) {
+        int first = 0, count = 0;
+        zone_range(files_zone, &first, &count);
+        slot = first + (zone_index > count ? count : zone_index);
+    }
+    BOOL changed = slot >= 0 && g_gap_after_sep[slot] != (files_zone ? TRUE : FALSE);
+    for (int s = 0; s <= k_max_items; s++) {
+        float t = s == slot ? 1.0f : 0.0f;
+        if (g_gap_target[s] != t) changed = TRUE;
+        g_gap_target[s] = t;
+    }
+    if (slot >= 0) g_gap_after_sep[slot] = files_zone ? TRUE : FALSE;
+    if (changed) apply_gap_targets();
 }
 
 void as_dock_view_set_pin_drop_hint(int index)
 {
-    if (g_pin_drop_hint == index) return;
-    g_pin_drop_hint = index;
+    as_dock_view_set_drop_gap(FALSE, index);
+}
+
+void as_dock_view_set_open_with_hint(int index)
+{
+    if (index >= g_item_count) index = -1;
+    if (g_open_with_hint == index) return;
+    g_open_with_hint = index;
     commit_visual_layout();
+}
+
+int as_dock_view_open_with_target(POINT pt)
+{
+    if (!g_win || g_hide_t > 0.5f) return -1;
+    for (int i = 0; i < g_item_count; i++) {
+        const AsDockItem *it = &g_items[i];
+        if (it->is_internal || it->is_trash || it->is_file_zone || it->is_broken) continue;
+        RECT rc = g_item_icon_rc[i];
+        int w = rc.right - rc.left;
+        int h = rc.bottom - rc.top;
+        if (w <= 0 || h <= 0) continue;
+        RECT inner = { rc.left + w / 5, rc.top + h / 5, rc.right - w / 5, rc.bottom - h / 5 };
+        if (PtInRect(&inner, pt)) return i;
+    }
+    return -1;
+}
+
+void as_dock_view_set_drop_notice(const wchar_t *text)
+{
+    const wchar_t *next = text ? text : L"";
+    if (wcscmp(g_drop_notice, next) == 0) return;
+    lstrcpynW(g_drop_notice, next, ARRAYSIZE(g_drop_notice));
+    commit_visual_layout();
+}
+
+BOOL as_dock_view_external_drag_hit(POINT pt)
+{
+    if (!g_win) return FALSE;
+    int hot_h = px(3);
+    if (hot_h < 3) hot_h = 3;
+    double bw = total_width(TRUE) + (double)px(48);
+    double bleft = ((double)g_dimensions.cx - bw) * 0.5;
+    if (pt.y >= g_dimensions.cy - hot_h && pt.y <= g_dimensions.cy &&
+        (double)pt.x >= bleft && (double)pt.x <= bleft + bw) return TRUE;
+    if (g_hide_t > 0.5f) return FALSE;
+    RECT rc = g_pin_tray_rect;
+    InflateRect(&rc, px(48), px(24));
+    rc.bottom = g_dimensions.cy;
+    return PtInRect(&rc, pt);
+}
+
+void as_dock_view_set_external_drag(BOOL active)
+{
+    BOOL next = active ? TRUE : FALSE;
+    if (g_external_drag == next) return;
+    g_external_drag = next;
+    if (next) {
+        as_dock_view_reveal();
+    } else {
+        for (int s = 0; s <= k_max_items; s++) g_gap_target[s] = 0.0f;
+        g_open_with_hint = -1;
+        g_drop_notice[0] = 0;
+        g_hovering = FALSE;
+        g_hovered = -1;
+        for (int i = 0; i < g_item_count; i++) g_target[i] = 1.0f;
+        if (!g_animate) {
+            for (int i = 0; i < g_item_count; i++) g_scale[i] = 1.0f;
+        }
+        apply_gap_targets();
+    }
+    commit_visual_layout();
+}
+
+BOOL as_dock_view_is_external_drag(void)
+{
+    return g_external_drag;
 }
 
 void as_dock_view_set_pin_limit_notice(BOOL show)
@@ -1081,16 +1284,18 @@ void as_dock_view_move(HWND window, int x, int y)
         g_drag_removing = (y < tray_top - px(k_remove_distance_dp));
 
         if (!g_drag_removing) {
-            /* Live reorder within pinned prefix of g_order */
+            /* Live reorder stays inside the dragged item's own zone */
+            BOOL files_zone = g_items[g_drag_item].is_file_zone;
             int current_slot = -1;
-            int pinned_count = 0;
             for (int slot = 0; slot < g_item_count; slot++) {
-                if (g_items[g_order[slot]].is_pinned) pinned_count++;
                 if (g_order[slot] == g_drag_item) current_slot = slot;
             }
-            int target_slot = as_dock_view_pin_index_at(x);
-            if (target_slot >= pinned_count) target_slot = pinned_count - 1;
-            if (target_slot < 0) target_slot = 0;
+            int zone_first = 0, zone_count = 0;
+            zone_range(files_zone, &zone_first, &zone_count);
+            int rel = zone_index_at_base(x, files_zone);
+            if (rel >= zone_count) rel = zone_count - 1;
+            if (rel < 0) rel = 0;
+            int target_slot = zone_first + rel;
 
             if (current_slot >= 0 && target_slot != current_slot) {
                 int moving_idx = g_order[current_slot];
@@ -1177,8 +1382,9 @@ void as_dock_view_lbutton_up(HWND window, int x, int y, AsDockMouseResult *out_r
         g_dragging = FALSE;
         g_drag_removing = FALSE;
         g_drag_item = -1;
-        g_pin_drop_hint = -1;
         g_press_item = -1;
+        for (int s = 0; s <= k_max_items; s++) g_gap_target[s] = 0.0f;
+        apply_gap_targets();
         if (window && GetCapture() == window) ReleaseCapture();
 
         if (out_result && dragged >= 0 && dragged < g_item_count) {
@@ -1234,7 +1440,8 @@ void as_dock_view_cancel_drag(HWND window)
         return;
     }
     g_dragging = FALSE;
-    g_pin_drop_hint = -1;
+    for (int s = 0; s <= k_max_items; s++) g_gap_target[s] = 0.0f;
+    apply_gap_targets();
     g_drag_removing = FALSE;
     g_drag_item = -1;
     g_press_item = -1;
@@ -1312,6 +1519,20 @@ void as_dock_view_stop_bounce(const wchar_t *key)
     fx->land_start_y = fx->offset_y;
     fx->land_duration = rem;
     fx->land_elapsed = 0.0f;
+    g_animating = TRUE;
+}
+
+void as_dock_view_bounce_once(const wchar_t *key)
+{
+    if (!key || !key[0] || !g_animate) return;
+    ItemFx *fx = find_fx(key);
+    if (fx && fx->kind != FX_BADGE_BOUNCING) return;
+    fx = find_or_add_fx(key);
+    if (!fx) return;
+    fx->kind = FX_BOUNCE_ONCE;
+    fx->elapsed = 0.0f;
+    fx->offset_x = 0.0f;
+    fx->offset_y = 0.0f;
     g_animating = TRUE;
 }
 
@@ -1401,8 +1622,8 @@ BOOL as_dock_view_is_hidden(void)
 
 BOOL as_dock_view_can_autohide(void)
 {
-    return g_auto_hide && !g_hovering && !g_dragging && !g_menu_open && !g_pin_limit_notice &&
-        !as_dock_view_is_bouncing();
+    return g_auto_hide && !g_hovering && !g_dragging && !g_external_drag && !g_menu_open &&
+        !g_pin_limit_notice && !as_dock_view_is_bouncing();
 }
 
 BOOL as_dock_view_item_menu_anchor(HWND window, int item_index, POINT *out_screen_pt)
@@ -1427,8 +1648,12 @@ static void step_fx(float dt, BOOL *inout_moving)
     int i = 0;
     while (i < g_fx_count) {
         ItemFx *fx = &g_fx[i];
-        if (fx->kind == FX_BOUNCING || fx->kind == FX_BADGE_BOUNCING) {
+        if (fx->kind == FX_BOUNCING || fx->kind == FX_BADGE_BOUNCING || fx->kind == FX_BOUNCE_ONCE) {
             fx->elapsed += dt;
+            if (fx->kind == FX_BOUNCE_ONCE && (!g_animate || fx->elapsed >= 0.50f)) {
+                remove_fx_at(i);
+                continue;
+            }
             if (fx->kind == FX_BADGE_BOUNCING && (!g_animate || !g_show_badges ||
                     g_hidden_target || g_badge_bounce == AS_BADGE_BOUNCE_OFF ||
                     fx->elapsed >= (g_badge_bounce == AS_BADGE_BOUNCE_ONCE ? 0.50f : 10.0f))) {
@@ -1504,6 +1729,11 @@ BOOL as_dock_view_step(double dt_sec)
     float tau = (g_hovered >= 0) ? 0.026f : 0.030f;
     for (int i = 0; i < g_item_count; i++) {
         g_scale[i] = as_anim_exp_follow(g_scale[i], g_target[i], dt, tau, g_animate, &moving);
+    }
+
+    /* 1b. Make-way gap for drops (about 160 ms to settle) */
+    for (int s = 0; s <= g_item_count; s++) {
+        g_gap_amt[s] = as_anim_exp_follow(g_gap_amt[s], g_gap_target[s], dt, 0.035f, g_animate, &moving);
     }
 
     /* 2. Fade-in for newly appearing unpinned items (150 ms) */
@@ -1779,9 +2009,12 @@ void as_dock_view_shutdown(void)
     }
     g_tray_visual = NULL;
     g_tooltip_visual = NULL;
-    g_pin_drop_visual = NULL;
-    g_pin_drop_height = 0;
-    g_pin_drop_hint = -1;
+    g_open_with_visual = NULL;
+    g_open_with_size = 0;
+    g_open_with_hint = -1;
+    g_external_drag = FALSE;
+    g_drop_notice[0] = 0;
+    for (int s = 0; s <= k_max_items; s++) g_gap_amt[s] = g_gap_target[s] = 0.0f;
     g_pin_limit_notice = FALSE;
     for (int s = 0; s < k_max_separators; s++) g_sep_visuals[s] = NULL;
     for (int l = 0; l < k_max_leaving; l++) {

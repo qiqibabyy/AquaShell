@@ -1,5 +1,6 @@
 #include "window_scan.h"
 #include "app_catalog.h"
+#include "pin_resolve.h"
 #include "shortcut_reader.h"
 #include "../core/config.h"
 #include "../core/log.h"
@@ -689,7 +690,16 @@ BOOL as_apps_target_exists(const AsPinnedApp *pin)
     if (!t[0]) return FALSE;
     if (_wcsnicmp(t, L"shell:", 6) == 0) return TRUE;
     if (!path_is_rooted_w(t)) return TRUE;
-    return GetFileAttributesW(t) != INVALID_FILE_ATTRIBUTES;
+    if (GetFileAttributesW(t) == INVALID_FILE_ATTRIBUTES) return FALSE;
+    if (_wcsicmp(pin->kind, L"lnk") == 0) {
+        /* A shortcut whose target was deleted stays pinned but is shown as unavailable */
+        wchar_t exe[AS_PATH_CAP], aumid[160];
+        resolve_pin_match(pin, exe, ARRAYSIZE(exe), aumid, ARRAYSIZE(aumid));
+        if (!aumid[0] && exe[0] && path_is_rooted_w(exe) && !(exe[0] == L'\\' && exe[1] == L'\\')) {
+            return GetFileAttributesW(exe) != INVALID_FILE_ATTRIBUTES;
+        }
+    }
+    return TRUE;
 }
 
 const wchar_t *as_apps_pin_file_kind(const wchar_t *path)
@@ -839,7 +849,7 @@ static BOOL compute_badges(int count)
         AsDockItem *it = &g_items[i];
         int badge = 0;
         BOOL dot = FALSE;
-        if (!it->is_internal && !it->is_trash) {
+        if (!it->is_internal && !it->is_trash && !it->is_file_zone) {
             AsAppIdentity id;
             as_apps_dock_item_identity(it, &id);
             AsAttentionState st;
@@ -866,6 +876,108 @@ AsDockChange as_apps_refresh_badges(const AsDockItem **out_items, int *out_count
     return changed ? AS_DOCK_INDICATORS_CHANGED : AS_DOCK_UNCHANGED;
 }
 
+static void fill_pinned_item(const AsPinnedApp *pin, int slot, BOOL *claimed, wchar_t *key_out)
+{
+    DockItemBacking *bk = &g_backing[slot];
+    AsDockItem *it = &g_items[slot];
+    memset(bk, 0, sizeof(*bk));
+    memset(it, 0, sizeof(*it));
+
+    swprintf(key_out, AS_PATH_CAP, L"pin:%ls", pin->id);
+    lstrcpynW(bk->key, key_out, ARRAYSIZE(bk->key));
+    lstrcpynW(bk->pin_id, pin->id, ARRAYSIZE(bk->pin_id));
+    lstrcpynW(bk->pin_kind, pin->kind, ARRAYSIZE(bk->pin_kind));
+    lstrcpynW(bk->label, pin->name[0] ? pin->name : pin->id, ARRAYSIZE(bk->label));
+
+    it->key = bk->key;
+    it->pin_id = bk->pin_id;
+    it->pin_kind = bk->pin_kind;
+    it->label = bk->label;
+    it->is_pinned = TRUE;
+
+    if (_wcsicmp(pin->kind, L"internal") == 0) {
+        it->is_internal = TRUE;
+        if (_wcsicmp(pin->target, L"launchpad") == 0) {
+            bk->panel = L"internal:launchpad";
+            bk->asset = L"launchpad.png";
+        } else {
+            bk->panel = L"--native-settings";
+            bk->asset = L"settings.png";
+            /* Detect transition-period Settings window if open */
+            for (int w = 0; w < g_window_count; w++) {
+                if (!claimed[w] && wcscmp(g_windows[w].title, L"AquaShell \x8BBE\x7F6E") == 0) {
+                    claimed[w] = TRUE;
+                    if (it->window_count < AS_MAX_ITEM_WINDOWS) {
+                        it->window_other_desktop[it->window_count] = g_windows[w].other_desktop;
+                        it->windows[it->window_count++] = g_windows[w].hwnd;
+                    }
+                    if (g_windows[w].other_desktop) it->on_other_desktop = TRUE;
+                }
+            }
+        }
+        it->panel = bk->panel;
+        it->asset = bk->asset;
+        it->window = it->window_count > 0 ? it->windows[0] : NULL;
+        return;
+    }
+
+    it->is_file_zone = as_pin_is_files_zone(pin);
+    it->is_broken = !as_apps_target_exists(pin);
+    wchar_t m_exe[AS_PATH_CAP] = {0}, m_aumid[160] = {0};
+    if (!it->is_file_zone) {
+        resolve_pin_match(pin, m_exe, ARRAYSIZE(m_exe), m_aumid, ARRAYSIZE(m_aumid));
+        for (int w = 0; w < g_window_count; w++) {
+            if (!claimed[w] && pin_matches_window(m_exe, m_aumid, &g_windows[w])) {
+                claimed[w] = TRUE;
+                if (it->window_count < AS_MAX_ITEM_WINDOWS) {
+                    it->window_other_desktop[it->window_count] = g_windows[w].other_desktop;
+                    it->windows[it->window_count++] = g_windows[w].hwnd;
+                }
+                if (g_windows[w].other_desktop) it->on_other_desktop = TRUE;
+            }
+        }
+    }
+    it->window = it->window_count > 0 ? it->windows[0] : NULL;
+
+    lstrcpynW(bk->target, pin->target, ARRAYSIZE(bk->target));
+    lstrcpynW(bk->args, pin->args, ARRAYSIZE(bk->args));
+    lstrcpynW(bk->working_dir, pin->working_directory, ARRAYSIZE(bk->working_dir));
+    if (m_exe[0]) lstrcpynW(bk->exe_path, m_exe, ARRAYSIZE(bk->exe_path));
+    if (m_aumid[0]) lstrcpynW(bk->aumid, m_aumid, ARRAYSIZE(bk->aumid));
+
+    const AsAppEntry *ce = m_aumid[0] ? as_catalog_find_by_aumid(m_aumid) : NULL;
+    if (!ce && m_exe[0]) ce = as_catalog_find_by_exe(m_exe);
+    if (ce && ce->shortcut_path[0]) {
+        lstrcpynW(bk->shortcut_path, ce->shortcut_path, ARRAYSIZE(bk->shortcut_path));
+    } else if (_wcsicmp(pin->kind, L"lnk") == 0) {
+        lstrcpynW(bk->shortcut_path, pin->target, ARRAYSIZE(bk->shortcut_path));
+    }
+
+    if (pin->icon_cache_key[0] &&
+        (_wcsnicmp(pin->icon_cache_key, L"shell:", 6) == 0 ||
+         _wcsnicmp(pin->icon_cache_key, L"::", 2) == 0 ||
+         wcschr(pin->icon_cache_key, L'\\') != NULL ||
+         wcschr(pin->icon_cache_key, L'%') != NULL)) {
+        lstrcpynW(bk->cache_key, pin->icon_cache_key, ARRAYSIZE(bk->cache_key));
+    } else if (is_aumid_pin(pin) && m_aumid[0]) {
+        swprintf(bk->cache_key, ARRAYSIZE(bk->cache_key), L"shell:AppsFolder\\%ls", m_aumid);
+    } else if (m_exe[0]) {
+        lstrcpynW(bk->cache_key, m_exe, ARRAYSIZE(bk->cache_key));
+    } else {
+        lstrcpynW(bk->cache_key, pin->target, ARRAYSIZE(bk->cache_key));
+    }
+
+    if (m_exe[0]) lstrcpynW(bk->icon_file, m_exe, ARRAYSIZE(bk->icon_file));
+    it->target = bk->target;
+    it->args = bk->args[0] ? bk->args : NULL;
+    it->working_dir = bk->working_dir[0] ? bk->working_dir : NULL;
+    it->exe_path = bk->exe_path[0] ? bk->exe_path : NULL;
+    it->aumid = bk->aumid[0] ? bk->aumid : NULL;
+    it->shortcut_path = bk->shortcut_path[0] ? bk->shortcut_path : NULL;
+    it->cache_key = bk->cache_key;
+    it->icon_file = bk->icon_file[0] ? bk->icon_file : NULL;
+}
+
 AsDockChange as_apps_refresh_dock_items(const AsDockItem **out_items, int *out_count)
 {
     refresh_tracked_windows();
@@ -876,104 +988,10 @@ AsDockChange as_apps_refresh_dock_items(const AsDockItem **out_items, int *out_c
     wchar_t new_keys[AS_MAX_DOCK_ITEMS][AS_PATH_CAP];
     int next_count = 0;
 
-    /* 1. Build Pinned items from config.json */
+    /* 1. Pinned apps (left zone) from config.json */
     for (int p = 0; p < cfg->dock.pinned_count && next_count < AS_MAX_DOCK_ITEMS - 1; p++) {
-        const AsPinnedApp *pin = &cfg->dock.pinned[p];
-        DockItemBacking *bk = &g_backing[next_count];
-        AsDockItem *it = &g_items[next_count];
-        memset(bk, 0, sizeof(*bk));
-        memset(it, 0, sizeof(*it));
-
-        swprintf(new_keys[next_count], AS_PATH_CAP, L"pin:%ls", pin->id);
-        lstrcpynW(bk->key, new_keys[next_count], ARRAYSIZE(bk->key));
-        lstrcpynW(bk->pin_id, pin->id, ARRAYSIZE(bk->pin_id));
-        lstrcpynW(bk->pin_kind, pin->kind, ARRAYSIZE(bk->pin_kind));
-        lstrcpynW(bk->label, pin->name[0] ? pin->name : pin->id, ARRAYSIZE(bk->label));
-
-        it->key = bk->key;
-        it->pin_id = bk->pin_id;
-        it->pin_kind = bk->pin_kind;
-        it->label = bk->label;
-        it->is_pinned = TRUE;
-
-        if (_wcsicmp(pin->kind, L"internal") == 0) {
-            it->is_internal = TRUE;
-            if (_wcsicmp(pin->target, L"launchpad") == 0) {
-                bk->panel = L"internal:launchpad";
-                bk->asset = L"launchpad.png";
-            } else {
-                bk->panel = L"--native-settings";
-                bk->asset = L"settings.png";
-                /* Detect transition-period Settings window if open */
-                for (int w = 0; w < g_window_count; w++) {
-                    if (!claimed[w] && wcscmp(g_windows[w].title, L"AquaShell \x8BBE\x7F6E") == 0) {
-                        claimed[w] = TRUE;
-                        if (it->window_count < AS_MAX_ITEM_WINDOWS) {
-                            it->window_other_desktop[it->window_count] = g_windows[w].other_desktop;
-                            it->windows[it->window_count++] = g_windows[w].hwnd;
-                        }
-                        if (g_windows[w].other_desktop) it->on_other_desktop = TRUE;
-                    }
-                }
-            }
-            it->panel = bk->panel;
-            it->asset = bk->asset;
-            it->window = it->window_count > 0 ? it->windows[0] : NULL;
-        } else {
-            it->is_broken = !as_apps_target_exists(pin);
-            wchar_t m_exe[AS_PATH_CAP], m_aumid[160];
-            resolve_pin_match(pin, m_exe, ARRAYSIZE(m_exe), m_aumid, ARRAYSIZE(m_aumid));
-
-            for (int w = 0; w < g_window_count; w++) {
-                if (!claimed[w] && pin_matches_window(m_exe, m_aumid, &g_windows[w])) {
-                    claimed[w] = TRUE;
-                    if (it->window_count < AS_MAX_ITEM_WINDOWS) {
-                        it->window_other_desktop[it->window_count] = g_windows[w].other_desktop;
-                        it->windows[it->window_count++] = g_windows[w].hwnd;
-                    }
-                    if (g_windows[w].other_desktop) it->on_other_desktop = TRUE;
-                }
-            }
-            it->window = it->window_count > 0 ? it->windows[0] : NULL;
-
-            lstrcpynW(bk->target, pin->target, ARRAYSIZE(bk->target));
-            lstrcpynW(bk->args, pin->args, ARRAYSIZE(bk->args));
-            lstrcpynW(bk->working_dir, pin->working_directory, ARRAYSIZE(bk->working_dir));
-            if (m_exe[0]) lstrcpynW(bk->exe_path, m_exe, ARRAYSIZE(bk->exe_path));
-            if (m_aumid[0]) lstrcpynW(bk->aumid, m_aumid, ARRAYSIZE(bk->aumid));
-
-            const AsAppEntry *ce = m_aumid[0] ? as_catalog_find_by_aumid(m_aumid) : NULL;
-            if (!ce && m_exe[0]) ce = as_catalog_find_by_exe(m_exe);
-            if (ce && ce->shortcut_path[0]) {
-                lstrcpynW(bk->shortcut_path, ce->shortcut_path, ARRAYSIZE(bk->shortcut_path));
-            } else if (_wcsicmp(pin->kind, L"lnk") == 0) {
-                lstrcpynW(bk->shortcut_path, pin->target, ARRAYSIZE(bk->shortcut_path));
-            }
-
-            if (pin->icon_cache_key[0] &&
-                (_wcsnicmp(pin->icon_cache_key, L"shell:", 6) == 0 ||
-                 wcschr(pin->icon_cache_key, L'\\') != NULL ||
-                 wcschr(pin->icon_cache_key, L'%') != NULL)) {
-                lstrcpynW(bk->cache_key, pin->icon_cache_key, ARRAYSIZE(bk->cache_key));
-            } else if (is_aumid_pin(pin) && m_aumid[0]) {
-                swprintf(bk->cache_key, ARRAYSIZE(bk->cache_key), L"shell:AppsFolder\\%ls", m_aumid);
-            } else if (m_exe[0]) {
-                lstrcpynW(bk->cache_key, m_exe, ARRAYSIZE(bk->cache_key));
-            } else {
-                lstrcpynW(bk->cache_key, pin->target, ARRAYSIZE(bk->cache_key));
-            }
-
-            if (m_exe[0]) lstrcpynW(bk->icon_file, m_exe, ARRAYSIZE(bk->icon_file));
-            it->target = bk->target;
-            it->args = bk->args[0] ? bk->args : NULL;
-            it->working_dir = bk->working_dir[0] ? bk->working_dir : NULL;
-            it->exe_path = bk->exe_path[0] ? bk->exe_path : NULL;
-            it->aumid = bk->aumid[0] ? bk->aumid : NULL;
-            it->shortcut_path = bk->shortcut_path[0] ? bk->shortcut_path : NULL;
-            it->cache_key = bk->cache_key;
-            it->icon_file = bk->icon_file[0] ? bk->icon_file : NULL;
-        }
-
+        if (as_pin_is_files_zone(&cfg->dock.pinned[p])) continue;
+        fill_pinned_item(&cfg->dock.pinned[p], next_count, claimed, new_keys[next_count]);
         next_count++;
     }
 
@@ -1098,7 +1116,7 @@ AsDockChange as_apps_refresh_dock_items(const AsDockItem **out_items, int *out_c
         }
     }
 
-    int reserve_for_trash = cfg->dock.show_recycle_bin ? 1 : 0;
+    int reserve_for_trash = (cfg->dock.show_recycle_bin ? 1 : 0) + as_pins_zone_count(cfg, TRUE);
     BOOL first_unpinned = TRUE;
     for (int o = 0; o < g_running_order_count && next_count < AS_MAX_DOCK_ITEMS - reserve_for_trash; o++) {
         const RunningGroup *rg = NULL;
@@ -1145,7 +1163,18 @@ AsDockChange as_apps_refresh_dock_items(const AsDockItem **out_items, int *out_c
         next_count++;
     }
 
-    /* 3. Optional Recycle Bin */
+    /* 3. Pinned documents, folders and web addresses (right zone) */
+    BOOL any_files = FALSE;
+    int reserve_trash_slot = cfg->dock.show_recycle_bin ? 1 : 0;
+    for (int p = 0; p < cfg->dock.pinned_count && next_count < AS_MAX_DOCK_ITEMS - reserve_trash_slot; p++) {
+        if (!as_pin_is_files_zone(&cfg->dock.pinned[p])) continue;
+        fill_pinned_item(&cfg->dock.pinned[p], next_count, claimed, new_keys[next_count]);
+        g_items[next_count].separator_before = !any_files && next_count > 0;
+        any_files = TRUE;
+        next_count++;
+    }
+
+    /* 4. Optional Recycle Bin */
     BOOL trash_full = FALSE;
     if (cfg->dock.show_recycle_bin && next_count < AS_MAX_DOCK_ITEMS) {
         SHQUERYRBINFO rb = { sizeof(rb), 0, 0 };
@@ -1172,7 +1201,7 @@ AsDockChange as_apps_refresh_dock_items(const AsDockItem **out_items, int *out_c
         it->icon_index = bk->icon_index;
         it->is_trash = TRUE;
         it->trash_full = trash_full;
-        it->separator_before = (next_count > 0);
+        it->separator_before = (next_count > 0) && !any_files;
         next_count++;
     }
 
