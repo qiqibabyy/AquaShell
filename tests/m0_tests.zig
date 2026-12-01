@@ -1592,7 +1592,9 @@ test "attention service: tray + dock share state, activation and clear rules" {
     _ = c.as_attention_on_tray_icon(1, L("weixin.exe|u:1"), &wx_tray, 0x77, 0, 6500);
     try testing.expect(c.as_attention_get_for_identity(&wx_dock, &st) == 0);
     // Blink stops -> state resets; the next blink shows again
+    const blink_gen = c.as_attention_generation();
     try testing.expect(c.as_attention_tick(8100) == 0);
+    try testing.expect(c.as_attention_generation() != blink_gen);
     try testing.expect(c.as_attention_tray_flashing(1, null) == 0);
     _ = c.as_attention_on_tray_icon(1, L("weixin.exe|u:1"), &wx_tray, 0, 1, 20000);
     _ = c.as_attention_on_tray_icon(1, L("weixin.exe|u:1"), &wx_tray, 0x77, 0, 20400);
@@ -1694,6 +1696,10 @@ test "config JSON round-trip preserves badge sources, title apps, aliases, and t
     // Defaults when absent
     const empty = "{ \"schemaVersion\": 1 }";
     try testing.expect(c.as_config_parse_json(empty.ptr, empty.len, cfg) != 0);
+    try testing.expect(cfg.dock.badges != 0);
+    try testing.expectEqual(@as(c_uint, c.AS_BADGE_AUTO), cfg.dock.badge_style);
+    try testing.expectEqual(@as(c_uint, c.AS_BADGE_BOUNCE_ONCE), cfg.dock.badge_bounce);
+    try testing.expectEqual(@as(c_uint, c.AS_TRAY_ATTENTION_DOT), cfg.menu_bar.tray_attention_style);
     try testing.expect(cfg.dock.badge_source_tray != 0 and cfg.dock.badge_source_flash != 0);
     try testing.expect(cfg.dock.badge_source_overlay != 0 and cfg.dock.badge_source_title != 0);
     try testing.expectEqual(@as(c_int, 5), cfg.dock.badge_title_app_count);
@@ -1705,11 +1711,12 @@ test "config JSON round-trip preserves badge sources, title apps, aliases, and t
         \\{
         \\  "schemaVersion": 1,
         \\  "dock": {
+        \\    "badges": false, "badgeStyle": "dotOnly", "badgeBounce": "untilActive",
         \\    "badgeSources": { "tray": true, "flash": false, "overlay": true, "title": false },
         \\    "badgeTitleApps": ["chrome.exe", "thunderbird.exe"],
         \\    "badgeAliases": { "weixinhelper.exe": "weixin.exe", "qqhelper.exe": "qq.exe" }
         \\  },
-        \\  "menuBar": { "trayAttentionIgnore": ["memreduct.exe|u:100"] }
+        \\  "menuBar": { "trayAttentionStyle": "both", "trayAttentionIgnore": ["memreduct.exe|u:100"] }
         \\}
     ;
     try testing.expect(c.as_config_parse_json(sample.ptr, sample.len, cfg) != 0);
@@ -1727,6 +1734,10 @@ test "config JSON round-trip preserves badge sources, title apps, aliases, and t
     const written = c.as_config_serialize_json(cfg, out.ptr, out.len);
     try testing.expect(written > 0);
     try testing.expect(c.as_config_parse_json(out.ptr, written, reparsed) != 0);
+    try testing.expect(reparsed.dock.badges == 0);
+    try testing.expectEqual(@as(c_uint, c.AS_BADGE_DOT_ONLY), reparsed.dock.badge_style);
+    try testing.expectEqual(@as(c_uint, c.AS_BADGE_BOUNCE_UNTIL_ACTIVE), reparsed.dock.badge_bounce);
+    try testing.expectEqual(@as(c_uint, c.AS_TRAY_ATTENTION_BOTH), reparsed.menu_bar.tray_attention_style);
     try testing.expect(reparsed.dock.badge_source_flash == 0 and reparsed.dock.badge_source_title == 0);
     try testing.expect(reparsed.dock.badge_source_tray != 0 and reparsed.dock.badge_source_overlay != 0);
     try testing.expectEqual(@as(c_int, 2), reparsed.dock.badge_title_app_count);

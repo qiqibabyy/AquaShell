@@ -19,6 +19,12 @@ typedef struct {
     BOOL valid;
 } TraySlotAnim;
 
+typedef struct {
+    AsVisual *visual;
+    int size;
+    BOOL dark;
+} TrayDot;
+
 static const float k_tray_shift_duration_sec = 0.150f;
 
 static AsWindow *g_win;
@@ -29,6 +35,9 @@ static RECT g_slot_rects[AS_BAR_COUNT];
 static AsBitmap *g_logo_bmp;
 static AsBitmap *g_control_bmp;
 static AsVisual *g_tray_visuals[AS_BAR_TRAY_MAX_SHOWN];
+static TrayDot g_tray_dots[AS_BAR_TRAY_MAX_SHOWN];
+static TrayDot g_chevron_dot;
+static TrayDot g_drag_dot;
 static RECT g_tray_rects[AS_BAR_TRAY_MAX_SHOWN];
 static int g_tray_slot_bar_idx[AS_BAR_TRAY_MAX_SHOWN];
 static DWORD g_tray_slot_serial[AS_BAR_TRAY_MAX_SHOWN];
@@ -244,11 +253,45 @@ static RECT place_right_slot(int slot_id, int *right_edge, int height, int conte
     return (RECT){ hit.left + pad, 0, hit.right - pad, height };
 }
 
+static void position_tray_dot(TrayDot *dot, float x, float y)
+{
+    as_visual_set_transform(dot->visual, x - dot->size / 2, y - dot->size / 2, 1.0f, 1.0f);
+}
+
+static void show_tray_dot(TrayDot *dot, float x, float y, float opacity)
+{
+    if (!dot->visual) dot->visual = as_visual_create(g_win);
+    if (!dot->visual) return;
+    int size = px(6);
+    if (dot->size != size || dot->dark != g_dark) {
+        if (!as_visual_render_round_rect_in_canvas(dot->visual, size, size, 0, 0, (float)size,
+                (float)size, size * 0.5f, as_rgba(255, 59, 48, 255), fallback_bg_for_theme(g_dark),
+                (float)px(1))) return;
+        dot->size = size;
+        dot->dark = g_dark;
+    }
+    position_tray_dot(dot, x, y);
+    as_visual_set_opacity(dot->visual, opacity);
+    as_visual_set_visible(dot->visual, TRUE);
+}
+
+static BOOL overflow_has_attention(int squeezed, int hidden)
+{
+    for (int i = 0; i < squeezed; i++) {
+        if (as_tray_host_has_attention(as_tray_host_zone_icon(AS_TRAY_ZONE_BAR, i))) return TRUE;
+    }
+    for (int i = 0; i < hidden; i++) {
+        if (as_tray_host_has_attention(as_tray_host_zone_icon(AS_TRAY_ZONE_HIDDEN, i))) return TRUE;
+    }
+    return FALSE;
+}
+
 static void hide_tray_visuals(void)
 {
     for (int i = 0; i < AS_BAR_TRAY_MAX_SHOWN; i++) {
         if (!g_tray_visuals[i]) continue;
         as_visual_set_visible(g_tray_visuals[i], FALSE);
+        as_visual_set_visible(g_tray_dots[i].visual, FALSE);
         as_visual_set_hit_box(g_tray_visuals[i], -1, (RECT){0});
         g_tray_slot_bar_idx[i] = -1;
         g_tray_slot_serial[i] = 0;
@@ -257,6 +300,8 @@ static void hide_tray_visuals(void)
         as_visual_set_visible(g_chevron_visual, FALSE);
         as_visual_set_hit_box(g_chevron_visual, -1, (RECT){0});
     }
+    as_visual_set_visible(g_chevron_dot.visual, FALSE);
+    as_visual_set_visible(g_drag_dot.visual, FALSE);
     if (g_drag_visual) {
         as_visual_set_visible(g_drag_visual, FALSE);
         as_visual_set_hit_box(g_drag_visual, -1, (RECT){0});
@@ -467,6 +512,9 @@ static void layout_tray_icons(int *right, int brand_w, AsColor fg, AsTextStyle l
         as_visual_set_transform(g_tray_visuals[s], roundf(draw_x), y, 1.0f, 1.0f);
         as_visual_set_hit_box(g_tray_visuals[s], AS_BAR_TRAY_BASE + s, hit);
         as_visual_set_visible(g_tray_visuals[s], TRUE);
+        if (as_tray_host_has_attention(icon_entry)) {
+            show_tray_dot(&g_tray_dots[s], roundf(draw_x) + icon_px, (float)((g_bar_h - icon_px) / 2), 1.0f);
+        }
         RECT scr = { win_rc.left + hit.left, win_rc.top + hit.top, win_rc.left + hit.right, win_rc.top + hit.bottom };
         as_tray_host_zone_set_rect(AS_TRAY_ZONE_BAR, bar_idx, scr);
     }
@@ -496,6 +544,9 @@ static void layout_tray_icons(int *right, int brand_w, AsColor fg, AsTextStyle l
         as_visual_set_hit_box(g_chevron_visual, overflow ? AS_BAR_TRAY_CHEVRON : -1, hit);
         as_visual_set_visible(g_chevron_visual, TRUE);
         if (overflow) {
+            if (overflow_has_attention(squeezed, hidden_count)) {
+                show_tray_dot(&g_chevron_dot, (float)(hit.right - px(4)), (float)(g_bar_h / 2 - px(5)), 1.0f);
+            }
             RECT scr = { win_rc.left + hit.left, win_rc.top + hit.top, win_rc.left + hit.right, win_rc.top + hit.bottom };
             for (int i = 0; i < squeezed; i++) {
                 as_tray_host_zone_set_rect(AS_TRAY_ZONE_BAR, i, scr);
@@ -526,6 +577,9 @@ static void layout_tray_icons(int *right, int brand_w, AsColor fg, AsTextStyle l
         as_visual_set_opacity(g_drag_visual, 0.6f);
         as_visual_set_transform(g_drag_visual, (float)draw_x, dy, 1.0f, 1.0f);
         as_visual_set_visible(g_drag_visual, TRUE);
+        if (as_tray_host_has_attention(as_tray_host_icon_by_key(g_tray_drag.drag_key))) {
+            show_tray_dot(&g_drag_dot, (float)(draw_x + icon_px), (float)((g_bar_h - icon_px) / 2), 0.6f);
+        }
     }
 
     *right -= px(4);
@@ -568,6 +622,7 @@ void as_menubar_step(double dt_sec)
         if (g_tray_visuals[s]) {
             as_visual_set_transform(g_tray_visuals[s], roundf(a->cur_x), a->y, 1.0f, 1.0f);
         }
+        position_tray_dot(&g_tray_dots[s], roundf(a->cur_x) + px(16), (float)((g_bar_h - px(16)) / 2));
     }
     g_tray_animating = still_moving;
     as_window_commit(g_win);
@@ -953,6 +1008,9 @@ void as_menubar_shutdown(void)
     g_hover_visual = NULL;
     for (int i = 0; i < AS_BAR_COUNT; i++) g_slot_visuals[i] = NULL;
     for (int i = 0; i < AS_BAR_TRAY_MAX_SHOWN; i++) g_tray_visuals[i] = NULL;
+    memset(g_tray_dots, 0, sizeof(g_tray_dots));
+    g_chevron_dot = (TrayDot){0};
+    g_drag_dot = (TrayDot){0};
     g_chevron_visual = NULL;
     g_drag_visual = NULL;
     g_tray_shown = 0;

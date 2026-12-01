@@ -1731,7 +1731,10 @@ static void position_bars(void)
         cfg->dock.magnification_max_scale,
         cfg->dock.magnification_range,
         cfg->dock.show_running_indicator,
-        cfg->dock.auto_hide);
+        cfg->dock.auto_hide,
+        cfg->dock.badges,
+        cfg->dock.badge_style,
+        cfg->dock.badge_bounce);
 
     int menu_h_px = menu_px(cfg->menu_bar.height);
     int dock_reserve_px = dock_px(cfg->dock.icon_size + 24);
@@ -2104,6 +2107,7 @@ static void sync_dock_windows_now(void)
 static void configure_attention(void)
 {
     const AsConfig *cfg = as_config_store_get();
+    as_tray_host_set_attention_style(cfg->menu_bar.tray_attention_style);
     UINT mask = 0;
     if (cfg->dock.badge_source_tray) mask |= AS_ATT_SRC_TRAY;
     if (cfg->dock.badge_source_flash) mask |= AS_ATT_SRC_FLASH;
@@ -2173,17 +2177,21 @@ static void log_unmatched_attention(void)
     }
 }
 
-static void on_attention_changed(void)
+static void on_attention_changed(BOOL tray_update_pending)
 {
     g_attention_posted = FALSE;
     ensure_attention_timer();
     UINT gen = as_attention_generation();
     if (gen == g_attention_seen_gen) return;
     g_attention_seen_gen = gen;
-    if (g_dock_fullscreen || as_dock_view_is_dragging()) return;
+    if (!tray_update_pending) {
+        as_tray_host_refresh_attention();
+        if (!g_menu_fullscreen) as_menubar_commit_updates();
+        as_tray_overflow_refresh(as_menubar_tray_squeezed_count());
+    }
     AsDockChange change = as_apps_refresh_badges(&g_items, &g_item_count);
     if (change == AS_DOCK_INDICATORS_CHANGED) {
-        as_dock_view_refresh_indicators(g_items, g_item_count);
+        as_dock_view_refresh_badges(g_items, g_item_count);
         for (int i = 0; i < g_item_count; i++) {
             if (g_items[i].badge_count <= 0 && !g_items[i].badge_dot) continue;
             char exe8[96];
@@ -2205,6 +2213,7 @@ static void attention_check_foreground(void)
     if (!as_apps_is_user_window(root)) return;
     AsAppIdentity id;
     if (!as_apps_identity_for_window(root, &id)) return;
+    as_dock_view_acknowledge_badge(&id);
     if (as_attention_on_foreground(&id, GetTickCount64())) post_attention_changed();
 }
 
@@ -2529,8 +2538,8 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             return 0;
         }
         if (window == g_menu && wparam == k_timer_attention) {
-            if (as_attention_tick(GetTickCount64())) on_attention_changed();
-            else ensure_attention_timer();
+            as_attention_tick(GetTickCount64());
+            on_attention_changed(FALSE);
             return 0;
         }
         if (window == g_dock && wparam == k_timer_pin_notice) {
@@ -2602,7 +2611,7 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
         }
         return 0;
     case k_msg_attention_changed:
-        if (window == g_menu) on_attention_changed();
+        if (window == g_menu) on_attention_changed(FALSE);
         return 0;
     case k_msg_foreground_changed:
         refresh_foreground_app();
@@ -2749,7 +2758,7 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
     case k_msg_tray_changed:
         if (window == g_menu) {
             as_tray_host_ack_changed();
-            if (as_attention_generation() != g_attention_seen_gen) on_attention_changed();
+            if (as_attention_generation() != g_attention_seen_gen) on_attention_changed(TRUE);
             else ensure_attention_timer();
             sync_tray_layout(TRUE);
             if (g_tray_drag.phase != AS_TRAY_DRAG_IDLE &&

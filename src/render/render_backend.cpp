@@ -643,6 +643,45 @@ extern "C" SIZE as_bitmap_size(const AsBitmap *bmp)
     return SIZE{bmp->width, bmp->height};
 }
 
+extern "C" BOOL as_bitmap_draw_gdi(HDC dc, const AsBitmap *bmp, int x, int y)
+{
+    if (!dc || !bmp || !bmp->pixels || bmp->width <= 0 || bmp->height <= 0) return FALSE;
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = bmp->width;
+    bi.bmiHeader.biHeight = -bmp->height;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void *bits = nullptr;
+    HBITMAP dib = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!dib || !bits) {
+        if (dib) DeleteObject(dib);
+        return FALSE;
+    }
+    for (int row = 0; row < bmp->height; row++) {
+        memcpy((uint8_t *)bits + (size_t)row * (size_t)bmp->width * 4,
+            bmp->pixels + (size_t)row * (size_t)bmp->stride, (size_t)bmp->width * 4);
+    }
+    HDC src = CreateCompatibleDC(dc);
+    if (!src) {
+        DeleteObject(dib);
+        return FALSE;
+    }
+    HGDIOBJ old = SelectObject(src, dib);
+    if (!old || old == HGDI_ERROR) {
+        DeleteDC(src);
+        DeleteObject(dib);
+        return FALSE;
+    }
+    BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    BOOL ok = GdiAlphaBlend(dc, x, y, bmp->width, bmp->height, src, 0, 0, bmp->width, bmp->height, bf);
+    SelectObject(src, old);
+    DeleteDC(src);
+    DeleteObject(dib);
+    return ok;
+}
+
 /* --- DirectComposition Window Target --- */
 
 extern "C" AsWindow *as_window_attach(HWND hwnd)
@@ -1251,20 +1290,23 @@ extern "C" BOOL as_visual_render_text(AsVisual *visual, int w, int h, const wcha
 }
 
 extern "C" BOOL as_visual_render_pill_label(AsVisual *visual, const wchar_t *text, AsTextStyle style,
-    int pad_x, int pad_y, int height_px, float radius, AsColor bg_fill, AsColor border, SIZE *out_size)
+    int pad_x, int min_width, int height_px, float radius, float border_px,
+    AsColor bg_fill, AsColor border, SIZE *out_size)
 {
     SIZE text_sz = {0, 0};
     if (!as_visual_measure_text(text, style, 600.0f, (float)height_px, &text_sz)) return FALSE;
 
-    int w = text_sz.cx + 2 * pad_x + 4;
+    int w = text_sz.cx + 2 * pad_x;
+    if (w < min_width) w = min_width;
     int h = height_px;
     if (out_size) *out_size = SIZE{w, h};
 
     ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
     if (!dc) return FALSE;
 
+    float inset = border_px * 0.5f;
     D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
-        D2D1::RectF(0.5f, 0.5f, (float)w - 0.5f, (float)h - 0.5f), radius, radius);
+        D2D1::RectF(inset, inset, (float)w - inset, (float)h - inset), radius, radius);
 
     ID2D1SolidColorBrush *bg_brush = nullptr;
     if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(bg_fill), &bg_brush))) {
@@ -1273,7 +1315,7 @@ extern "C" BOOL as_visual_render_pill_label(AsVisual *visual, const wchar_t *tex
     }
     ID2D1SolidColorBrush *bd_brush = nullptr;
     if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(border), &bd_brush))) {
-        dc->DrawRoundedRectangle(rr, bd_brush, 1.0f);
+        dc->DrawRoundedRectangle(rr, bd_brush, border_px);
         bd_brush->Release();
     }
 
@@ -1283,7 +1325,6 @@ extern "C" BOOL as_visual_render_pill_label(AsVisual *visual, const wchar_t *tex
         IDWriteTextFormat *fmt = create_text_format(centered);
         ID2D1SolidColorBrush *ink = nullptr;
         if (fmt && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(style.color), &ink))) {
-            (void)pad_y;
             dc->DrawText(text, (UINT32)wcslen(text), fmt,
                 D2D1::RectF((float)pad_x, 0.0f, (float)(w - pad_x), (float)h),
                 ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);

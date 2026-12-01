@@ -1,4 +1,5 @@
 #include "tray_overflow.h"
+#include "../render/render.h"
 #include <windowsx.h>
 #include <dwmapi.h>
 #include <string.h>
@@ -409,6 +410,24 @@ static void draw_insert_bar(HDC mem, int insert_idx, int total_cells)
     DeleteObject(ab);
 }
 
+static void draw_attention_dot(HDC dc, int center_x, int center_y)
+{
+    int size = px(6);
+    int x = center_x - size / 2;
+    int y = center_y - size / 2;
+    HPEN border = CreatePen(PS_SOLID, px(1), bg_color());
+    HBRUSH fill = CreateSolidBrush(RGB(255, 59, 48));
+    if (border && fill) {
+        HGDIOBJ old_pen = SelectObject(dc, border);
+        HGDIOBJ old_brush = SelectObject(dc, fill);
+        Ellipse(dc, x, y, x + size, y + size);
+        SelectObject(dc, old_pen);
+        SelectObject(dc, old_brush);
+    }
+    if (fill) DeleteObject(fill);
+    if (border) DeleteObject(border);
+}
+
 static void pop_paint(HWND hwnd)
 {
     PAINTSTRUCT ps;
@@ -455,10 +474,15 @@ static void pop_paint(HWND hwnd)
         const AsTrayIcon *e = pop_cell_target(k, &zone, &idx)
             ? as_tray_host_zone_icon(zone, idx)
             : NULL;
-        if (e && e->icon) {
+        if (e) {
+            HICON displayed = as_tray_host_display_icon(e);
             int x = cell.left + (cell.right - cell.left - icon) / 2;
             int y = cell.top + (cell.bottom - cell.top - icon) / 2;
-            DrawIconEx(mem, x, y, e->icon, icon, icon, 0, NULL, DI_NORMAL);
+            /* GDI stretching of small tray icons is nearest-neighbour; use the WIC-scaled copy */
+            if (displayed && !as_bitmap_draw_gdi(mem, as_tray_host_zone_bitmap(zone, idx, icon), x, y)) {
+                DrawIconEx(mem, x, y, displayed, icon, icon, 0, NULL, DI_NORMAL);
+            }
+            if (as_tray_host_has_attention(e)) draw_attention_dot(mem, x + icon, y);
         }
     }
 
@@ -476,10 +500,15 @@ static void pop_paint(HWND hwnd)
     /* Draw dragged icon following pointer inside popover */
     if (internal_dragging && g_pop_drag.drop_target == AS_TRAY_DROP_OVERFLOW) {
         const AsTrayIcon *de = as_tray_host_icon_by_key(g_pop_drag.drag_key);
-        if (de && de->icon) {
+        HICON displayed = as_tray_host_display_icon(de);
+        if (displayed) {
             POINT cpt = g_pop_drag.cur_pt;
             ScreenToClient(hwnd, &cpt);
-            DrawIconEx(mem, cpt.x - icon / 2, cpt.y - icon / 2, de->icon, icon, icon, 0, NULL, DI_NORMAL);
+            if (!as_bitmap_draw_gdi(mem, as_tray_host_bitmap_by_key(g_pop_drag.drag_key, icon),
+                    cpt.x - icon / 2, cpt.y - icon / 2)) {
+                DrawIconEx(mem, cpt.x - icon / 2, cpt.y - icon / 2, displayed, icon, icon, 0, NULL, DI_NORMAL);
+            }
+            if (as_tray_host_has_attention(de)) draw_attention_dot(mem, cpt.x - icon / 2 + icon, cpt.y - icon / 2);
         }
     }
 

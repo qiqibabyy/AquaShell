@@ -26,10 +26,12 @@ typedef struct {
 
 BOOL as_dock_view_init(HWND hwnd, const AsDockItem *items, int count);
 void as_dock_view_configure(int icon_size, BOOL mag_enabled, double mag_max_scale, int mag_range,
-    BOOL show_dots, BOOL auto_hide);
+    BOOL show_dots, BOOL auto_hide, BOOL badges, AsBadgeStyle badge_style, AsBadgeBounce badge_bounce);
 void as_dock_view_set_items(const AsDockItem *items, int count);
 void as_dock_view_layout(HWND window, const RECT *work, UINT dpi, BOOL dark, BOOL animations);
 void as_dock_view_refresh_indicators(const AsDockItem *items, int count);
+void as_dock_view_refresh_badges(const AsDockItem *items, int count);
+void as_dock_view_acknowledge_badge(const AsAppIdentity *app);
 
 /* Pointer, drag-reorder, drag-out-to-remove, and file drop helpers (PRD A5, A8) */
 void as_dock_view_lbutton_down(HWND window, int x, int y);

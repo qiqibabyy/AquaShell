@@ -43,10 +43,14 @@ typedef struct {
     wchar_t aumid[160];    /* owner window / packaged-process AUMID, may be empty */
     UINT32 icon_hash;      /* content hash of the current icon (attention blink detection) */
     BOOL icon_blank;
+    HICON steady_icon;      /* Owned copy of the normal frame selected by the detector */
+    UINT32 steady_hash;
+    UINT steady_gen;
     RECT screen_rect;      /* last on-screen placement (menu bar / overflow) */
     AsBitmap *bmp;
     int bmp_px;
     UINT bmp_gen;
+    HICON bmp_icon;         /* Cache identity only. Owned by this entry or the shared blank icon. */
 } AsTrayIcon;
 
 BOOL as_tray_host_start(HINSTANCE instance, HWND notify_hwnd, UINT notify_msg);
@@ -61,6 +65,10 @@ void as_tray_host_appbar_bypass_end(void);
 BOOL as_tray_host_own_broadcast_active(void);
 void as_tray_host_ack_changed(void); /* call when handling notify_msg */
 void as_tray_host_set_bar_rect(RECT physical_rc);
+void as_tray_host_set_attention_style(AsTrayAttentionStyle style);
+void as_tray_host_refresh_attention(void);
+BOOL as_tray_host_has_attention(const AsTrayIcon *icon);
+HICON as_tray_host_display_icon(const AsTrayIcon *icon);
 
 /* Apply persisted left-to-right layout and rebuild bar/hidden index tables */
 void as_tray_host_apply_layout(const AsTrayLayoutItem *layout, int count,

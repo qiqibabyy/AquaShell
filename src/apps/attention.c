@@ -693,6 +693,7 @@ BOOL as_attention_on_window_destroyed(HWND hwnd)
 BOOL as_attention_tick(ULONGLONG now)
 {
     BOOL changed = FALSE;
+    BOOL tray_frame_changed = FALSE;
     for (int i = 0; i < AS_ATT_MAX_RECORDS; i++) {
         AttRecord *r = &g_rec[i];
         if (!r->used) continue;
@@ -702,6 +703,8 @@ BOOL as_attention_tick(ULONGLONG now)
                 r->active = r->blink.active;
                 if (!r->active) r->seen = FALSE;
                 else r->since = now;
+                /* Tray rendering depends on the raw blink even after acknowledgement. */
+                tray_frame_changed = TRUE;
             }
             if (was_visible != rec_visible(r)) {
                 log_record(rec_visible(r) ? "on" : "off(stopped)", r);
@@ -715,7 +718,7 @@ BOOL as_attention_tick(ULONGLONG now)
             memset(r, 0, sizeof(*r));
         }
     }
-    if (changed) bump();
+    if (changed || tray_frame_changed) bump();
     return changed;
 }
 
@@ -769,6 +772,14 @@ BOOL as_attention_tray_flashing(DWORD tray_serial, UINT32 *out_steady_hash)
     const AttRecord *r = find_tray(tray_serial);
     if (!r || !r->blink.active) return FALSE;
     if (out_steady_hash) *out_steady_hash = r->blink.has_steady ? r->blink.steady_hash : r->blink.cur_hash;
+    return TRUE;
+}
+
+BOOL as_attention_tray_steady_hash(DWORD tray_serial, UINT32 *out_hash)
+{
+    const AttRecord *r = find_tray(tray_serial);
+    if (!r || !r->blink.has_steady || !out_hash) return FALSE;
+    *out_hash = r->blink.steady_hash;
     return TRUE;
 }
 

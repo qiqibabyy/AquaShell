@@ -28,6 +28,24 @@ typedef enum {
 } AsMonitorMode;
 
 typedef enum {
+    AS_TRAY_ATTENTION_DOT = 0,
+    AS_TRAY_ATTENTION_PASSTHROUGH,
+    AS_TRAY_ATTENTION_BOTH,
+    AS_TRAY_ATTENTION_OFF
+} AsTrayAttentionStyle;
+
+typedef enum {
+    AS_BADGE_AUTO = 0,
+    AS_BADGE_DOT_ONLY
+} AsBadgeStyle;
+
+typedef enum {
+    AS_BADGE_BOUNCE_ONCE = 0,
+    AS_BADGE_BOUNCE_UNTIL_ACTIVE,
+    AS_BADGE_BOUNCE_OFF
+} AsBadgeBounce;
+
+typedef enum {
     AS_JUMP_LIST_AUTO = 0,
     AS_JUMP_LIST_COM,
     AS_JUMP_LIST_FILES
@@ -72,6 +90,9 @@ typedef struct {
     int jump_list_max_per_category;
     AsPinnedApp pinned[AS_MAX_PINNED_APPS];
     int pinned_count;
+    BOOL badges;
+    AsBadgeStyle badge_style;
+    AsBadgeBounce badge_bounce;
     /* New-message attention signals (dock.badgeSources), shared by tray and Dock */
     BOOL badge_source_tray;
     BOOL badge_source_flash;
@@ -102,6 +123,7 @@ typedef struct {
     AsTrayLayoutItem tray_layout[AS_MAX_TRAY_LAYOUT];
     int tray_layout_count;
     char tray_new_icon_placement[16]; /* "visibleLeft" | "hidden" */
+    AsTrayAttentionStyle tray_attention_style;
     wchar_t tray_attention_ignore[AS_MAX_TRAY_ATTENTION_IGNORE][160]; /* tray keys */
     int tray_attention_ignore_count;
     char items[AS_MAX_MENUBAR_ITEMS][24];

@@ -66,6 +66,8 @@ AsBitmap *as_bitmap_from_hicon(HICON icon, int target_px);
 AsBitmap *as_bitmap_from_hbitmap_sta(HBITMAP bitmap, int target_px);
 void as_bitmap_destroy(AsBitmap *bmp);
 SIZE as_bitmap_size(const AsBitmap *bmp);
+/* Alpha-blend a bitmap at its own size onto a GDI DC */
+BOOL as_bitmap_draw_gdi(HDC dc, const AsBitmap *bmp, int x, int y);
 
 /* DirectComposition HWND target + backdrop material */
 AsWindow *as_window_attach(HWND hwnd);
@@ -99,7 +101,8 @@ BOOL as_visual_render_bitmap(AsVisual *visual, const AsBitmap *bmp, int target_w
 BOOL as_visual_render_text(AsVisual *visual, int w, int h, const wchar_t *text, AsTextStyle style);
 BOOL as_visual_render_wrapped_text(AsVisual *visual, int w, int h, const wchar_t *text, AsTextStyle style);
 BOOL as_visual_render_pill_label(AsVisual *visual, const wchar_t *text, AsTextStyle style,
-    int pad_x, int pad_y, int height_px, float radius, AsColor bg_fill, AsColor border, SIZE *out_size);
+    int pad_x, int min_width, int height_px, float radius, float border_px,
+    AsColor bg_fill, AsColor border, SIZE *out_size);
 BOOL as_visual_render_menu_row(AsVisual *visual, int w, int h, BOOL hovered, BOOL checked, BOOL enabled,
     const wchar_t *text, const wchar_t *hint, AsTextStyle style, AsColor hover_bg, AsColor check_color,
     AsColor hint_color, float radius, int pad_x, int check_col_w, int icon_col_w);

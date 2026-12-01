@@ -120,6 +120,7 @@ BOOL as_attention_needs_tick(ULONGLONG now);
 BOOL as_attention_get_for_identity(const AsAppIdentity *id, AsAttentionState *out);
 /* TRUE while the tray icon is blinking (whether or not it was acknowledged) */
 BOOL as_attention_tray_flashing(DWORD tray_serial, UINT32 *out_steady_hash);
+BOOL as_attention_tray_steady_hash(DWORD tray_serial, UINT32 *out_hash);
 /* Attention state for one tray icon (its blink plus any matching window signal) */
 BOOL as_attention_get_for_tray(DWORD tray_serial, AsAttentionState *out);
 UINT as_attention_generation(void);

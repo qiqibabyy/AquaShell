@@ -944,6 +944,23 @@ static void page_dock(SpState *st)
     if (ui_toggle(st, L"\x70B9\x51FB\x524D\x53F0\x5E94\x7528\x65F6\x5C06\x5176\x6700\x5C0F\x5316", NULL, &c->dock.click_minimizes_if_frontmost)) sp_commit(st);
     ui_group_end(st);
 
+    ui_caption(st, L"\u65b0\u6d88\u606f");
+    ui_group_begin(st);
+    if (ui_toggle(st, L"\u663e\u793a\u65b0\u6d88\u606f\u89d2\u6807", NULL, &c->dock.badges)) sp_commit(st);
+    static const wchar_t *const badge_styles[] = { L"\u81ea\u52a8", L"\u4ec5\u7ea2\u70b9" };
+    int badge_style = (int)c->dock.badge_style;
+    if (ui_segmented(st, L"\u89d2\u6807\u6837\u5f0f", NULL, badge_styles, ARRAYSIZE(badge_styles), &badge_style)) {
+        c->dock.badge_style = (AsBadgeStyle)badge_style;
+        sp_commit(st);
+    }
+    static const wchar_t *const badge_bounces[] = { L"\u4e00\u6b21", L"\u76f4\u5230\u6fc0\u6d3b", L"\u5173\u95ed" };
+    int badge_bounce = (int)c->dock.badge_bounce;
+    if (ui_segmented(st, L"\u65b0\u6d88\u606f\u8df3\u52a8", NULL, badge_bounces, ARRAYSIZE(badge_bounces), &badge_bounce)) {
+        c->dock.badge_bounce = (AsBadgeBounce)badge_bounce;
+        sp_commit(st);
+    }
+    ui_group_end(st);
+
     ui_caption(st, L"\x5DF2\x56FA\x5B9A\x7684\x5E94\x7528");
     ui_group_begin(st);
     ui_info(st, L"\x62D6\x52A8 Dock \x4E0A\x7684\x56FE\x6807\x53EF\x4EE5\x6392\x5E8F\xFF0C\x62D6\x51FA Dock \x53EF\x4EE5\x79FB\x9664\xFF1B\x4E5F\x53EF\x4EE5\x628A .exe \x6216 .lnk \x4ECE\x8D44\x6E90\x7BA1\x7406\x5668\x62D6\x5230 Dock \x4E0A\x56FA\x5B9A\x3002\x7EA2\x8272\x9879\x76EE\x7684\x8DEF\x5F84\x5DF2\x5931\x6548\x3002", st->pal.sub);
@@ -985,6 +1002,12 @@ static void page_menubar(SpState *st)
     int d = ui_stepper(st, L"\x9AD8\x5EA6", NULL, v, c->menu_bar.height > 24, c->menu_bar.height < 32);
     if (d) { c->menu_bar.height += d; sp_commit(st); }
     if (ui_toggle(st, L"\x65F6\x949F\x663E\x793A\x79D2", NULL, &c->menu_bar.show_seconds)) sp_commit(st);
+    static const wchar_t *const tray_styles[] = { L"\u7ea2\u70b9", L"\u95ea\u70c1", L"\u4e24\u8005", L"\u5173\u95ed" };
+    int tray_style = (int)c->menu_bar.tray_attention_style;
+    if (ui_segmented(st, L"\u6258\u76d8\u65b0\u6d88\u606f\u63d0\u793a", NULL, tray_styles, ARRAYSIZE(tray_styles), &tray_style)) {
+        c->menu_bar.tray_attention_style = (AsTrayAttentionStyle)tray_style;
+        sp_commit(st);
+    }
     if (ui_toggle(st, L"\x663E\x793A\x540E\x53F0\x5E94\x7528\x56FE\x6807\xFF08\x7CFB\x7EDF\x6258\x76D8\xFF09", L"\x628A\x5FAE\x4FE1\x3001\x52A0\x901F\x5668\x7B49\x6258\x76D8\x56FE\x6807\x653E\x5230\x83DC\x5355\x680F\x53F3\x4FA7\xFF0C\x653E\x4E0D\x4E0B\x7684\x6536\x8FDB\x7BAD\x5934\x91CC\x3002\x5355\x51FB\x3001\x53F3\x952E\x83DC\x5355\x90FD\x548C\x4EFB\x52A1\x680F\x4E00\x6837\x3002\x5173\x95ED\x540E\x56FE\x6807\x56DE\x5230 Windows \x4EFB\x52A1\x680F", &c->menu_bar.tray_icons)) sp_commit(st);
     static const wchar_t *const k_mon[2] = { L"\x4E3B\x663E\x793A\x5668", L"\x9F20\x6807\x6240\x5728\x663E\x793A\x5668" };
     int mon = (int)c->menu_bar.monitor;

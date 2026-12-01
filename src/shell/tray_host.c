@@ -1,4 +1,5 @@
 #include "tray_host.h"
+#include "monitors.h"
 #include "taskband_relay.h"
 #include "../apps/attention.h"
 #include "../apps/window_scan.h"
@@ -21,7 +22,9 @@ enum {
     k_timer_hover = 1,
     k_timer_log = 2,
     k_timer_rebroadcast = 3,
+    k_timer_tray_popup = 4,
     k_hover_delay_ms = 450,
+    k_tray_popup_timeout_ms = 1500,
     k_forward_timeout_ms = 1500
 };
 
@@ -114,6 +117,11 @@ static BOOL g_hover_popup_sent;
 static BOOL g_hover_tip_shown;
 static POINT g_hover_last_pt = { -100000, -100000 };
 static AsTrayClickSynth g_click_synth;
+static AsTrayAttentionStyle g_attention_style;
+static HWINEVENTHOOK g_tray_popup_hook;
+static const wchar_t *g_tray_popup_class;
+static RECT g_tray_popup_work;
+static LONG g_tray_popup_anchor_y;
 
 /* ---------------------------------------------------------------------- */
 
@@ -168,7 +176,8 @@ static void post_changed(void)
 
 static BOOL is_visible_entry(const AsTrayIcon *e)
 {
-    if (!e || e->hidden || e->icon == NULL) return FALSE;
+    if (!e || ((e->hidden || !e->icon) &&
+        !(e->steady_icon && as_attention_tray_flashing(e->serial, NULL)))) return FALSE;
     /* Explorer's own legacy icons with no callback (e.g. the duplicate
        speaker icon) cannot be interacted with; the menu bar has its own. */
     if (e->callback_msg == 0 && !_wcsicmp(as_tray_exe_basename(e->exe_path), L"explorer.exe")) return FALSE;
@@ -232,6 +241,7 @@ static AsTrayIcon *entry_by_serial(DWORD serial)
 static void free_entry(AsTrayIcon *e)
 {
     if (e->icon) { DestroyIcon(e->icon); e->icon = NULL; }
+    if (e->steady_icon) { DestroyIcon(e->steady_icon); e->steady_icon = NULL; }
     if (e->bmp) { as_bitmap_destroy(e->bmp); e->bmp = NULL; }
 }
 
@@ -471,12 +481,16 @@ static void apply_fields(AsTrayIcon *e, const AsNotifyIconData32 *nid, size_t ni
     UINT flags = nid->uFlags;
     BOOL was_hidden = e->hidden;
     BOOL icon_changed = FALSE;
+    HICON old_icon = NULL;
+    UINT32 old_hash = e->icon_hash;
+    UINT old_gen = e->icon_gen;
+    BOOL old_blank = e->icon_blank;
     if (flags & NIF_MESSAGE) e->callback_msg = nid->uCallbackMessage;
     if (flags & NIF_ICON) {
         HICON src = (HICON)handle_from32(nid->hIcon);
         /* Explorer keeps the slot when a shown icon is set to NULL (WeChat blinks this way) */
         HICON copy = src ? CopyIcon(src) : (e->icon && blank_icon() ? CopyIcon(g_blank_icon) : NULL);
-        if (e->icon) DestroyIcon(e->icon);
+        old_icon = e->icon;
         e->icon = copy;
         e->icon_gen++;
         icon_signature(e->icon, &e->icon_hash, &e->icon_blank);
@@ -497,7 +511,29 @@ static void apply_fields(AsTrayIcon *e, const AsNotifyIconData32 *nid, size_t ni
         if (nid->dwStateMask & NIS_HIDDEN) e->hidden = (nid->dwState & NIS_HIDDEN) != 0;
     }
     if (flags & NIF_SHOWTIP) e->show_tip = TRUE;
-    if (icon_changed || was_hidden != e->hidden) feed_attention(e);
+    if (icon_changed || was_hidden != e->hidden) {
+        feed_attention(e);
+        UINT32 steady;
+        if (as_attention_tray_steady_hash(e->serial, &steady) &&
+            (!e->steady_icon || e->steady_hash != steady)) {
+            HICON candidate = NULL;
+            UINT candidate_gen = e->icon_gen;
+            if (!e->icon_blank && e->icon_hash == steady) {
+                candidate = e->icon;
+            } else if (old_icon && !old_blank && old_hash == steady) {
+                candidate = old_icon;
+                candidate_gen = old_gen;
+            }
+            HICON copy = candidate ? CopyIcon(candidate) : NULL;
+            if (copy) {
+                if (e->steady_icon) DestroyIcon(e->steady_icon);
+                e->steady_icon = copy;
+                e->steady_hash = steady;
+                e->steady_gen = candidate_gen;
+            }
+        }
+    }
+    if (old_icon) DestroyIcon(old_icon);
 }
 
 static LRESULT handle_notify_copydata(const COPYDATASTRUCT *cds)
@@ -619,12 +655,85 @@ static LRESULT handle_icon_identifier(const COPYDATASTRUCT *cds, WPARAM wp, LPAR
     RECT rc = g_icons[idx].screen_rect;
     if (IsRectEmpty(&rc)) return forward_to_explorer(WM_COPYDATA, wp, lp);
     if (id.dwMessage == 1) return MAKELRESULT((WORD)(SHORT)rc.left, (WORD)(SHORT)rc.top);
-    if (id.dwMessage == 2) return MAKELRESULT((WORD)(SHORT)rc.right, (WORD)(SHORT)rc.bottom);
+    /* Shell_NotifyIconGetRect adds the extent to the origin returned by part 1. */
+    if (id.dwMessage == 2) return MAKELRESULT((WORD)(rc.right - rc.left), (WORD)(rc.bottom - rc.top));
     return 0;
 }
 
 /* ---------------------------------------------------------------------- */
 /* Callbacks to owning apps                                                */
+
+static void stop_tray_popup_watch(void)
+{
+    if (g_tray_popup_hook) UnhookWinEvent(g_tray_popup_hook);
+    g_tray_popup_hook = NULL;
+    if (g_tray) KillTimer(g_tray, k_timer_tray_popup);
+}
+
+static BOOL tray_popup_target(RECT popup, RECT work, LONG anchor_y, RECT *target)
+{
+    LONG height = popup.bottom - popup.top;
+    LONG width = popup.right - popup.left;
+    if (height <= 0 || width <= 0 || width > work.right - work.left ||
+        height > work.bottom - anchor_y) return FALSE;
+
+    BOOL opens_above = popup.top < anchor_y;
+    BOOL opens_at_bottom = popup.top > anchor_y + height && popup.bottom >= work.bottom;
+    if (!opens_above && !opens_at_bottom) return FALSE;
+
+    OffsetRect(&popup, 0, anchor_y - popup.top);
+    *target = as_monitor_clamp_rect(popup, work);
+    return TRUE;
+}
+
+static void CALLBACK on_tray_popup_show(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
+    LONG object, LONG child, DWORD thread, DWORD time)
+{
+    (void)event;
+    (void)thread;
+    (void)time;
+    if (!g_tray_popup_hook || hook != g_tray_popup_hook || !hwnd || child != CHILDID_SELF ||
+        (object != OBJID_WINDOW && object != OBJID_CLIENT) || GetAncestor(hwnd, GA_ROOT) != hwnd) return;
+
+    wchar_t cls[96];
+    if (!IsWindowVisible(hwnd) || !GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) ||
+        wcscmp(cls, g_tray_popup_class) != 0) return;
+
+    RECT rc, target;
+    if (GetWindowRect(hwnd, &rc) && tray_popup_target(rc, g_tray_popup_work, g_tray_popup_anchor_y, &target)) {
+        if (SetWindowPos(hwnd, NULL, target.left, target.top, 0, 0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS)) {
+            as_log_info("tray: requested %ls popup move from (%ld,%ld) to (%ld,%ld)",
+                cls, rc.left, rc.top, target.left, target.top);
+        } else {
+            as_log_warn("tray: %ls popup move failed (%lu)", cls, GetLastError());
+        }
+    }
+    stop_tray_popup_watch();
+}
+
+static void watch_tray_popup(const AsTrayIcon *e, POINT pt)
+{
+    stop_tray_popup_watch();
+    if (!g_tray || !e->pid) return;
+    const wchar_t *exe = as_tray_exe_basename(e->exe_path);
+    /* These custom menus place themselves as if the tray were at the bottom. */
+    if (!_wcsicmp(exe, L"douyin_tray.exe")) g_tray_popup_class = L"LynxContextMenu";
+    else if (!_wcsicmp(exe, L"weixin.exe")) g_tray_popup_class = L"Qt51514QWindowPopupSaveBits";
+    else return;
+
+    MONITORINFO monitor = {0};
+    monitor.cbSize = sizeof(monitor);
+    if (!GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &monitor)) return;
+    g_tray_popup_work = monitor.rcWork;
+    g_tray_popup_anchor_y = max(monitor.rcWork.top, max(g_bar_rect.bottom, e->screen_rect.bottom));
+
+    g_tray_popup_hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, NULL, on_tray_popup_show,
+        e->pid, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    if (!g_tray_popup_hook || !SetTimer(g_tray, k_timer_tray_popup, k_tray_popup_timeout_ms, NULL)) {
+        stop_tray_popup_watch();
+    }
+}
 
 static void send_callback(const AsTrayIcon *e, UINT event, POINT pt)
 {
@@ -754,10 +863,12 @@ void as_tray_host_zone_mouse_ex(AsTrayZone zone, int index, UINT msg, POINT pt, 
         break;
     }
     case WM_RBUTTONDOWN:
+        watch_tray_popup(e, pt);
         if (e->pid) AllowSetForegroundWindow(e->pid);
         send_callback(e, WM_RBUTTONDOWN, pt);
         break;
     case WM_RBUTTONUP:
+        if (!g_tray_popup_hook) watch_tray_popup(e, pt);
         if (e->pid) AllowSetForegroundWindow(e->pid);
         send_callback(e, WM_RBUTTONUP, pt);
         if (e->version >= 3) send_callback(e, WM_CONTEXTMENU, pt);
@@ -843,6 +954,10 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return forward_to_explorer(WM_COPYDATA, wp, lp);
     }
     case WM_TIMER:
+        if (wp == k_timer_tray_popup) {
+            stop_tray_popup_watch();
+            return 0;
+        }
         if (wp == k_timer_hover) { on_hover_timer(); return 0; }
         if (wp == k_timer_log) {
             /* Some apps ignore a TaskbarCreated that arrives soon after a previous
@@ -957,6 +1072,7 @@ BOOL as_tray_host_start(HINSTANCE instance, HWND notify_hwnd, UINT notify_msg)
 void as_tray_host_stop(void)
 {
     if (!g_tray) return;
+    stop_tray_popup_watch();
     end_hover();
     as_tray_click_reset(&g_click_synth);
     as_tray_overflow_close();
@@ -1083,15 +1199,47 @@ const wchar_t *as_tray_host_key(AsTrayZone zone, int index)
     return e ? e->key : NULL;
 }
 
+void as_tray_host_set_attention_style(AsTrayAttentionStyle style)
+{
+    g_attention_style = style;
+}
+
+void as_tray_host_refresh_attention(void)
+{
+    rebuild_order_tables();
+}
+
+BOOL as_tray_host_has_attention(const AsTrayIcon *e)
+{
+    if (!e || (g_attention_style != AS_TRAY_ATTENTION_DOT && g_attention_style != AS_TRAY_ATTENTION_BOTH)) {
+        return FALSE;
+    }
+    AsAttentionState state;
+    return as_attention_get_for_tray(e->serial, &state);
+}
+
+HICON as_tray_host_display_icon(const AsTrayIcon *e)
+{
+    if (!e) return NULL;
+    BOOL blinking = as_attention_tray_flashing(e->serial, NULL);
+    BOOL steady = g_attention_style == AS_TRAY_ATTENTION_DOT || g_attention_style == AS_TRAY_ATTENTION_OFF;
+    if (blinking && steady && e->steady_icon) return e->steady_icon;
+    if (blinking && (e->hidden || !e->icon)) return blank_icon();
+    return e->icon;
+}
+
 const AsBitmap *as_tray_host_zone_bitmap(AsTrayZone zone, int index, int px)
 {
     AsTrayIcon *e = zone_entry(zone, index);
-    if (!e || !e->icon || px <= 0) return NULL;
-    if (e->bmp && e->bmp_px == px && e->bmp_gen == e->icon_gen) return e->bmp;
+    HICON icon = as_tray_host_display_icon(e);
+    if (!icon || px <= 0) return NULL;
+    UINT gen = icon == e->steady_icon ? e->steady_gen : e->icon_gen;
+    if (e->bmp && e->bmp_px == px && e->bmp_icon == icon && e->bmp_gen == gen) return e->bmp;
     if (e->bmp) { as_bitmap_destroy(e->bmp); e->bmp = NULL; }
-    e->bmp = as_bitmap_from_hicon(e->icon, px);
+    e->bmp = as_bitmap_from_hicon(icon, px);
     e->bmp_px = px;
-    e->bmp_gen = e->icon_gen;
+    e->bmp_gen = gen;
+    e->bmp_icon = icon;
     return e->bmp;
 }
 

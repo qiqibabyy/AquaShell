@@ -65,11 +65,19 @@ void as_config_init_defaults(AsConfig *cfg)
     cfg->dock.magnification_max_scale = 1.8;
     cfg->dock.magnification_range = 2;
     cfg->dock.auto_hide = FALSE;
+    if ((unsigned)cfg->dock.badge_style > AS_BADGE_DOT_ONLY) cfg->dock.badge_style = AS_BADGE_AUTO;
+    if ((unsigned)cfg->dock.badge_bounce > AS_BADGE_BOUNCE_OFF) cfg->dock.badge_bounce = AS_BADGE_BOUNCE_ONCE;
+    if ((unsigned)cfg->menu_bar.tray_attention_style > AS_TRAY_ATTENTION_OFF) {
+        cfg->menu_bar.tray_attention_style = AS_TRAY_ATTENTION_DOT;
+    }
     copy_ascii(cfg->dock.position, sizeof(cfg->dock.position), "bottom");
     cfg->dock.monitor = AS_MONITOR_PRIMARY;
     cfg->dock.show_running_indicator = TRUE;
     cfg->dock.jump_lists = TRUE;
     cfg->dock.jump_list_max_per_category = 10;
+    cfg->dock.badges = TRUE;
+    cfg->dock.badge_style = AS_BADGE_AUTO;
+    cfg->dock.badge_bounce = AS_BADGE_BOUNCE_ONCE;
     cfg->dock.show_recycle_bin = TRUE;
     cfg->dock.show_unpinned_running_apps = TRUE;
     cfg->dock.click_minimizes_if_frontmost = FALSE;
@@ -117,6 +125,7 @@ void as_config_init_defaults(AsConfig *cfg)
     lstrcpynW(cfg->menu_bar.clock_format, L"ddd M\x6708" L"d\x65E5 HH:mm", ARRAYSIZE(cfg->menu_bar.clock_format));
     cfg->menu_bar.show_seconds = FALSE;
     cfg->menu_bar.tray_icons = TRUE;
+    cfg->menu_bar.tray_attention_style = AS_TRAY_ATTENTION_DOT;
     cfg->menu_bar.tray_layout_count = 0;
     copy_ascii(cfg->menu_bar.tray_new_icon_placement, sizeof(cfg->menu_bar.tray_new_icon_placement), "visibleLeft");
     cfg->menu_bar.item_count = 5;
@@ -733,6 +742,18 @@ static BOOL parse_pinned_array(JsonReader *r, AsDockConfig *dock)
 
 static BOOL parse_wide_string_array(JsonReader *r, wchar_t *items, size_t stride_wchars, int max_items, int *out_count);
 
+static const char *const k_tray_attention_styles[] = { "dot", "passthrough", "both", "off" };
+static const char *const k_badge_styles[] = { "auto", "dotOnly" };
+static const char *const k_badge_bounces[] = { "once", "untilActive", "off" };
+
+static int config_option_index(const char *value, const char *const *options, int count)
+{
+    for (int i = 0; i < count; i++) {
+        if (ascii_icmp(value, options[i]) == 0) return i;
+    }
+    return 0;
+}
+
 static BOOL parse_badge_sources_field(const char *key, JsonReader *r, void *ctx)
 {
     AsDockConfig *d = (AsDockConfig *)ctx;
@@ -783,6 +804,17 @@ static BOOL parse_dock_field(const char *key, JsonReader *r, void *ctx)
     if (ascii_icmp(key, "showUnpinnedRunningApps") == 0) return jr_parse_bool(r, &d->show_unpinned_running_apps);
     if (ascii_icmp(key, "clickMinimizesIfFrontmost") == 0) return jr_parse_bool(r, &d->click_minimizes_if_frontmost);
     if (ascii_icmp(key, "pinned") == 0) return parse_pinned_array(r, d);
+    if (ascii_icmp(key, "badges") == 0) return jr_parse_bool(r, &d->badges);
+    if (ascii_icmp(key, "badgeStyle") == 0) {
+        if (!jr_parse_string_or_null_utf8(r, buf, sizeof(buf))) return FALSE;
+        d->badge_style = (AsBadgeStyle)config_option_index(buf, k_badge_styles, ARRAYSIZE(k_badge_styles));
+        return TRUE;
+    }
+    if (ascii_icmp(key, "badgeBounce") == 0) {
+        if (!jr_parse_string_or_null_utf8(r, buf, sizeof(buf))) return FALSE;
+        d->badge_bounce = (AsBadgeBounce)config_option_index(buf, k_badge_bounces, ARRAYSIZE(k_badge_bounces));
+        return TRUE;
+    }
     if (ascii_icmp(key, "badgeSources") == 0) return jr_parse_object(r, parse_badge_sources_field, d);
     if (ascii_icmp(key, "badgeTitleApps") == 0) {
         return parse_wide_string_array(r, &d->badge_title_apps[0][0], ARRAYSIZE(d->badge_title_apps[0]),
@@ -959,6 +991,12 @@ static BOOL parse_menubar_field(const char *key, JsonReader *r, void *ctx)
     if (ascii_icmp(key, "trayAttentionIgnore") == 0) {
         return parse_wide_string_array(r, &m->tray_attention_ignore[0][0], ARRAYSIZE(m->tray_attention_ignore[0]),
             AS_MAX_TRAY_ATTENTION_IGNORE, &m->tray_attention_ignore_count);
+    }
+    if (ascii_icmp(key, "trayAttentionStyle") == 0) {
+        if (!jr_parse_string_or_null_utf8(r, buf, sizeof(buf))) return FALSE;
+        m->tray_attention_style = (AsTrayAttentionStyle)config_option_index(buf, k_tray_attention_styles,
+            ARRAYSIZE(k_tray_attention_styles));
+        return TRUE;
     }
     if (ascii_icmp(key, "items") == 0) return parse_ascii_string_array(r, m->items, AS_MAX_MENUBAR_ITEMS, &m->item_count);
     return jr_skip_value(r);
@@ -1208,6 +1246,9 @@ size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t o
     jw_fmt(&w, "    \"jumpListMethod\": \"%s\",\r\n", cfg->dock.jump_list_method == AS_JUMP_LIST_COM ? "com" :
         (cfg->dock.jump_list_method == AS_JUMP_LIST_FILES ? "files" : "auto"));
     jw_fmt(&w, "    \"jumpListMaxPerCategory\": %d,\r\n", cfg->dock.jump_list_max_per_category);
+    jw_fmt(&w, "    \"badges\": %s,\r\n", cfg->dock.badges ? "true" : "false");
+    jw_fmt(&w, "    \"badgeStyle\": \"%s\",\r\n", k_badge_styles[cfg->dock.badge_style]);
+    jw_fmt(&w, "    \"badgeBounce\": \"%s\",\r\n", k_badge_bounces[cfg->dock.badge_bounce]);
     jw_fmt(&w, "    \"showRecycleBin\": %s,\r\n", cfg->dock.show_recycle_bin ? "true" : "false");
     jw_fmt(&w, "    \"showUnpinnedRunningApps\": %s,\r\n", cfg->dock.show_unpinned_running_apps ? "true" : "false");
     jw_fmt(&w, "    \"clickMinimizesIfFrontmost\": %s,\r\n", cfg->dock.click_minimizes_if_frontmost ? "true" : "false");
@@ -1253,6 +1294,7 @@ size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t o
     jw_cstr(&w, "    \"clockFormat\": "); jw_escaped_wide(&w, cfg->menu_bar.clock_format); jw_cstr(&w, ",\r\n");
     jw_fmt(&w, "    \"showSeconds\": %s,\r\n", cfg->menu_bar.show_seconds ? "true" : "false");
     jw_fmt(&w, "    \"trayIcons\": %s,\r\n", cfg->menu_bar.tray_icons ? "true" : "false");
+    jw_fmt(&w, "    \"trayAttentionStyle\": \"%s\",\r\n", k_tray_attention_styles[cfg->menu_bar.tray_attention_style]);
     jw_cstr(&w, "    \"trayNewIconPlacement\": "); jw_escaped_utf8(&w, cfg->menu_bar.tray_new_icon_placement); jw_cstr(&w, ",\r\n");
     jw_cstr(&w, "    \"trayAttentionIgnore\": [");
     for (int i = 0; i < cfg->menu_bar.tray_attention_ignore_count; i++) {

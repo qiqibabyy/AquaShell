@@ -29,6 +29,7 @@ typedef struct {
 typedef enum {
     FX_NONE = 0,
     FX_BOUNCING,
+    FX_BADGE_BOUNCING,
     FX_BOUNCE_LANDING,
     FX_SHAKING
 } ItemFxKind;
@@ -44,11 +45,22 @@ typedef struct {
     float offset_y;
 } ItemFx;
 
+typedef struct {
+    AsVisual *visual;
+    SIZE size;
+    int rendered_count;
+    int rendered_icon_size;
+    UINT rendered_dpi;
+    BOOL active;
+    float x, y, icon_size, opacity;
+} DockBadge;
+
 static AsWindow *g_win;
 static AsVisual *g_tray_visual;
 static AsVisual *g_sep_visuals[k_max_separators];
 static AsVisual *g_icon_visuals[k_max_items];
 static AsVisual *g_dot_visuals[k_max_items];
+static DockBadge g_badges[k_max_items];
 static AsVisual *g_leaving_visuals[k_max_leaving];
 static LeavingGhost g_leaving[k_max_leaving];
 static AsVisual *g_tooltip_visual;
@@ -82,6 +94,9 @@ static BOOL g_mag_enabled = TRUE;
 static double g_mag_max_scale = 1.8;
 static int g_mag_range = 2;
 static BOOL g_show_dots = TRUE;
+static BOOL g_show_badges = TRUE;
+static AsBadgeStyle g_badge_style;
+static AsBadgeBounce g_badge_bounce;
 static BOOL g_auto_hide = FALSE;
 static int g_icon_tex_px;
 static int g_dot_pad_px;
@@ -291,7 +306,7 @@ static void update_tooltip_visual(const wchar_t *text, int center_x, int icon_to
             g_tooltip_visual,
             text,
             style,
-            px(10), px(4), px(25), (float)px(7),
+            px(10) + 2, 0, px(25), (float)px(7), 1.0f,
             bg, bd, &g_tooltip_size);
         lstrcpynW(g_rendered_tooltip_text, text, ARRAYSIZE(g_rendered_tooltip_text));
     }
@@ -398,6 +413,72 @@ static void sync_input_region(const RECT *tray_rc, int hide_shift_px)
     }
 }
 
+static void update_badge_visual(int idx)
+{
+    DockBadge *badge = &g_badges[idx];
+    const AsDockItem *item = &g_items[idx];
+    int count = item->badge_count;
+    BOOL active = g_show_badges && (count > 0 || item->badge_dot);
+    const wchar_t *key = effective_item_key(item);
+    ItemFx *fx = find_fx(key);
+    if (!active) {
+        if (fx && fx->kind == FX_BADGE_BOUNCING) fx->kind = FX_NONE;
+        badge->active = FALSE;
+        as_visual_set_visible(badge->visual, FALSE);
+        return;
+    }
+
+    if (!badge->active && !fx && g_badge_bounce != AS_BADGE_BOUNCE_OFF &&
+        g_animate && !g_hidden_target && g_hide_t < 0.05f && !g_dragging &&
+        IsWindowVisible(as_window_hwnd(g_win))) {
+        fx = find_or_add_fx(key);
+        fx->kind = FX_BADGE_BOUNCING;
+        g_animating = TRUE;
+    }
+    badge->active = TRUE;
+    if (badge->icon_size <= 0) return;
+
+    if (!badge->visual) badge->visual = as_visual_create(g_win);
+    if (!badge->visual) return;
+    if (g_badge_style == AS_BADGE_DOT_ONLY) count = 0;
+    if (count > 99) count = 100;
+    if (badge->rendered_dpi != g_dpi || badge->rendered_count != count ||
+        badge->rendered_icon_size != g_icon_size) {
+        int diameter = count > 0
+            ? max(px(18), (int)roundf(px(g_icon_size) * 0.36f))
+            : max(px(10), (int)roundf(px(g_icon_size) * 0.22f));
+        AsColor red = as_rgba(255, 59, 48, 255);
+        AsColor outline = as_rgba(255, 245, 245, 240);
+        if (count > 0) {
+            wchar_t text[5];
+            if (count == 100) lstrcpynW(text, L"99+", ARRAYSIZE(text));
+            else swprintf(text, ARRAYSIZE(text), L"%d", count);
+            AsTextStyle style = { L"Segoe UI", max((float)px(10), diameter * 0.6f),
+                700, as_rgba(255, 255, 255, 255), AS_TEXT_ALIGN_CENTER, FALSE };
+            if (!as_visual_render_pill_label(badge->visual, text, style, px(5), diameter, diameter,
+                    diameter * 0.5f, (float)px(1), red, outline, &badge->size)) return;
+        } else {
+            if (!as_visual_render_round_rect_in_canvas(badge->visual, diameter, diameter, 0, 0,
+                    (float)diameter, (float)diameter, diameter * 0.5f, red, outline, (float)px(1))) return;
+            badge->size = (SIZE){ diameter, diameter };
+        }
+        badge->rendered_dpi = g_dpi;
+        badge->rendered_count = count;
+        badge->rendered_icon_size = g_icon_size;
+    }
+
+    float scale = badge->icon_size / px(g_icon_size);
+    float w = badge->size.cx * scale;
+    float h = badge->size.cy * scale;
+    /* Stay within the icon's existing window region, including its 2 px margin. */
+    float x = fminf(badge->x + badge->icon_size * 0.88f - w * 0.5f,
+        badge->x + badge->icon_size + 1.0f - w);
+    float y = fmaxf(badge->y + badge->icon_size * 0.12f - h * 0.5f, badge->y - 1.0f);
+    as_visual_set_transform(badge->visual, roundf(x), roundf(y), scale, scale);
+    as_visual_set_opacity(badge->visual, badge->opacity);
+    as_visual_set_visible(badge->visual, TRUE);
+}
+
 static void commit_visual_layout(void)
 {
     if (!g_win || g_dimensions.cx <= 0 || g_dimensions.cy <= 0) return;
@@ -452,12 +533,14 @@ static void commit_visual_layout(void)
     int sep_used = 0;
 
     const wchar_t *tooltip_text = NULL;
+    wchar_t badge_tooltip[160];
     int tooltip_cx = 0, tooltip_top = 0;
 
     for (int i = g_item_count; i < k_max_items; i++) {
         as_visual_set_visible(g_icon_visuals[i], FALSE);
         as_visual_set_hit_box(g_icon_visuals[i], -1, (RECT){0});
         as_visual_set_visible(g_dot_visuals[i], FALSE);
+        as_visual_set_visible(g_badges[i].visual, FALSE);
     }
 
     for (int slot = 0; slot < g_item_count; slot++) {
@@ -502,6 +585,12 @@ static void commit_visual_layout(void)
         as_visual_set_opacity(g_icon_visuals[idx], opacity);
         as_visual_set_transform(g_icon_visuals[idx], icon_x, top, tex_scale, tex_scale);
         as_visual_set_visible(g_icon_visuals[idx], TRUE);
+        DockBadge *badge = &g_badges[idx];
+        badge->x = icon_x;
+        badge->y = top;
+        badge->icon_size = size_f;
+        badge->opacity = opacity;
+        update_badge_visual(idx);
 
         g_item_icon_rc[idx] = (RECT){
             (LONG)floorf(icon_x),
@@ -533,6 +622,16 @@ static void commit_visual_layout(void)
             tooltip_top = (int)floorf(top);
         } else if (!g_dragging && g_hovered == idx) {
             tooltip_text = it->label;
+            if (tooltip_text && badge->active) {
+                if (it->badge_count > 0 && g_badge_style == AS_BADGE_AUTO) {
+                    swprintf(badge_tooltip, ARRAYSIZE(badge_tooltip),
+                        L"%.120ls\uFF0C%d \u6761\u65B0\u6D88\u606F", tooltip_text, it->badge_count);
+                } else {
+                    swprintf(badge_tooltip, ARRAYSIZE(badge_tooltip),
+                        L"%.120ls\uFF0C\u6709\u65B0\u6D88\u606F", tooltip_text);
+                }
+                tooltip_text = badge_tooltip;
+            }
             tooltip_cx = (int)roundf(icon_x) + size_i / 2;
             tooltip_top = (int)floorf(top);
         }
@@ -638,7 +737,7 @@ BOOL as_dock_view_init(HWND hwnd, const AsDockItem *dock_items, int count)
 }
 
 void as_dock_view_configure(int icon_size, BOOL mag_enabled, double mag_max_scale, int mag_range,
-    BOOL show_dots, BOOL auto_hide)
+    BOOL show_dots, BOOL auto_hide, BOOL badges, AsBadgeStyle badge_style, AsBadgeBounce badge_bounce)
 {
     int clamped_icon = (icon_size == 36 || icon_size == 64) ? icon_size : 48;
     double clamped_scale = mag_max_scale < 1.4 ? 1.4 : (mag_max_scale > 2.2 ? 2.2 : mag_max_scale);
@@ -653,6 +752,9 @@ void as_dock_view_configure(int icon_size, BOOL mag_enabled, double mag_max_scal
     g_mag_max_scale = clamped_scale;
     g_mag_range = clamped_range;
     g_show_dots = show_dots;
+    g_show_badges = badges;
+    g_badge_style = badge_style;
+    g_badge_bounce = badge_bounce;
     g_auto_hide = auto_hide;
 
     if (!g_auto_hide && (g_hidden_target || g_hide_t > 0.0f)) {
@@ -697,9 +799,12 @@ void as_dock_view_set_items(const AsDockItem *dock_items, int count)
     static wchar_t prev_bmp_keys[k_max_items][AS_PATH_CAP];
     static wchar_t prev_item_keys[k_max_items][AS_PATH_CAP];
     int prev_count = g_item_count;
+    BOOL prev_badge_active[k_max_items];
     AsBitmap *prev_bitmaps[k_max_items];
     for (int i = 0; i < k_max_items; i++) {
         prev_bitmaps[i] = g_bitmaps[i];
+        prev_badge_active[i] = g_badges[i].active;
+        g_badges[i].active = FALSE;
         lstrcpynW(prev_bmp_keys[i], g_bitmap_keys[i], AS_PATH_CAP);
         lstrcpynW(prev_item_keys[i], g_item_keys[i], AS_PATH_CAP);
         g_bitmaps[i] = NULL;
@@ -724,6 +829,7 @@ void as_dock_view_set_items(const AsDockItem *dock_items, int count)
             for (int p = 0; p < prev_count; p++) {
                 if (_wcsicmp(prev_item_keys[p], ikey) == 0) {
                     existed_before = TRUE;
+                    g_badges[i].active = prev_badge_active[p];
                     break;
                 }
             }
@@ -786,6 +892,25 @@ void as_dock_view_refresh_indicators(const AsDockItem *dock_items, int count)
     if (!g_win || count != g_item_count) return;
     g_items = dock_items;
     commit_visual_layout();
+}
+
+void as_dock_view_refresh_badges(const AsDockItem *dock_items, int count)
+{
+    if (!g_win || count != g_item_count) return;
+    g_items = dock_items;
+    for (int i = 0; i < count; i++) update_badge_visual(i);
+    as_window_commit(g_win);
+}
+
+void as_dock_view_acknowledge_badge(const AsAppIdentity *app)
+{
+    for (int i = 0; i < g_item_count; i++) {
+        ItemFx *fx = find_fx(effective_item_key(&g_items[i]));
+        if (!fx || fx->kind != FX_BADGE_BOUNCING || g_badge_bounce != AS_BADGE_BOUNCE_UNTIL_ACTIVE) continue;
+        AsAppIdentity item;
+        as_apps_dock_item_identity(&g_items[i], &item);
+        if (as_attention_match(&item, app)) fx->kind = FX_NONE;
+    }
 }
 
 void as_dock_view_layout(HWND window, const RECT *work, UINT new_dpi, BOOL new_dark, BOOL animations)
@@ -1302,9 +1427,15 @@ static void step_fx(float dt, BOOL *inout_moving)
     int i = 0;
     while (i < g_fx_count) {
         ItemFx *fx = &g_fx[i];
-        if (fx->kind == FX_BOUNCING) {
+        if (fx->kind == FX_BOUNCING || fx->kind == FX_BADGE_BOUNCING) {
             fx->elapsed += dt;
-            if (fx->elapsed >= 8.0f) {
+            if (fx->kind == FX_BADGE_BOUNCING && (!g_animate || !g_show_badges ||
+                    g_hidden_target || g_badge_bounce == AS_BADGE_BOUNCE_OFF ||
+                    fx->elapsed >= (g_badge_bounce == AS_BADGE_BOUNCE_ONCE ? 0.50f : 10.0f))) {
+                remove_fx_at(i);
+                continue;
+            }
+            if (fx->kind == FX_BOUNCING && fx->elapsed >= 8.0f) {
                 /* PRD A6: hard stop at 8 s */
                 fx->kind = FX_BOUNCE_LANDING;
                 fx->land_start_y = fx->offset_y;
@@ -1445,9 +1576,54 @@ BOOL as_dock_view_is_animating(void)
 
 void as_dock_view_set_topmost(BOOL topmost, BOOL hide_when_not_topmost)
 {
+    if (!topmost && hide_when_not_topmost) {
+        for (int i = 0; i < g_fx_count; i++) {
+            if (g_fx[i].kind == FX_BADGE_BOUNCING) g_fx[i].kind = FX_NONE;
+        }
+    }
     if (g_win) {
         as_window_set_topmost(g_win, topmost, hide_when_not_topmost);
     }
+}
+
+static BOOL selftest_badges(HWND window)
+{
+    const AsDockItem *original = g_items;
+    AsDockItem *items = (AsDockItem *)malloc((size_t)g_item_count * sizeof(*items));
+    HRGN before = CreateRectRgn(0, 0, 0, 0);
+    HRGN after = CreateRectRgn(0, 0, 0, 0);
+    BOOL ok = items && before && after && GetWindowRgn(window, before) != ERROR;
+    if (ok) {
+        BOOL badges = g_show_badges;
+        AsBadgeStyle style = g_badge_style;
+        g_show_badges = TRUE;
+        g_badge_style = AS_BADGE_AUTO;
+        memcpy(items, original, (size_t)g_item_count * sizeof(*items));
+        items[0].badge_count = 120;
+        items[0].badge_dot = FALSE;
+        items[1].badge_count = 0;
+        items[1].badge_dot = TRUE;
+        as_dock_view_refresh_badges(items, g_item_count);
+        ok = g_badges[0].visual && g_badges[0].rendered_count == 100 &&
+            g_badges[0].size.cx > g_badges[0].size.cy &&
+            g_badges[1].visual && g_badges[1].rendered_count == 0 &&
+            g_badges[1].size.cx == g_badges[1].size.cy &&
+            as_dock_view_hit(g_item_icon_rc[0].left + 2, g_item_icon_rc[0].top + 2) == 0 &&
+            GetWindowRgn(window, after) != ERROR && EqualRgn(before, after);
+        g_badge_style = AS_BADGE_DOT_ONLY;
+        as_dock_view_refresh_badges(items, g_item_count);
+        ok = ok && g_badges[0].rendered_count == 0 && g_badges[0].size.cx == g_badges[0].size.cy;
+        g_show_badges = FALSE;
+        as_dock_view_refresh_badges(items, g_item_count);
+        ok = ok && !g_badges[0].active && !g_badges[1].active;
+        g_show_badges = badges;
+        g_badge_style = style;
+        as_dock_view_refresh_badges(original, g_item_count);
+    }
+    free(items);
+    if (before) DeleteObject(before);
+    if (after) DeleteObject(after);
+    return ok;
 }
 
 static BOOL selftest_running_pin_drop(void)
@@ -1506,6 +1682,7 @@ BOOL as_dock_view_selftest(HWND window, const RECT *work)
         }
         if (found_first != 0) return FALSE;
         if (!as_dock_view_nchit(hit_x, probe_y)) return FALSE;
+        if (!selftest_badges(window)) return FALSE;
         if (!selftest_running_pin_drop()) return FALSE;
     }
 
@@ -1614,6 +1791,7 @@ void as_dock_view_shutdown(void)
     for (int i = 0; i < k_max_items; i++) {
         g_icon_visuals[i] = NULL;
         g_dot_visuals[i] = NULL;
+        g_badges[i] = (DockBadge){0};
     }
     g_animating = FALSE;
     g_fx_count = 0;
