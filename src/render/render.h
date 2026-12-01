@@ -36,6 +36,29 @@ typedef struct {
 } AsTextStyle;
 
 typedef struct {
+    int accent_state;           /* 0 off, 3 blur behind, 4 acrylic */
+    AsColor gradient;           /* accent tint */
+    BOOL dark_frame;
+    AsCornerPreference corners;
+} AsBackdropSpec;
+
+typedef struct {
+    float radius;
+    AsColor fill;
+    AsColor border;
+    float border_px;
+    float shadow_alpha;         /* 0..1 */
+    float shadow_blur_px;
+    float shadow_offset_y;
+    float noise;                /* 0..1, tiled 64x64 noise generated once per process */
+    float highlight;            /* 0..1, liquid glass */
+    float edge;                 /* 0..1, liquid glass */
+    float dp;                   /* physical px per dp */
+    BOOL dark;
+    BOOL bar;                   /* full-width bar: border and edge band on the bottom edge only */
+} AsPlateSpec;
+
+typedef struct {
     int live_windows;
     int live_visuals;
     int live_bitmaps;
@@ -76,7 +99,9 @@ HWND as_window_hwnd(const AsWindow *win);
 void as_window_place_physical(AsWindow *win, RECT physical_rc, BOOL topmost);
 void as_window_set_topmost(AsWindow *win, BOOL topmost, BOOL hide_when_not_topmost);
 BOOL as_window_set_acrylic(AsWindow *win, AsColor tint, BOOL dark_frame, AsCornerPreference corners);
+BOOL as_window_set_backdrop(AsWindow *win, const AsBackdropSpec *spec);
 BOOL as_window_has_acrylic(const AsWindow *win);
+int as_window_backdrop_state(const AsWindow *win);
 void as_window_set_root_transform(AsWindow *win, float opacity, float scale, float center_x, float center_y);
 BOOL as_window_commit(AsWindow *win);
 int as_window_hit_test(const AsWindow *win, POINT client_pt, RECT *out_hit_rect);
@@ -97,8 +122,14 @@ BOOL as_visual_render_round_rect_in_canvas(AsVisual *visual, int canvas_w, int c
     float rx, float ry, float rw, float rh, float radius,
     AsColor fill, AsColor border, float border_px);
 BOOL as_visual_render_circle(AsVisual *visual, int diameter_px, AsColor fill);
+/* Material plate at (x, y, w, h) on a canvas_w x canvas_h surface; the shadow is drawn in the margin */
+BOOL as_visual_render_plate(AsVisual *visual, int canvas_w, int canvas_h,
+    float x, float y, float w, float h, const AsPlateSpec *spec);
 BOOL as_visual_render_bitmap(AsVisual *visual, const AsBitmap *bmp, int target_w, int target_h);
 BOOL as_visual_render_text(AsVisual *visual, int w, int h, const wchar_t *text, AsTextStyle style);
+/* shadow.a == 0: none; otherwise the text is first drawn 1 px lower in the shadow colour */
+BOOL as_visual_render_text_ex(AsVisual *visual, int w, int h, const wchar_t *text, AsTextStyle style,
+    AsColor shadow);
 BOOL as_visual_render_wrapped_text(AsVisual *visual, int w, int h, const wchar_t *text, AsTextStyle style);
 BOOL as_visual_render_pill_label(AsVisual *visual, const wchar_t *text, AsTextStyle style,
     int pad_x, int min_width, int height_px, float radius, float border_px,
@@ -119,6 +150,9 @@ BOOL as_visual_render_calendar_grid(AsVisual *visual, int w, int h,
 BOOL as_visual_render_icon_and_text(AsVisual *visual, int w, int h,
     wchar_t glyph, float glyph_px, AsColor glyph_color, int glyph_box_w,
     const wchar_t *text, AsTextStyle text_style, int text_left_x, BOOL glyph_on_right);
+BOOL as_visual_render_icon_and_text_ex(AsVisual *visual, int w, int h,
+    wchar_t glyph, float glyph_px, AsColor glyph_color, int glyph_box_w,
+    const wchar_t *text, AsTextStyle text_style, int text_left_x, BOOL glyph_on_right, AsColor shadow);
 BOOL as_visual_render_launchpad_tile(AsVisual *visual, int w, int h,
     const AsBitmap *icon, int icon_px, const wchar_t *name,
     int hl_start, int hl_len, BOOL hovered, BOOL selected,

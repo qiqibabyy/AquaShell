@@ -2,6 +2,7 @@
 #define AQUASHELL_CORE_CONFIG_H
 
 #include "../native/win32_common.h"
+#include "../ui/surface_style.h"
 
 enum {
     AS_CONFIG_SCHEMA_VERSION = 1,
@@ -13,6 +14,7 @@ enum {
     AS_MAX_BADGE_ALIASES = 16,
     AS_MAX_SPOTLIGHT_PATHS = 16,
     AS_MAX_RECENT_APPS = 20,
+    AS_MAX_USER_PRESETS = 12,
     AS_CONFIG_EXTRA_JSON_CAP = 8192
 };
 
@@ -157,8 +159,30 @@ typedef struct {
 } AsRecentConfig;
 
 typedef struct {
+    char id[24];
+    wchar_t name[48];
+    AsSurfaceStyle menu_bar;
+    AsSurfaceStyle dock;
+    int dock_icon_size;
+    double dock_magnification_max_scale;
+    char dock_padding[12];   /* "compact" | "standard" | "roomy" */
+    int menu_bar_height;
+} AsAppearancePreset;
+
+typedef struct {
+    BOOL linked;             /* Settings edits menu bar and Dock together */
+    AsSurfaceStyle menu_bar;
+    AsSurfaceStyle dock;
+    char preset[32];         /* built-in or user preset id, "custom" when edited */
+    AsAppearancePreset user_presets[AS_MAX_USER_PRESETS];
+    int user_preset_count;
+    char accent_color[16];   /* "system" | "#RRGGBB" */
+} AsAppearanceConfig;
+
+typedef struct {
     int schema_version;
     AsGeneralConfig general;
+    AsAppearanceConfig appearance;
     AsDockConfig dock;
     AsMenuBarConfig menu_bar;
     AsLaunchpadConfig launchpad;

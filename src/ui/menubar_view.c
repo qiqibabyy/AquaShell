@@ -67,6 +67,18 @@ static int g_bar_w;
 static int g_bar_h;
 static int g_hovered_slot = -1;
 
+static AsSurfaceStyle g_style;
+static AsSurfaceEnv g_env;
+static BOOL g_style_set;
+static BOOL g_composition_failed;
+static AsSurfaceResolved g_res;
+static BOOL g_fg_light;
+static BOOL g_assets_loaded;
+static BOOL g_assets_fg_light;
+static int g_applied_state = -1;
+static AsColor g_applied_gradient;
+static BOOL g_applied_dark;
+
 /* Ordered right-side items (left-to-right order in config; laid out right-to-left) */
 static AsMenuBarSlot g_right_order[AS_MAX_MENUBAR_ITEMS] = {
     AS_BAR_FOCUS, AS_BAR_VOLUME, AS_BAR_NETWORK, AS_BAR_BATTERY, AS_BAR_CONTROL, AS_BAR_CLOCK
@@ -96,11 +108,6 @@ static AsColor fallback_bg_for_theme(BOOL dark)
     return dark ? as_rgba(29, 29, 31, 240) : as_rgba(245, 245, 247, 244);
 }
 
-static AsColor acrylic_tint_for_theme(BOOL dark)
-{
-    return dark ? as_rgba(29, 29, 31, 186) : as_rgba(245, 245, 247, 198);
-}
-
 static AsBitmap *load_bar_asset(const wchar_t *name)
 {
     wchar_t path[AS_PATH_CAP];
@@ -113,8 +120,62 @@ static void reload_theme_bitmaps(void)
     if (g_logo_bmp) { as_bitmap_destroy(g_logo_bmp); g_logo_bmp = NULL; }
     if (g_control_bmp) { as_bitmap_destroy(g_control_bmp); g_control_bmp = NULL; }
 
-    g_logo_bmp = load_bar_asset(g_dark ? L"menu-logo-dark.png" : L"menu-logo-light.png");
-    g_control_bmp = load_bar_asset(g_dark ? L"menu-controls-dark.png" : L"menu-controls-light.png");
+    /* The "-dark" assets are the light glyphs drawn for dark backgrounds */
+    g_logo_bmp = load_bar_asset(g_fg_light ? L"menu-logo-dark.png" : L"menu-logo-light.png");
+    g_control_bmp = load_bar_asset(g_fg_light ? L"menu-controls-dark.png" : L"menu-controls-light.png");
+    g_assets_loaded = TRUE;
+    g_assets_fg_light = g_fg_light;
+}
+
+static BOOL colors_equal(AsColor a, AsColor b)
+{
+    return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
+}
+
+static void sync_surface(void)
+{
+    if (!g_win) return;
+    if (!g_style_set) {
+        as_surface_style_defaults(&g_style, FALSE);
+        as_surface_env_defaults(&g_env, g_dark);
+        g_style_set = TRUE;
+    }
+    AsSurfaceEnv env = g_env;
+    env.dark_theme = g_dark;
+    if (g_composition_failed) env.composition_failed = TRUE;
+
+    AsSurfaceResolved res;
+    as_surface_resolve(&g_style, &env, FALSE, g_dpi, &res);
+    if (res.accent_state != g_applied_state || g_applied_dark != g_dark ||
+        !colors_equal(res.accent_gradient, g_applied_gradient)) {
+        AsBackdropSpec spec = { res.accent_state, res.accent_gradient, g_dark, AS_CORNER_DO_NOT_ROUND };
+        if (!as_window_set_backdrop(g_win, &spec) && res.accent_state != 0) {
+            g_composition_failed = TRUE;
+            env.composition_failed = TRUE;
+            as_surface_resolve(&g_style, &env, FALSE, g_dpi, &res);
+            spec.accent_state = res.accent_state;
+            spec.gradient = res.accent_gradient;
+            as_window_set_backdrop(g_win, &spec);
+        }
+        g_applied_state = res.accent_state;
+        g_applied_gradient = res.accent_gradient;
+        g_applied_dark = g_dark;
+    }
+    g_res = res;
+    g_fg_light = res.text_is_light;
+    if (!g_assets_loaded || g_assets_fg_light != g_fg_light) reload_theme_bitmaps();
+}
+
+static BOOL bar_text(AsVisual *visual, int w, int h, const wchar_t *text, AsTextStyle style)
+{
+    return as_visual_render_text_ex(visual, w, h, text, style, g_res.text_shadow);
+}
+
+static BOOL bar_glyph(AsVisual *visual, int w, int h, wchar_t glyph, float glyph_px, AsColor glyph_color,
+    int glyph_box_w, const wchar_t *text, AsTextStyle text_style, int text_left_x, BOOL glyph_on_right)
+{
+    return as_visual_render_icon_and_text_ex(visual, w, h, glyph, glyph_px, glyph_color, glyph_box_w,
+        text, text_style, text_left_x, glyph_on_right, g_res.text_shadow);
 }
 
 static void update_hover_pill(void)
@@ -149,7 +210,7 @@ static void update_hover_pill(void)
     }
     AsColor fill = drag_chev_hl
         ? (g_dark ? as_rgba(10, 132, 255, 115) : as_rgba(0, 122, 255, 72))
-        : (g_dark ? as_rgba(255, 255, 255, 30) : as_rgba(0, 0, 0, 20));
+        : (g_fg_light ? as_rgba(255, 255, 255, 30) : as_rgba(0, 0, 0, 20));
     as_visual_render_round_rect_in_canvas(
         g_hover_visual, w, h, 0.0f, 0.0f, (float)w, (float)h,
         (float)px(5), fill, as_rgba(0, 0, 0, 0), 0.0f);
@@ -470,7 +531,7 @@ static void layout_tray_icons(int *right, int brand_w, AsColor fg, AsTextStyle l
         if (bmp) {
             as_visual_render_bitmap(g_tray_visuals[s], bmp, icon_px, icon_px);
         } else {
-            as_visual_render_icon_and_text(g_tray_visuals[s], icon_px, g_bar_h,
+            bar_glyph(g_tray_visuals[s], icon_px, g_bar_h,
                 0xE946, (float)px(14), fg, icon_px, NULL, label_style, 0, FALSE);
         }
 
@@ -536,9 +597,9 @@ static void layout_tray_icons(int *right, int brand_w, AsColor fg, AsTextStyle l
         g_chevron_rect = hit;
         g_chevron_temp_for_drag = show_temp_chev;
         AsColor chev_fg = show_temp_chev
-            ? (g_dark ? as_rgba(238, 238, 240, 175) : as_rgba(20, 20, 22, 165))
+            ? (g_fg_light ? as_rgba(238, 238, 240, 175) : as_rgba(20, 20, 22, 165))
             : fg;
-        as_visual_render_icon_and_text(g_chevron_visual, px(12), g_bar_h,
+        bar_glyph(g_chevron_visual, px(12), g_bar_h,
             0xE70D, (float)px(10), chev_fg, px(12), NULL, label_style, 0, FALSE);
         as_visual_set_transform(g_chevron_visual, (float)(hit.left + (chev_w - px(12)) / 2), 0.0f, 1.0f, 1.0f);
         as_visual_set_hit_box(g_chevron_visual, overflow ? AS_BAR_TRAY_CHEVRON : -1, hit);
@@ -563,7 +624,7 @@ static void layout_tray_icons(int *right, int brand_w, AsColor fg, AsTextStyle l
         if (dbmp) {
             as_visual_render_bitmap(g_drag_visual, dbmp, icon_px, icon_px);
         } else {
-            as_visual_render_icon_and_text(g_drag_visual, icon_px, g_bar_h,
+            bar_glyph(g_drag_visual, icon_px, g_bar_h,
                 0xE946, (float)px(14), fg, icon_px, NULL, label_style, 0, FALSE);
         }
         int clamp_left = (overflow || show_temp_chev) ? g_chevron_rect.left : base_left_of_slots;
@@ -733,13 +794,21 @@ static void rebuild_menubar_visuals(void)
         as_visual_set_hit_box(g_slot_visuals[i], -1, (RECT){0});
     }
 
-    AsColor fg = text_color_for_theme(g_dark);
-    AsColor hairline = g_dark ? as_rgba(255, 255, 255, 34) : as_rgba(0, 0, 0, 28);
-    AsColor bg_fill = as_window_has_acrylic(g_win)
-        ? as_rgba(0, 0, 0, 0)
-        : fallback_bg_for_theme(g_dark);
+    sync_surface();
+    AsColor fg = g_res.text;
 
-    as_visual_render_solid_bar(g_bg_visual, g_bar_w, g_bar_h, bg_fill, hairline);
+    AsPlateSpec plate;
+    memset(&plate, 0, sizeof(plate));
+    plate.fill = g_res.fill;
+    plate.border = g_res.border;
+    plate.border_px = 1.0f;
+    plate.noise = g_res.noise;
+    plate.highlight = g_res.highlight;
+    plate.edge = g_res.edge;
+    plate.dp = (float)g_dpi / 96.0f;
+    plate.dark = g_dark;
+    plate.bar = TRUE;
+    as_visual_render_plate(g_bg_visual, g_bar_w, g_bar_h, 0.0f, 0.0f, (float)g_bar_w, (float)g_bar_h, &plate);
     as_visual_set_transform(g_bg_visual, 0.0f, 0.0f, 1.0f, 1.0f);
 
     AsTextStyle label_style = {
@@ -769,7 +838,7 @@ static void rebuild_menubar_visuals(void)
         as_visual_set_transform(g_slot_visuals[AS_BAR_LOGO],
             (float)px(17), (float)((g_bar_h - logo_sz) / 2), 1.0f, 1.0f);
     } else {
-        as_visual_render_icon_and_text(g_slot_visuals[AS_BAR_LOGO], px(33), g_bar_h,
+        bar_glyph(g_slot_visuals[AS_BAR_LOGO], px(33), g_bar_h,
             0xEA90, (float)px(15), fg, px(33), NULL, label_style, 0, FALSE);
         as_visual_set_transform(g_slot_visuals[AS_BAR_LOGO], (float)px(8), 0.0f, 1.0f, 1.0f);
     }
@@ -785,7 +854,7 @@ static void rebuild_menubar_visuals(void)
             as_visual_measure_text(g_clock_text, label_style, 400.0f, (float)g_bar_h, &clock_sz);
             int clock_w = clock_sz.cx + 2;
             place_right_slot(AS_BAR_CLOCK, &right, g_bar_h, clock_w);
-            as_visual_render_text(g_slot_visuals[AS_BAR_CLOCK], clock_w, g_bar_h, g_clock_text, label_style);
+            bar_text(g_slot_visuals[AS_BAR_CLOCK], clock_w, g_bar_h, g_clock_text, label_style);
             break;
         }
         case AS_BAR_CONTROL: {
@@ -800,7 +869,7 @@ static void rebuild_menubar_visuals(void)
                 as_visual_set_transform(g_slot_visuals[AS_BAR_CONTROL],
                     (float)(ctrl_hit.left + ctrl_pad), (float)((g_bar_h - ctrl_sz) / 2), 1.0f, 1.0f);
             } else {
-                as_visual_render_icon_and_text(g_slot_visuals[AS_BAR_CONTROL], ctrl_sz, g_bar_h,
+                bar_glyph(g_slot_visuals[AS_BAR_CONTROL], ctrl_sz, g_bar_h,
                     0xE9E9, (float)px(15), fg, ctrl_sz, NULL, label_style, 0, FALSE);
                 as_visual_set_transform(g_slot_visuals[AS_BAR_CONTROL], (float)(ctrl_hit.left + ctrl_pad), 0.0f, 1.0f, 1.0f);
             }
@@ -817,7 +886,7 @@ static void rebuild_menubar_visuals(void)
                 wchar_t bat_glyph = as_status_battery_glyph(g_battery_percent, g_charging);
 
                 place_right_slot(AS_BAR_BATTERY, &right, g_bar_h, bat_w);
-                as_visual_render_icon_and_text(g_slot_visuals[AS_BAR_BATTERY], bat_w, g_bar_h,
+                bar_glyph(g_slot_visuals[AS_BAR_BATTERY], bat_w, g_bar_h,
                     bat_glyph, (float)px(15), fg, px(18), bat_text, label_style, 0, TRUE);
             }
             break;
@@ -834,20 +903,20 @@ static void rebuild_menubar_visuals(void)
             AsTextStyle net_style = label_style;
             net_style.ellipsis = TRUE;
             place_right_slot(AS_BAR_NETWORK, &right, g_bar_h, net_total_w);
-            as_visual_render_icon_and_text(g_slot_visuals[AS_BAR_NETWORK], net_total_w, g_bar_h,
+            bar_glyph(g_slot_visuals[AS_BAR_NETWORK], net_total_w, g_bar_h,
                 g_network_icon, (float)px(15), fg, px(16),
                 net_text_w ? g_network_name : NULL, net_style, px(22), FALSE);
             break;
         }
         case AS_BAR_VOLUME: {
             place_right_slot(AS_BAR_VOLUME, &right, g_bar_h, px(16));
-            as_visual_render_icon_and_text(g_slot_visuals[AS_BAR_VOLUME], px(16), g_bar_h,
+            bar_glyph(g_slot_visuals[AS_BAR_VOLUME], px(16), g_bar_h,
                 g_volume_icon, (float)px(15), fg, px(16), NULL, label_style, 0, FALSE);
             break;
         }
         case AS_BAR_FOCUS: {
             place_right_slot(AS_BAR_FOCUS, &right, g_bar_h, px(16));
-            as_visual_render_icon_and_text(g_slot_visuals[AS_BAR_FOCUS], px(16), g_bar_h,
+            bar_glyph(g_slot_visuals[AS_BAR_FOCUS], px(16), g_bar_h,
                 0xE708, (float)px(15), fg, px(16), NULL, label_style, 0, FALSE);
             break;
         }
@@ -875,7 +944,7 @@ static void rebuild_menubar_visuals(void)
     g_slot_rects[AS_BAR_APP] = app_hit;
     as_visual_set_hit_box(g_slot_visuals[AS_BAR_APP], AS_BAR_APP, app_hit);
     as_visual_set_transform(g_slot_visuals[AS_BAR_APP], (float)px(49), 0.0f, 1.0f, 1.0f);
-    as_visual_render_text(g_slot_visuals[AS_BAR_APP], app_draw_w, g_bar_h, g_active_app, brand_style);
+    bar_text(g_slot_visuals[AS_BAR_APP], app_draw_w, g_bar_h, g_active_app, brand_style);
     as_visual_set_visible(g_slot_visuals[AS_BAR_APP], TRUE);
 
     update_hover_pill();
@@ -895,8 +964,7 @@ void as_menubar_layout(RECT physical_rc, UINT dpi, BOOL dark, BOOL topmost)
 
     if (theme_changed) {
         g_theme_loaded = TRUE;
-        reload_theme_bitmaps();
-        as_window_set_acrylic(g_win, acrylic_tint_for_theme(g_dark), g_dark, AS_CORNER_DO_NOT_ROUND);
+        sync_surface();
     }
 
     as_window_place_physical(g_win, physical_rc, topmost);
@@ -996,6 +1064,33 @@ BOOL as_menubar_verify_contrast(void)
     return dark_ratio >= 4.5f && light_ratio >= 4.5f;
 }
 
+BOOL as_menubar_set_surface(const AsSurfaceStyle *style, const AsSurfaceEnv *env)
+{
+    AsSurfaceStyle s;
+    if (style) s = *style;
+    else as_surface_style_defaults(&s, FALSE);
+    as_surface_style_normalize(&s);
+    AsSurfaceEnv e;
+    if (env) e = *env;
+    else as_surface_env_defaults(&e, g_dark);
+
+    BOOL changed = !g_style_set || !as_surface_style_equal(&s, &g_style) ||
+        memcmp(&e, &g_env, sizeof(e)) != 0;
+    if (!changed) return FALSE;
+    g_style = s;
+    g_env = e;
+    g_style_set = TRUE;
+    g_composition_failed = FALSE;
+    g_applied_state = -1;
+    return TRUE;
+}
+
+void as_menubar_get_surface(AsSurfaceResolved *out_resolved, int *out_backdrop_state)
+{
+    if (out_resolved) *out_resolved = g_res;
+    if (out_backdrop_state) *out_backdrop_state = as_window_backdrop_state(g_win);
+}
+
 void as_menubar_shutdown(void)
 {
     if (g_logo_bmp) { as_bitmap_destroy(g_logo_bmp); g_logo_bmp = NULL; }
@@ -1021,4 +1116,7 @@ void as_menubar_shutdown(void)
     memset(g_tray_anims, 0, sizeof(g_tray_anims));
     g_hovered_slot = -1;
     g_theme_loaded = FALSE;
+    g_assets_loaded = FALSE;
+    g_applied_state = -1;
+    g_composition_failed = FALSE;
 }

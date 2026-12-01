@@ -61,6 +61,9 @@ int as_menubar_tray_bar_index(int hit_id);
 int as_menubar_tray_ltr_slot(int hit_id);
 BOOL as_menubar_tray_has_overflow(void);
 BOOL as_menubar_verify_contrast(void);
+/* Stores the appearance; applied on the next layout / commit. Returns TRUE if anything changed. */
+BOOL as_menubar_set_surface(const AsSurfaceStyle *style, const AsSurfaceEnv *env);
+void as_menubar_get_surface(AsSurfaceResolved *out_resolved, int *out_backdrop_state);
 void as_menubar_shutdown(void);
 
 #endif

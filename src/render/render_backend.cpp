@@ -87,6 +87,7 @@ struct AsWindow {
     AsVisual *visuals[AS_MAX_WINDOW_VISUALS];
     int visual_count;
     BOOL acrylic_enabled;
+    int accent_state;
     RECT bounds;
 };
 
@@ -105,6 +106,7 @@ static struct {
     HMODULE dcomp_module;
     PFN_DCompositionWaitForCompositorClock wait_clock_fn;
     PFN_SetWindowCompositionAttribute set_wca_fn;
+    ID2D1Bitmap1 *noise_bmp;
     LARGE_INTEGER qpc_freq;
     int live_windows;
     int live_visuals;
@@ -249,6 +251,7 @@ extern "C" BOOL as_render_init(void)
 
 extern "C" void as_render_shutdown(void)
 {
+    safe_release(g_rc.noise_bmp);
     safe_release(g_rc.dcomp_device);
     safe_release(g_rc.d2d_context);
     safe_release(g_rc.d2d_device);
@@ -769,13 +772,23 @@ extern "C" void as_window_set_topmost(AsWindow *win, BOOL topmost, BOOL hide_whe
 
 extern "C" BOOL as_window_set_acrylic(AsWindow *win, AsColor tint, BOOL dark_frame, AsCornerPreference corners)
 {
-    if (!win || !win->hwnd) return FALSE;
+    AsBackdropSpec spec = {};
+    spec.accent_state = 4;
+    spec.gradient = tint;
+    spec.dark_frame = dark_frame;
+    spec.corners = corners;
+    return as_window_set_backdrop(win, &spec);
+}
 
-    int dark_val = dark_frame ? 1 : 0;
+extern "C" BOOL as_window_set_backdrop(AsWindow *win, const AsBackdropSpec *spec)
+{
+    if (!win || !win->hwnd || !spec) return FALSE;
+
+    int dark_val = spec->dark_frame ? 1 : 0;
     DwmSetWindowAttribute(win->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_val, sizeof(dark_val));
 
-    if (corners != AS_CORNER_DEFAULT) {
-        int corner_val = (int)corners;
+    if (spec->corners != AS_CORNER_DEFAULT) {
+        int corner_val = (int)spec->corners;
         DwmSetWindowAttribute(win->hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner_val, sizeof(corner_val));
     }
 
@@ -785,28 +798,40 @@ extern "C" BOOL as_window_set_acrylic(AsWindow *win, AsColor tint, BOOL dark_fra
     MARGINS margins = { -1, -1, -1, -1 };
     DwmExtendFrameIntoClientArea(win->hwnd, &margins);
 
+    int state = (spec->accent_state == 3 || spec->accent_state == 4) ? spec->accent_state : 0;
     BOOL ok = FALSE;
     if (g_rc.set_wca_fn) {
+        AsColor tint = spec->gradient;
         DWORD alpha = tint.a > 0 ? tint.a : 1;
         WinAccentPolicy accent = {};
-        accent.AccentState = 4; /* ACCENT_ENABLE_ACRYLICBLURBEHIND */
-        accent.AccentFlags = 2;
-        accent.GradientColor = (alpha << 24) | ((DWORD)tint.b << 16) | ((DWORD)tint.g << 8) | (DWORD)tint.r;
+        accent.AccentState = state; /* 3 ACCENT_ENABLE_BLURBEHIND, 4 ACCENT_ENABLE_ACRYLICBLURBEHIND */
+        accent.AccentFlags = state ? 2 : 0;
+        accent.GradientColor = state
+            ? ((alpha << 24) | ((DWORD)tint.b << 16) | ((DWORD)tint.g << 8) | (DWORD)tint.r)
+            : 0;
 
         WinCompAttrData data = {};
         data.Attribute = 19; /* WCA_ACCENT_POLICY */
         data.Data = &accent;
         data.SizeOfData = sizeof(accent);
         ok = g_rc.set_wca_fn(win->hwnd, &data) != FALSE;
+    } else if (state == 0) {
+        ok = TRUE;
     }
 
-    win->acrylic_enabled = ok;
+    win->accent_state = ok ? state : 0;
+    win->acrylic_enabled = ok && state != 0;
     return ok;
 }
 
 extern "C" BOOL as_window_has_acrylic(const AsWindow *win)
 {
     return win ? win->acrylic_enabled : FALSE;
+}
+
+extern "C" int as_window_backdrop_state(const AsWindow *win)
+{
+    return win ? win->accent_state : 0;
 }
 
 extern "C" void as_window_set_root_transform(AsWindow *win, float opacity, float scale, float center_x, float center_y)
@@ -1242,6 +1267,225 @@ extern "C" BOOL as_visual_render_circle(AsVisual *visual, int diameter_px, AsCol
     return end_surface_draw(visual, dc);
 }
 
+static const GUID k_clsid_d2d1_shadow = { 0xC67EA361, 0x1863, 0x4E69, { 0x89, 0xDB, 0x69, 0x5D, 0x3E, 0x9A, 0x5B, 0x6B } };
+
+static ID2D1Bitmap1 *ensure_noise_bitmap(ID2D1DeviceContext *dc)
+{
+    if (g_rc.noise_bmp) return g_rc.noise_bmp;
+    enum { k_noise = 64 };
+    static uint32_t px[k_noise * k_noise];
+    uint32_t seed = 0x9E3779B9u;
+    for (int i = 0; i < k_noise * k_noise; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        uint32_t r = seed >> 16;
+        uint32_t a = (r >> 1) % 9u;
+        uint32_t c = (r & 1u) ? a : 0u; /* premultiplied white or black dot */
+        px[i] = (a << 24) | (c << 16) | (c << 8) | c;
+    }
+    D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_NONE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f);
+    if (FAILED(dc->CreateBitmap(D2D1::SizeU(k_noise, k_noise), px, k_noise * 4, &props, &g_rc.noise_bmp))) {
+        g_rc.noise_bmp = nullptr;
+    }
+    return g_rc.noise_bmp;
+}
+
+static ID2D1LinearGradientBrush *make_linear_brush(ID2D1DeviceContext *dc, D2D1_POINT_2F from, D2D1_POINT_2F to,
+    const D2D1_GRADIENT_STOP *stops, UINT32 count)
+{
+    ID2D1RenderTarget *rt = dc;
+    ID2D1GradientStopCollection *coll = nullptr;
+    if (FAILED(rt->CreateGradientStopCollection(stops, count, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &coll)) || !coll) {
+        return nullptr;
+    }
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES lp = D2D1::LinearGradientBrushProperties(from, to);
+    ID2D1LinearGradientBrush *brush = nullptr;
+    if (FAILED(rt->CreateLinearGradientBrush(&lp, nullptr, coll, &brush))) brush = nullptr;
+    coll->Release();
+    return brush;
+}
+
+static void fill_fade(ID2D1DeviceContext *dc, const D2D1_ROUNDED_RECT &rr, D2D1_POINT_2F from, D2D1_POINT_2F to,
+    float r, float g, float b, float alpha)
+{
+    if (alpha <= 0.001f) return;
+    D2D1_GRADIENT_STOP stops[2] = {
+        { 0.0f, D2D1::ColorF(r, g, b, alpha) },
+        { 1.0f, D2D1::ColorF(r, g, b, 0.0f) }
+    };
+    ID2D1LinearGradientBrush *brush = make_linear_brush(dc, from, to, stops, 2);
+    if (!brush) return;
+    dc->FillRoundedRectangle(rr, brush);
+    brush->Release();
+}
+
+static ID2D1Bitmap1 *render_plate_shape(ID2D1DeviceContext *dc, int cw, int ch, const D2D1_ROUNDED_RECT &rr)
+{
+    D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f);
+    ID2D1Bitmap1 *shape = nullptr;
+    if (FAILED(dc->CreateBitmap(D2D1::SizeU((UINT32)cw, (UINT32)ch), nullptr, 0, &props, &shape)) || !shape) return nullptr;
+    ID2D1SolidColorBrush *black = nullptr;
+    dc->SetTarget(shape);
+    dc->BeginDraw();
+    dc->SetTransform(D2D1::Matrix3x2F::Identity());
+    dc->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f), &black))) {
+        dc->FillRoundedRectangle(rr, black);
+        black->Release();
+    }
+    HRESULT hr = dc->EndDraw();
+    dc->SetTarget(nullptr);
+    if (FAILED(hr)) safe_release(shape);
+    return shape;
+}
+
+static void draw_plate_shadow(ID2D1DeviceContext *dc, ID2D1Bitmap1 *shape, int cw, int ch,
+    const D2D1_ROUNDED_RECT &rr, const AsPlateSpec *spec)
+{
+    ID2D1Effect *fx = nullptr;
+    if (FAILED(dc->CreateEffect(k_clsid_d2d1_shadow, &fx)) || !fx) return;
+    fx->SetInput(0, shape);
+    float sigma = spec->shadow_blur_px > 0.0f ? spec->shadow_blur_px * 0.5f : 1.0f;
+    D2D1_VECTOR_4F color = { 0.0f, 0.0f, 0.0f, spec->shadow_alpha };
+    fx->SetValue(0, (const BYTE *)&sigma, sizeof(sigma));   /* D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION */
+    fx->SetValue(1, (const BYTE *)&color, sizeof(color));   /* D2D1_SHADOW_PROP_COLOR */
+
+    /* Keep the shadow outside the plate so translucent fills are not darkened from below */
+    ID2D1RectangleGeometry *outer = nullptr;
+    ID2D1RoundedRectangleGeometry *inner = nullptr;
+    ID2D1PathGeometry *ring = nullptr;
+    ID2D1GeometrySink *sink = nullptr;
+    BOOL clipped = FALSE;
+    if (SUCCEEDED(g_rc.d2d_factory->CreateRectangleGeometry(D2D1::RectF(0.0f, 0.0f, (float)cw, (float)ch), &outer)) &&
+        SUCCEEDED(g_rc.d2d_factory->CreateRoundedRectangleGeometry(rr, &inner)) &&
+        SUCCEEDED(g_rc.d2d_factory->CreatePathGeometry(&ring)) &&
+        SUCCEEDED(ring->Open(&sink))) {
+        if (SUCCEEDED(outer->CombineWithGeometry(inner, D2D1_COMBINE_MODE_EXCLUDE, nullptr, sink)) &&
+            SUCCEEDED(sink->Close())) {
+            ID2D1RenderTarget *rt = dc;
+            D2D1_LAYER_PARAMETERS lp = D2D1::LayerParameters(D2D1::InfiniteRect(), ring);
+            rt->PushLayer(&lp, nullptr);
+            clipped = TRUE;
+        }
+    }
+
+    ID2D1Image *out = nullptr;
+    fx->GetOutput(&out);
+    if (out) {
+        D2D1_POINT_2F offset = D2D1::Point2F(0.0f, spec->shadow_offset_y);
+        dc->DrawImage(out, &offset, nullptr, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        out->Release();
+    }
+    if (clipped) dc->PopLayer();
+    safe_release(sink);
+    safe_release(ring);
+    safe_release(inner);
+    safe_release(outer);
+    fx->Release();
+}
+
+extern "C" BOOL as_visual_render_plate(AsVisual *visual, int canvas_w, int canvas_h,
+    float x, float y, float w, float h, const AsPlateSpec *spec)
+{
+    if (!spec || canvas_w <= 0 || canvas_h <= 0 || w <= 0.0f || h <= 0.0f || !g_rc.d2d_context) return FALSE;
+    float dp = spec->dp > 0.0f ? spec->dp : 1.0f;
+    float radius = spec->radius > 0.0f ? spec->radius : 0.0f;
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), radius, radius);
+
+    ID2D1Bitmap1 *shape = nullptr;
+    if (spec->shadow_alpha > 0.001f) shape = render_plate_shape(g_rc.d2d_context, canvas_w, canvas_h, rr);
+
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, canvas_w, canvas_h);
+    if (!dc) {
+        safe_release(shape);
+        return FALSE;
+    }
+
+    if (shape) draw_plate_shadow(dc, shape, canvas_w, canvas_h, rr, spec);
+    safe_release(shape);
+
+    if (spec->fill.a > 0) {
+        ID2D1SolidColorBrush *brush = nullptr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(spec->fill), &brush))) {
+            dc->FillRoundedRectangle(rr, brush);
+            brush->Release();
+        }
+    }
+
+    if (spec->noise > 0.001f) {
+        ID2D1Bitmap1 *noise = ensure_noise_bitmap(dc);
+        if (noise) {
+            ID2D1RenderTarget *rt = dc;
+            D2D1_BITMAP_BRUSH_PROPERTIES bbp = D2D1::BitmapBrushProperties(
+                D2D1_EXTEND_MODE_WRAP, D2D1_EXTEND_MODE_WRAP, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+            D2D1_BRUSH_PROPERTIES bp = D2D1::BrushProperties(spec->noise > 1.0f ? 1.0f : spec->noise);
+            ID2D1BitmapBrush *brush = nullptr;
+            if (SUCCEEDED(rt->CreateBitmapBrush(noise, &bbp, &bp, &brush)) && brush) {
+                dc->FillRoundedRectangle(rr, brush);
+                brush->Release();
+            }
+        }
+    }
+
+    float hl = spec->highlight < 0.0f ? 0.0f : (spec->highlight > 1.0f ? 1.0f : spec->highlight);
+    float edge = spec->edge < 0.0f ? 0.0f : (spec->edge > 1.0f ? 1.0f : spec->edge);
+    if (hl > 0.0f || edge > 0.0f) {
+        float bottom = y + h;
+        float right = x + w;
+        if (edge > 0.0f) {
+            float band = edge * 10.0f * dp;
+            fill_fade(dc, rr, D2D1::Point2F(x, bottom), D2D1::Point2F(x, bottom - band), 1.0f, 1.0f, 1.0f, 0.22f);
+            if (!spec->bar) {
+                fill_fade(dc, rr, D2D1::Point2F(x, y), D2D1::Point2F(x, y + band), 1.0f, 1.0f, 1.0f, 0.22f);
+                fill_fade(dc, rr, D2D1::Point2F(x, y), D2D1::Point2F(x + band, y), 1.0f, 1.0f, 1.0f, 0.22f);
+                fill_fade(dc, rr, D2D1::Point2F(right, y), D2D1::Point2F(right - band, y), 1.0f, 1.0f, 1.0f, 0.22f);
+            }
+        }
+        fill_fade(dc, rr, D2D1::Point2F(x, y), D2D1::Point2F(x, y + h * 0.4f), 1.0f, 1.0f, 1.0f, 0.10f * hl);
+        fill_fade(dc, rr, D2D1::Point2F(x, bottom), D2D1::Point2F(x, bottom - 6.0f * dp), 0.0f, 0.0f, 0.0f, 0.08f);
+
+        if (hl > 0.0f) {
+            float k = spec->dark ? 0.7f : 1.0f;
+            D2D1_GRADIENT_STOP stops[3] = {
+                { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.55f * hl * k) },
+                { 0.5f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f * k) },
+                { 1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.25f * hl * k) }
+            };
+            ID2D1LinearGradientBrush *spec_brush = make_linear_brush(dc, D2D1::Point2F(x, y),
+                D2D1::Point2F(right, bottom), stops, 3);
+            if (spec_brush) {
+                float sw = 1.5f * dp;
+                D2D1_ROUNDED_RECT inset = D2D1::RoundedRect(
+                    D2D1::RectF(x + sw * 0.5f, y + sw * 0.5f, right - sw * 0.5f, bottom - sw * 0.5f),
+                    radius > sw ? radius - sw * 0.5f : 0.0f, radius > sw ? radius - sw * 0.5f : 0.0f);
+                dc->DrawRoundedRectangle(inset, spec_brush, sw);
+                spec_brush->Release();
+            }
+        }
+    }
+
+    if (spec->border.a > 0 && spec->border_px > 0.0f) {
+        ID2D1SolidColorBrush *pen = nullptr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(spec->border), &pen))) {
+            if (spec->bar) {
+                dc->FillRectangle(D2D1::RectF(x, y + h - spec->border_px, x + w, y + h), pen);
+            } else {
+                float half = spec->border_px * 0.5f;
+                D2D1_ROUNDED_RECT br = D2D1::RoundedRect(
+                    D2D1::RectF(x + half, y + half, x + w - half, y + h - half), radius, radius);
+                dc->DrawRoundedRectangle(br, pen, spec->border_px);
+            }
+            pen->Release();
+        }
+    }
+    return end_surface_draw(visual, dc);
+}
+
 extern "C" BOOL as_visual_render_bitmap(AsVisual *visual, const AsBitmap *bmp, int target_w, int target_h)
 {
     if (!bmp || !bmp->pixels || target_w <= 0 || target_h <= 0) return FALSE;
@@ -1269,7 +1513,30 @@ extern "C" BOOL as_visual_render_bitmap(AsVisual *visual, const AsBitmap *bmp, i
     return end_surface_draw(visual, dc);
 }
 
+static void draw_text_with_shadow(ID2D1DeviceContext *dc, const wchar_t *text, UINT32 len,
+    IDWriteTextFormat *fmt, D2D1_RECT_F rc, AsColor color, AsColor shadow, D2D1_DRAW_TEXT_OPTIONS opts)
+{
+    if (shadow.a > 0) {
+        ID2D1SolidColorBrush *sb = nullptr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(shadow), &sb))) {
+            dc->DrawText(text, len, fmt, D2D1::RectF(rc.left, rc.top + 1.0f, rc.right, rc.bottom + 1.0f), sb, opts);
+            sb->Release();
+        }
+    }
+    ID2D1SolidColorBrush *brush = nullptr;
+    if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(color), &brush))) {
+        dc->DrawText(text, len, fmt, rc, brush, opts);
+        brush->Release();
+    }
+}
+
 extern "C" BOOL as_visual_render_text(AsVisual *visual, int w, int h, const wchar_t *text, AsTextStyle style)
+{
+    return as_visual_render_text_ex(visual, w, h, text, style, AsColor{0, 0, 0, 0});
+}
+
+extern "C" BOOL as_visual_render_text_ex(AsVisual *visual, int w, int h, const wchar_t *text, AsTextStyle style,
+    AsColor shadow)
 {
     if (w <= 0 || h <= 0) return FALSE;
     ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
@@ -1277,12 +1544,9 @@ extern "C" BOOL as_visual_render_text(AsVisual *visual, int w, int h, const wcha
 
     if (text && text[0]) {
         IDWriteTextFormat *fmt = create_text_format(style);
-        ID2D1SolidColorBrush *brush = nullptr;
-        if (fmt && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(style.color), &brush))) {
-            dc->DrawText(text, (UINT32)wcslen(text), fmt,
-                D2D1::RectF(0.0f, 0.0f, (float)w, (float)h),
-                brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            brush->Release();
+        if (fmt) {
+            draw_text_with_shadow(dc, text, (UINT32)wcslen(text), fmt,
+                D2D1::RectF(0.0f, 0.0f, (float)w, (float)h), style.color, shadow, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         safe_release(fmt);
     }
@@ -1340,6 +1604,14 @@ extern "C" BOOL as_visual_render_icon_and_text(AsVisual *visual, int w, int h,
     wchar_t glyph, float glyph_px, AsColor glyph_color, int glyph_box_w,
     const wchar_t *text, AsTextStyle text_style, int text_left_x, BOOL glyph_on_right)
 {
+    return as_visual_render_icon_and_text_ex(visual, w, h, glyph, glyph_px, glyph_color, glyph_box_w,
+        text, text_style, text_left_x, glyph_on_right, AsColor{0, 0, 0, 0});
+}
+
+extern "C" BOOL as_visual_render_icon_and_text_ex(AsVisual *visual, int w, int h,
+    wchar_t glyph, float glyph_px, AsColor glyph_color, int glyph_box_w,
+    const wchar_t *text, AsTextStyle text_style, int text_left_x, BOOL glyph_on_right, AsColor shadow)
+{
     if (w <= 0 || h <= 0) return FALSE;
     ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
     if (!dc) return FALSE;
@@ -1353,27 +1625,24 @@ extern "C" BOOL as_visual_render_icon_and_text(AsVisual *visual, int w, int h,
         gstyle.color = glyph_color;
         gstyle.align = AS_TEXT_ALIGN_CENTER;
         IDWriteTextFormat *gfmt = create_text_format(gstyle);
-        ID2D1SolidColorBrush *gbrush = nullptr;
-        if (gfmt && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(glyph_color), &gbrush))) {
+        if (gfmt) {
             float gx0 = glyph_on_right ? (float)(w - glyph_box_w) : 0.0f;
             float gx1 = glyph_on_right ? (float)w : (float)glyph_box_w;
-            dc->DrawText(gs, 1, gfmt, D2D1::RectF(gx0, 0.0f, gx1, (float)h), gbrush, D2D1_DRAW_TEXT_OPTIONS_NONE);
-            gbrush->Release();
+            draw_text_with_shadow(dc, gs, 1, gfmt, D2D1::RectF(gx0, 0.0f, gx1, (float)h),
+                glyph_color, shadow, D2D1_DRAW_TEXT_OPTIONS_NONE);
         }
         safe_release(gfmt);
     }
 
     if (text && text[0]) {
         IDWriteTextFormat *tfmt = create_text_format(text_style);
-        ID2D1SolidColorBrush *tbrush = nullptr;
-        if (tfmt && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(text_style.color), &tbrush))) {
+        if (tfmt) {
             float tx0 = glyph_on_right ? 0.0f : (float)text_left_x;
             float tx1 = glyph_on_right ? (float)(w - glyph_box_w - 2) : (float)w;
             if (tx1 > tx0) {
-                dc->DrawText(text, (UINT32)wcslen(text), tfmt,
-                    D2D1::RectF(tx0, 0.0f, tx1, (float)h), tbrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                draw_text_with_shadow(dc, text, (UINT32)wcslen(text), tfmt, D2D1::RectF(tx0, 0.0f, tx1, (float)h),
+                    text_style.color, shadow, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
-            tbrush->Release();
         }
         safe_release(tfmt);
     }

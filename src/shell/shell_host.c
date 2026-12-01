@@ -32,6 +32,7 @@
 #include "../ui/popup_menu.h"
 #include "../ui/confirm_dialog.h"
 #include "../ui/menubar_view.h"
+#include "../ui/surface_env.h"
 #include "../ui/tray_overflow.h"
 #include "tray_host.h"
 #include "taskband_relay.h"
@@ -101,8 +102,18 @@ enum {
     k_msg_tray_changed = WM_APP + 19,
     k_msg_attention_changed = WM_APP + 20,
     k_msg_jump_ready = WM_APP + 21,
-    k_msg_jump_result = WM_APP + 22
+    k_msg_jump_result = WM_APP + 22,
+    k_msg_surface_luma = WM_APP + 23
 };
+
+#ifndef WM_DWMCOLORIZATIONCOLORCHANGED
+#define WM_DWMCOLORIZATIONCOLORCHANGED 0x0320
+#endif
+
+static const GUID k_guid_power_saving_status =
+    { 0xE00958C0, 0xC213, 0x4ACE, { 0xAC, 0x77, 0xFE, 0xCC, 0xED, 0x2E, 0xEE, 0xA5 } };
+static HPOWERNOTIFY g_power_saving_notify;
+static RECT g_menu_surface_rect;
 
 enum {
     k_cmd_win_base = 100,
@@ -1919,6 +1930,27 @@ static BOOL resolve_effective_dark_theme(const AsConfig *cfg)
     return !light_theme;
 }
 
+static BOOL update_menubar_surface(const AsConfig *cfg, RECT menu_phys, BOOL force_luma)
+{
+    AsSurfaceEnv env;
+    as_surface_env_query(&env, g_dark);
+    if (!g_self_test_mode) {
+        as_surface_env_request_luma(AS_SURFACE_SLOT_MENUBAR, menu_phys, g_menu, k_msg_surface_luma, force_luma);
+        env.backdrop_luma = as_surface_env_luma(AS_SURFACE_SLOT_MENUBAR);
+    }
+    g_menu_surface_rect = menu_phys;
+    return as_menubar_set_surface(&cfg->appearance.menu_bar, &env);
+}
+
+static void refresh_menubar_surface(BOOL force_luma)
+{
+    const AsConfig *cfg = as_config_store_get();
+    if (!g_menu || !cfg->menu_bar.enabled || IsRectEmpty(&g_menu_surface_rect)) return;
+    if (update_menubar_surface(cfg, g_menu_surface_rect, force_luma) && !g_menu_fullscreen) {
+        as_menubar_commit_updates();
+    }
+}
+
 static void position_bars(void)
 {
     if (!g_menu || !g_dock) return;
@@ -2006,6 +2038,7 @@ static void position_bars(void)
             as_menubar_refresh_clock_and_battery();
             as_tray_ui_set_theme(g_dark, g_menu_dpi);
             as_tray_host_set_bar_rect(menu_phys);
+            update_menubar_surface(cfg, menu_phys, FALSE);
             as_menubar_layout(menu_phys, g_menu_dpi, g_dark, TRUE);
             if (!g_self_test_mode && !IsWindowVisible(g_menu)) {
                 ShowWindow(g_menu, SW_SHOWNOACTIVATE);
@@ -2616,13 +2649,21 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
         if (window == g_menu) {
             evaluate_fullscreen_immediate();
             if (!is_all_bars_fullscreen()) position_bars();
+            if (message == WM_SETTINGCHANGE && wparam == SPI_SETDESKWALLPAPER) refresh_menubar_surface(TRUE);
         }
+        return 0;
+    case WM_DWMCOLORIZATIONCOLORCHANGED:
+        if (window == g_menu) refresh_menubar_surface(FALSE);
+        return 0;
+    case k_msg_surface_luma:
+        if (window == g_menu) refresh_menubar_surface(FALSE);
         return 0;
     case WM_TIMECHANGE:
     case WM_POWERBROADCAST:
         if (window == g_menu && as_menubar_refresh_clock_and_battery() && !g_menu_fullscreen) {
             as_menubar_commit_updates();
         }
+        if (window == g_menu && message == WM_POWERBROADCAST) refresh_menubar_surface(FALSE);
         return 0;
     case WM_TIMER:
         if (window == g_menu && wparam == k_timer_menu_fs_exit) {
@@ -3611,6 +3652,91 @@ static int run_a1_dock_drop_selftest(void)
     return rc;
 }
 
+/* A2 SelfTest: menu bar cycles all six materials, fallbacks resolve, and a shadowed noisy plate renders */
+static int run_a2_surface_selftest(HINSTANCE instance)
+{
+    static const AsMaterial k_mats[AS_MAT_COUNT] = {
+        AS_MAT_SOLID, AS_MAT_TRANSLUCENT, AS_MAT_BLUR, AS_MAT_ACRYLIC, AS_MAT_LIQUID_GLASS, AS_MAT_CLEAR
+    };
+    static const int k_states[AS_MAT_COUNT] = { 0, 0, 3, 4, 3, 0 };
+    int rc = 0;
+    AsSurfaceEnv env;
+    as_surface_env_defaults(&env, g_dark);
+    AsSurfaceResolved res;
+    int state = -1;
+
+    for (int i = 0; i < AS_MAT_COUNT && !rc; i++) {
+        AsSurfaceStyle s;
+        as_surface_style_defaults(&s, FALSE);
+        s.material = k_mats[i];
+        s.noise = 20;
+        s.highlight = 70;
+        s.edge_thickness = 60;
+        as_menubar_set_surface(&s, &env);
+        as_menubar_commit_updates();
+        as_menubar_get_surface(&res, &state);
+        BOOL fell_back = res.fallback_reason != NULL && state == 0;
+        if (res.effective != k_mats[i] && !fell_back) rc = 150 + i;
+        else if (state != k_states[i] && !fell_back) rc = 160 + i;
+    }
+
+    if (!rc) {
+        AsSurfaceStyle s;
+        as_surface_style_defaults(&s, FALSE);
+        env.transparency_enabled = FALSE;
+        as_menubar_set_surface(&s, &env);
+        as_menubar_commit_updates();
+        as_menubar_get_surface(&res, &state);
+        if (res.effective != AS_MAT_SOLID || state != 0 || res.fill.a != 255 || !res.fallback_reason) rc = 170;
+    }
+
+    if (!rc) {
+        WNDCLASSW wc = {0};
+        wc.hInstance = instance;
+        wc.lpszClassName = k_stress_class;
+        wc.lpfnWndProc = DefWindowProcW;
+        if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) rc = 171;
+        HWND hwnd = rc ? NULL : CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+            k_stress_class, L"", WS_POPUP, 0, 0, 320, 120, NULL, NULL, instance, NULL);
+        AsWindow *w = hwnd ? as_window_attach(hwnd) : NULL;
+        AsVisual *v = w ? as_visual_create(w) : NULL;
+        if (!rc && !v) rc = 172;
+        if (!rc) {
+            AsPlateSpec plate;
+            memset(&plate, 0, sizeof(plate));
+            plate.radius = 20.0f;
+            plate.fill = as_rgba(30, 30, 30, 192);
+            plate.border = as_rgba(255, 255, 255, 56);
+            plate.border_px = 1.0f;
+            plate.shadow_alpha = 0.3f;
+            plate.shadow_blur_px = 24.0f;
+            plate.shadow_offset_y = 6.0f;
+            plate.noise = 0.2f;
+            plate.highlight = 0.7f;
+            plate.edge = 0.6f;
+            plate.dp = 1.0f;
+            plate.dark = TRUE;
+            if (!as_visual_render_plate(v, 320, 120, 30.0f, 20.0f, 260.0f, 64.0f, &plate)) rc = 173;
+            AsBackdropSpec spec = { 3, as_rgba(0, 0, 0, 0), TRUE, AS_CORNER_DO_NOT_ROUND };
+            if (!rc && as_window_set_backdrop(w, &spec) && as_window_backdrop_state(w) != 3) rc = 174;
+            spec.accent_state = 0;
+            if (!rc && (!as_window_set_backdrop(w, &spec) || as_window_backdrop_state(w) != 0)) rc = 175;
+            as_window_commit(w);
+        }
+        if (w) as_window_destroy(w);
+        if (hwnd) DestroyWindow(hwnd);
+    }
+
+    refresh_menubar_surface(FALSE);
+    if (IsRectEmpty(&g_menu_surface_rect)) {
+        as_menubar_set_surface(&as_config_store_get()->appearance.menu_bar, NULL);
+        as_menubar_commit_updates();
+    }
+    if (rc) as_log_warn("SelfTest A2 surface failed rc=%d", rc);
+    else as_log_info("SelfTest A2 surface: 6 materials applied to menu bar, transparency-off fallback, plate with shadow/noise");
+    return rc;
+}
+
 /* Milestone 9 SelfTest: Per-bar fullscreen, mixed DPI, unplug fallback, virtual desktop safety & compositor clock pacing */
 static int run_m9_multiscreen_fs_vdesk_selftest(void)
 {
@@ -3748,6 +3874,7 @@ static int run_selftest_assertions(HINSTANCE instance)
 
     int m4_rc = run_m4_dock_selftest(instance);
     if (m4_rc == 0) m4_rc = run_a1_dock_drop_selftest();
+    if (m4_rc == 0) m4_rc = run_a2_surface_selftest(instance);
     wchar_t startup_test_dir[AS_PATH_CAP];
     if (as_paths_has_data_override() && (!as_paths_local_dir(startup_test_dir, ARRAYSIZE(startup_test_dir), TRUE) ||
             !as_login_item_selftest(startup_test_dir) || !as_jump_list_selftest(startup_test_dir))) return 117;
@@ -3906,6 +4033,8 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
     g_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     if (!g_self_test_mode) {
         g_reserve_bars = as_taskbar_acquire_autohide() && g_bar_notification != 0;
+        g_power_saving_notify = RegisterPowerSettingNotification(g_menu, &k_guid_power_saving_status,
+            DEVICE_NOTIFY_WINDOW_HANDLE);
     }
 
     as_menubar_configure_from_config(&as_config_store_get()->menu_bar);
@@ -4137,6 +4266,11 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
         g_attention_timer_on = FALSE;
     }
     shutdown_clean_guard();
+    if (g_power_saving_notify) {
+        UnregisterPowerSettingNotification(g_power_saving_notify);
+        g_power_saving_notify = NULL;
+    }
+    as_surface_env_shutdown();
     as_dock_drop_revoke(g_dock);
     if (g_location_hook) { UnhookWinEvent(g_location_hook); g_location_hook = NULL; }
     as_apps_tracker_shutdown();

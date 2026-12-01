@@ -60,6 +60,12 @@ void as_config_init_defaults(AsConfig *cfg)
     cfg->general.disable_animations = FALSE;
     cfg->general.first_run_completed = FALSE;
 
+    cfg->appearance.linked = TRUE;
+    as_surface_style_defaults(&cfg->appearance.menu_bar, FALSE);
+    as_surface_style_defaults(&cfg->appearance.dock, TRUE);
+    copy_ascii(cfg->appearance.preset, sizeof(cfg->appearance.preset), "custom");
+    copy_ascii(cfg->appearance.accent_color, sizeof(cfg->appearance.accent_color), "system");
+
     cfg->dock.icon_size = 48;
     cfg->dock.magnification_enabled = TRUE;
     cfg->dock.magnification_max_scale = 1.8;
@@ -157,6 +163,47 @@ void as_config_init_defaults(AsConfig *cfg)
     cfg->recent.count = 0;
 }
 
+static void preset_size_defaults(AsAppearancePreset *p)
+{
+    p->dock_icon_size = 48;
+    p->dock_magnification_max_scale = 1.8;
+    copy_ascii(p->dock_padding, sizeof(p->dock_padding), "standard");
+    p->menu_bar_height = 28;
+}
+
+static void normalize_appearance(AsAppearanceConfig *a)
+{
+    a->linked = a->linked ? TRUE : FALSE;
+    as_surface_style_normalize(&a->menu_bar);
+    as_surface_style_normalize(&a->dock);
+    if (!a->preset[0]) copy_ascii(a->preset, sizeof(a->preset), "custom");
+    if (ascii_icmp(a->accent_color, "system") != 0 && !as_surface_parse_hex_color(a->accent_color, NULL)) {
+        copy_ascii(a->accent_color, sizeof(a->accent_color), "system");
+    }
+
+    if (a->user_preset_count < 0) a->user_preset_count = 0;
+    if (a->user_preset_count > AS_MAX_USER_PRESETS) a->user_preset_count = AS_MAX_USER_PRESETS;
+    for (int i = 0; i < a->user_preset_count; i++) {
+        AsAppearancePreset *p = &a->user_presets[i];
+        as_surface_style_normalize(&p->menu_bar);
+        as_surface_style_normalize(&p->dock);
+        if (!p->id[0]) snprintf(p->id, sizeof(p->id), "u-%d", i + 1);
+        if (p->dock_icon_size < 32) p->dock_icon_size = 32;
+        if (p->dock_icon_size > 96) p->dock_icon_size = 96;
+        if (!isfinite(p->dock_magnification_max_scale) || p->dock_magnification_max_scale < 1.0) {
+            p->dock_magnification_max_scale = 1.0;
+        } else if (p->dock_magnification_max_scale > 2.5) {
+            p->dock_magnification_max_scale = 2.5;
+        }
+        const char *padding = "standard";
+        if (ascii_icmp(p->dock_padding, "compact") == 0) padding = "compact";
+        else if (ascii_icmp(p->dock_padding, "roomy") == 0) padding = "roomy";
+        copy_ascii(p->dock_padding, sizeof(p->dock_padding), padding);
+        if (p->menu_bar_height < 24) p->menu_bar_height = 24;
+        if (p->menu_bar_height > 40) p->menu_bar_height = 40;
+    }
+}
+
 void as_config_normalize(AsConfig *cfg)
 {
     if (!cfg) return;
@@ -170,6 +217,8 @@ void as_config_normalize(AsConfig *cfg)
         cfg->general.theme != AS_THEME_DARK) {
         cfg->general.theme = AS_THEME_SYSTEM;
     }
+
+    normalize_appearance(&cfg->appearance);
 
     if (cfg->dock.icon_size != 36 && cfg->dock.icon_size != 48 && cfg->dock.icon_size != 64) {
         cfg->dock.icon_size = 48;
@@ -1044,6 +1093,119 @@ static BOOL parse_recent_field(const char *key, JsonReader *r, void *ctx)
     return jr_skip_value(r);
 }
 
+static BOOL parse_surface_style_field(const char *key, JsonReader *r, void *ctx)
+{
+    AsSurfaceStyle *s = (AsSurfaceStyle *)ctx;
+    char buf[32];
+    if (ascii_icmp(key, "material") == 0) {
+        if (!jr_parse_string_or_null_utf8(r, buf, sizeof(buf))) return FALSE;
+        s->material = as_surface_material_from_name(buf, s->material);
+        return TRUE;
+    }
+    if (ascii_icmp(key, "tint") == 0) {
+        if (!jr_parse_string_or_null_utf8(r, buf, sizeof(buf))) return FALSE;
+        as_surface_parse_tint(buf, &s->tint_mode, &s->tint_custom);
+        return TRUE;
+    }
+    if (ascii_icmp(key, "foreground") == 0) {
+        if (!jr_parse_string_or_null_utf8(r, buf, sizeof(buf))) return FALSE;
+        s->foreground = as_surface_foreground_from_name(buf);
+        return TRUE;
+    }
+    if (ascii_icmp(key, "opacity") == 0) return jr_parse_int_field(r, &s->opacity);
+    if (ascii_icmp(key, "cornerRadius") == 0) return jr_parse_int_field(r, &s->corner_radius);
+    if (ascii_icmp(key, "border") == 0) return jr_parse_bool(r, &s->border);
+    if (ascii_icmp(key, "borderOpacity") == 0) return jr_parse_int_field(r, &s->border_opacity);
+    if (ascii_icmp(key, "shadow") == 0) return jr_parse_int_field(r, &s->shadow);
+    if (ascii_icmp(key, "highlight") == 0) return jr_parse_int_field(r, &s->highlight);
+    if (ascii_icmp(key, "edgeThickness") == 0) return jr_parse_int_field(r, &s->edge_thickness);
+    if (ascii_icmp(key, "cursorHighlight") == 0) return jr_parse_bool(r, &s->cursor_highlight);
+    if (ascii_icmp(key, "noise") == 0) return jr_parse_int_field(r, &s->noise);
+    if (ascii_icmp(key, "blurStrength") == 0) return jr_parse_int_field(r, &s->blur_strength);
+    return jr_skip_value(r);
+}
+
+static BOOL parse_preset_dock_size_field(const char *key, JsonReader *r, void *ctx)
+{
+    AsAppearancePreset *p = (AsAppearancePreset *)ctx;
+    if (ascii_icmp(key, "iconSize") == 0) return jr_parse_int_field(r, &p->dock_icon_size);
+    if (ascii_icmp(key, "magnificationMaxScale") == 0) return jr_parse_number(r, &p->dock_magnification_max_scale);
+    if (ascii_icmp(key, "padding") == 0) return jr_parse_string_or_null_utf8(r, p->dock_padding, sizeof(p->dock_padding));
+    return jr_skip_value(r);
+}
+
+static BOOL parse_preset_menubar_size_field(const char *key, JsonReader *r, void *ctx)
+{
+    AsAppearancePreset *p = (AsAppearancePreset *)ctx;
+    if (ascii_icmp(key, "height") == 0) return jr_parse_int_field(r, &p->menu_bar_height);
+    return jr_skip_value(r);
+}
+
+static BOOL parse_preset_field(const char *key, JsonReader *r, void *ctx)
+{
+    AsAppearancePreset *p = (AsAppearancePreset *)ctx;
+    if (ascii_icmp(key, "id") == 0) return jr_parse_string_or_null_utf8(r, p->id, sizeof(p->id));
+    if (ascii_icmp(key, "name") == 0) return jr_parse_string_or_null_wide(r, p->name, ARRAYSIZE(p->name));
+    if (ascii_icmp(key, "menuBar") == 0) return jr_parse_object(r, parse_surface_style_field, &p->menu_bar);
+    if (ascii_icmp(key, "dock") == 0) return jr_parse_object(r, parse_surface_style_field, &p->dock);
+    if (ascii_icmp(key, "dockSize") == 0) return jr_parse_object(r, parse_preset_dock_size_field, p);
+    if (ascii_icmp(key, "menuBarSize") == 0) return jr_parse_object(r, parse_preset_menubar_size_field, p);
+    return jr_skip_value(r);
+}
+
+static BOOL parse_user_presets_array(JsonReader *r, AsAppearanceConfig *a)
+{
+    jr_skip_ws_and_comments(r);
+    if (jr_parse_null(r)) {
+        a->user_preset_count = 0;
+        return TRUE;
+    }
+    if (r->pos >= r->len || r->src[r->pos] != '[') return FALSE;
+    r->pos++;
+    a->user_preset_count = 0;
+    while (r->pos < r->len) {
+        jr_skip_ws_and_comments(r);
+        if (r->pos < r->len && r->src[r->pos] == ']') {
+            r->pos++;
+            return TRUE;
+        }
+        if (a->user_preset_count < AS_MAX_USER_PRESETS) {
+            AsAppearancePreset *p = &a->user_presets[a->user_preset_count];
+            memset(p, 0, sizeof(*p));
+            as_surface_style_defaults(&p->menu_bar, FALSE);
+            as_surface_style_defaults(&p->dock, TRUE);
+            preset_size_defaults(p);
+            if (!jr_parse_object(r, parse_preset_field, p)) return FALSE;
+            a->user_preset_count++;
+        } else if (!jr_skip_value(r)) {
+            return FALSE;
+        }
+        jr_skip_ws_and_comments(r);
+        if (r->pos < r->len && r->src[r->pos] == ',') {
+            r->pos++;
+            continue;
+        }
+        if (r->pos < r->len && r->src[r->pos] == ']') {
+            r->pos++;
+            return TRUE;
+        }
+        return FALSE;
+    }
+    return FALSE;
+}
+
+static BOOL parse_appearance_field(const char *key, JsonReader *r, void *ctx)
+{
+    AsAppearanceConfig *a = (AsAppearanceConfig *)ctx;
+    if (ascii_icmp(key, "linked") == 0) return jr_parse_bool(r, &a->linked);
+    if (ascii_icmp(key, "menuBar") == 0) return jr_parse_object(r, parse_surface_style_field, &a->menu_bar);
+    if (ascii_icmp(key, "dock") == 0) return jr_parse_object(r, parse_surface_style_field, &a->dock);
+    if (ascii_icmp(key, "preset") == 0) return jr_parse_string_or_null_utf8(r, a->preset, sizeof(a->preset));
+    if (ascii_icmp(key, "userPresets") == 0) return parse_user_presets_array(r, a);
+    if (ascii_icmp(key, "accentColor") == 0) return jr_parse_string_or_null_utf8(r, a->accent_color, sizeof(a->accent_color));
+    return jr_skip_value(r);
+}
+
 static void capture_unknown_root_field(AsConfig *cfg, const char *key, const char *val_raw, size_t val_len)
 {
     if (!cfg || !key || !key[0] || !val_raw || val_len == 0) return;
@@ -1072,6 +1234,7 @@ static BOOL parse_root_field(const char *key, JsonReader *r, void *ctx)
     AsConfig *cfg = (AsConfig *)ctx;
     if (ascii_icmp(key, "schemaVersion") == 0) return jr_parse_int_field(r, &cfg->schema_version);
     if (ascii_icmp(key, "general") == 0) return jr_parse_object(r, parse_general_field, &cfg->general);
+    if (ascii_icmp(key, "appearance") == 0) return jr_parse_object(r, parse_appearance_field, &cfg->appearance);
     if (ascii_icmp(key, "dock") == 0) return jr_parse_object(r, parse_dock_field, &cfg->dock);
     if (ascii_icmp(key, "menuBar") == 0) return jr_parse_object(r, parse_menubar_field, &cfg->menu_bar);
     if (ascii_icmp(key, "launchpad") == 0) return jr_parse_object(r, parse_launchpad_field, &cfg->launchpad);
@@ -1215,6 +1378,18 @@ static const char *monitor_to_str(AsMonitorMode m)
     return m == AS_MONITOR_CURSOR ? "cursor" : "primary";
 }
 
+static void jw_surface_style(JsonWriter *w, const AsSurfaceStyle *s)
+{
+    char tint[16];
+    as_surface_format_tint(s->tint_mode, s->tint_custom, tint, sizeof(tint));
+    jw_fmt(w, "{ \"material\": \"%s\", \"tint\": \"%s\", \"opacity\": %d, \"foreground\": \"%s\", ",
+        as_surface_material_name(s->material), tint, s->opacity, as_surface_foreground_name(s->foreground));
+    jw_fmt(w, "\"cornerRadius\": %d, \"border\": %s, \"borderOpacity\": %d, \"shadow\": %d, ",
+        s->corner_radius, s->border ? "true" : "false", s->border_opacity, s->shadow);
+    jw_fmt(w, "\"highlight\": %d, \"edgeThickness\": %d, \"cursorHighlight\": %s, \"noise\": %d, \"blurStrength\": %d }",
+        s->highlight, s->edge_thickness, s->cursor_highlight ? "true" : "false", s->noise, s->blur_strength);
+}
+
 size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t out_cap)
 {
     if (!in_cfg) return 0;
@@ -1237,6 +1412,30 @@ size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t o
     jw_fmt(&w, "    \"restoreTaskbarOnExit\": %s,\r\n", cfg->general.restore_taskbar_on_exit ? "true" : "false");
     jw_fmt(&w, "    \"disableAnimations\": %s,\r\n", cfg->general.disable_animations ? "true" : "false");
     jw_fmt(&w, "    \"firstRunCompleted\": %s\r\n", cfg->general.first_run_completed ? "true" : "false");
+    jw_cstr(&w, "  },\r\n");
+
+    jw_cstr(&w, "  \"appearance\": {\r\n");
+    jw_fmt(&w, "    \"linked\": %s,\r\n", cfg->appearance.linked ? "true" : "false");
+    jw_cstr(&w, "    \"menuBar\": "); jw_surface_style(&w, &cfg->appearance.menu_bar); jw_cstr(&w, ",\r\n");
+    jw_cstr(&w, "    \"dock\": "); jw_surface_style(&w, &cfg->appearance.dock); jw_cstr(&w, ",\r\n");
+    jw_cstr(&w, "    \"preset\": "); jw_escaped_utf8(&w, cfg->appearance.preset); jw_cstr(&w, ",\r\n");
+    jw_cstr(&w, "    \"userPresets\": [");
+    for (int i = 0; i < cfg->appearance.user_preset_count; i++) {
+        const AsAppearancePreset *p = &cfg->appearance.user_presets[i];
+        jw_cstr(&w, i == 0 ? "\r\n      {\r\n" : ",\r\n      {\r\n");
+        jw_cstr(&w, "        \"id\": "); jw_escaped_utf8(&w, p->id); jw_cstr(&w, ",\r\n");
+        jw_cstr(&w, "        \"name\": "); jw_escaped_wide(&w, p->name); jw_cstr(&w, ",\r\n");
+        jw_cstr(&w, "        \"menuBar\": "); jw_surface_style(&w, &p->menu_bar); jw_cstr(&w, ",\r\n");
+        jw_cstr(&w, "        \"dock\": "); jw_surface_style(&w, &p->dock); jw_cstr(&w, ",\r\n");
+        jw_fmt(&w, "        \"dockSize\": { \"iconSize\": %d, \"magnificationMaxScale\": %.2f, \"padding\": ",
+            p->dock_icon_size, p->dock_magnification_max_scale);
+        jw_escaped_utf8(&w, p->dock_padding);
+        jw_cstr(&w, " },\r\n");
+        jw_fmt(&w, "        \"menuBarSize\": { \"height\": %d }\r\n", p->menu_bar_height);
+        jw_cstr(&w, "      }");
+    }
+    jw_cstr(&w, cfg->appearance.user_preset_count > 0 ? "\r\n    ],\r\n" : "],\r\n");
+    jw_cstr(&w, "    \"accentColor\": "); jw_escaped_utf8(&w, cfg->appearance.accent_color); jw_cstr(&w, "\r\n");
     jw_cstr(&w, "  },\r\n");
 
     jw_cstr(&w, "  \"dock\": {\r\n");
