@@ -945,6 +945,9 @@ static void fill_pinned_item(const AsPinnedApp *pin, int slot, BOOL *claimed,
         if (_wcsicmp(pin->target, L"launchpad") == 0) {
             bk->panel = L"internal:launchpad";
             bk->asset = L"launchpad.png";
+        } else if (_wcsicmp(pin->target, AS_DOCK_NOTES_TARGET) == 0) {
+            bk->panel = AS_DOCK_NOTES_PANEL;
+            bk->asset = L"notes.png";
         } else {
             bk->panel = L"--native-settings";
             bk->asset = L"settings.png";

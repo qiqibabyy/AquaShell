@@ -244,6 +244,7 @@ BOOL as_settings_write_runtime_status(const wchar_t *path_or_null, const AsRunti
     int n = snprintf(buf, 16384,
         "activeSpotlightHotkey=%s\n"
         "activeLaunchpadHotkey=%s\n"
+        "activeNotesHotkey=%s\n"
         "taskbarProblem=%s\n"
         "corruptBackup=%s\n"
         "catalogCount=%d\n"
@@ -252,6 +253,7 @@ BOOL as_settings_write_runtime_status(const wchar_t *path_or_null, const AsRunti
         "runningTrayKeys=%s\n",
         st->active_spotlight_hotkey,
         st->active_launchpad_hotkey,
+        st->active_notes_hotkey,
         tp_utf8,
         bak_utf8,
         st->catalog_count,
@@ -333,6 +335,8 @@ BOOL as_settings_read_runtime_status(const wchar_t *path_or_null, AsRuntimeStatu
             strncpy(out_st->active_spotlight_hotkey, v, sizeof(out_st->active_spotlight_hotkey) - 1);
         } else if (strcmp(k, "activeLaunchpadHotkey") == 0) {
             strncpy(out_st->active_launchpad_hotkey, v, sizeof(out_st->active_launchpad_hotkey) - 1);
+        } else if (strcmp(k, "activeNotesHotkey") == 0) {
+            strncpy(out_st->active_notes_hotkey, v, sizeof(out_st->active_notes_hotkey) - 1);
         } else if (strcmp(k, "taskbarProblem") == 0) {
             MultiByteToWideChar(CP_UTF8, 0, v, -1, out_st->taskbar_problem, ARRAYSIZE(out_st->taskbar_problem));
         } else if (strcmp(k, "corruptBackup") == 0) {

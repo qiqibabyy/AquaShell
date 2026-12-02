@@ -664,6 +664,41 @@ extern "C" BOOL as_bitmap_save_png_file_sta(const AsBitmap *bmp, const wchar_t *
     return ok;
 }
 
+extern "C" AsBitmap *as_bitmap_create_dot(int d, AsColor fill, AsColor ring)
+{
+    if (d < 2 || d > 512) return nullptr;
+    AsBitmap *bmp = (AsBitmap *)calloc(1, sizeof(*bmp));
+    if (!bmp) return nullptr;
+    bmp->pixels = (uint8_t *)calloc((size_t)d * (size_t)d, 4);
+    if (!bmp->pixels) {
+        free(bmp);
+        return nullptr;
+    }
+    bmp->width = bmp->height = d;
+    bmp->stride = d * 4;
+    float radius = (float)d * 0.5f;
+    float ring_w = ring.a ? fmaxf(1.0f, (float)d / 12.0f) : 0.0f;
+    float fa = (float)fill.a / 255.0f, ra = (float)ring.a / 255.0f;
+    for (int y = 0; y < d; y++) {
+        for (int x = 0; x < d; x++) {
+            float dx = (float)x + 0.5f - radius, dy = (float)y + 0.5f - radius;
+            float dist = sqrtf(dx * dx + dy * dy);
+            float outer = fminf(fmaxf(radius - dist, 0.0f), 1.0f);
+            if (outer <= 0.0f) continue;
+            float inner = fminf(fmaxf(radius - ring_w - dist, 0.0f), 1.0f);
+            float wf = fa * inner, wr = ra * (outer - inner);
+            float alpha = wf + wr;
+            uint8_t *px = bmp->pixels + (size_t)y * (size_t)bmp->stride + (size_t)x * 4;
+            px[0] = (uint8_t)fminf(255.0f, (float)fill.b * wf + (float)ring.b * wr + 0.5f);
+            px[1] = (uint8_t)fminf(255.0f, (float)fill.g * wf + (float)ring.g * wr + 0.5f);
+            px[2] = (uint8_t)fminf(255.0f, (float)fill.r * wf + (float)ring.r * wr + 0.5f);
+            px[3] = (uint8_t)fminf(255.0f, alpha * 255.0f + 0.5f);
+        }
+    }
+    InterlockedIncrement(&g_rc.live_bitmaps);
+    return bmp;
+}
+
 extern "C" void as_bitmap_destroy(AsBitmap *bmp)
 {
     if (!bmp) return;
@@ -3282,6 +3317,38 @@ extern "C" BOOL as_canvas_save_png(AsCanvas *canvas, const wchar_t *path)
     return ok;
 }
 
+extern "C" BOOL as_canvas_present_layered(AsCanvas *canvas, HWND hwnd)
+{
+    if (!canvas || !canvas->offscreen || !hwnd || !IsWindow(hwnd)) return FALSE;
+    UINT w = 0, h = 0;
+    if (FAILED(canvas->offscreen->GetSize(&w, &h)) || !w || !h) return FALSE;
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = (LONG)w;
+    info.bmiHeader.biHeight = -(LONG)h;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    HDC screen = GetDC(nullptr);
+    HDC memory = screen ? CreateCompatibleDC(screen) : nullptr;
+    void *bits = nullptr;
+    HBITMAP dib = memory ? CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    BOOL ok = FALSE;
+    /* WIC 32bppPBGRA is already the premultiplied BGRA layout UpdateLayeredWindow expects */
+    if (dib && bits && SUCCEEDED(canvas->offscreen->CopyPixels(nullptr, w * 4, w * 4 * h, (BYTE *)bits))) {
+        HGDIOBJ previous = SelectObject(memory, dib);
+        SIZE size = { (LONG)w, (LONG)h };
+        POINT origin = { 0, 0 };
+        BLENDFUNCTION blend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        ok = UpdateLayeredWindow(hwnd, screen, nullptr, &size, memory, &origin, 0, &blend, ULW_ALPHA);
+        SelectObject(memory, previous);
+    }
+    if (dib) DeleteObject(dib);
+    if (memory) DeleteDC(memory);
+    if (screen) ReleaseDC(nullptr, screen);
+    return ok;
+}
+
 extern "C" void as_canvas_destroy(AsCanvas *canvas)
 {
     if (!canvas) return;
@@ -3343,6 +3410,12 @@ extern "C" BOOL as_canvas_begin(AsCanvas *canvas, AsColor clear_color)
     canvas->rt->SetTransform(D2D1::Matrix3x2F::Identity());
     canvas->rt->Clear(to_d2d_color(clear_color));
     return TRUE;
+}
+
+extern "C" void as_canvas_set_translation(AsCanvas *canvas, float dx, float dy)
+{
+    if (!canvas || !canvas->rt) return;
+    canvas->rt->SetTransform(D2D1::Matrix3x2F::Translation(dx, dy));
 }
 
 extern "C" BOOL as_canvas_end(AsCanvas *canvas)

@@ -11,6 +11,7 @@
 
 static BOOL g_spotlight_registered = FALSE;
 static BOOL g_launchpad_registered = FALSE;
+static BOOL g_notes_registered = FALSE;
 
 static int ascii_icmp(const char *a, const char *b)
 {
@@ -239,27 +240,38 @@ BOOL as_hotkeys_register_spotlight(HWND hwnd, const char *preferred, char *out_a
     return FALSE;
 }
 
-BOOL as_hotkeys_register_launchpad(HWND hwnd, const char *combo, char *out_active, size_t active_cap)
+static BOOL register_exact_hotkey(HWND hwnd, int id, BOOL *registered,
+    const char *combo, char *out_active, size_t active_cap)
 {
     if (out_active && active_cap > 0) out_active[0] = 0;
     if (!hwnd || !IsWindow(hwnd)) return FALSE;
 
-    if (g_launchpad_registered) {
-        UnregisterHotKey(hwnd, AS_HOTKEY_ID_LAUNCHPAD);
-        g_launchpad_registered = FALSE;
+    if (*registered) {
+        UnregisterHotKey(hwnd, id);
+        *registered = FALSE;
     }
     if (!combo || !combo[0]) return FALSE;
 
-    if (register_one(hwnd, AS_HOTKEY_ID_LAUNCHPAD, combo)) {
-        g_launchpad_registered = TRUE;
+    if (register_one(hwnd, id, combo)) {
+        *registered = TRUE;
         if (out_active && active_cap > 0) {
             strncpy(out_active, combo, active_cap - 1);
             out_active[active_cap - 1] = 0;
         }
-        as_log_info("Registered Launchpad hotkey: %s", combo);
+        as_log_info("Registered hotkey id=0x%X: %s", id, combo);
         return TRUE;
     }
     return FALSE;
+}
+
+BOOL as_hotkeys_register_launchpad(HWND hwnd, const char *combo, char *out_active, size_t active_cap)
+{
+    return register_exact_hotkey(hwnd, AS_HOTKEY_ID_LAUNCHPAD, &g_launchpad_registered, combo, out_active, active_cap);
+}
+
+BOOL as_hotkeys_register_notes(HWND hwnd, const char *combo, char *out_active, size_t active_cap)
+{
+    return register_exact_hotkey(hwnd, AS_HOTKEY_ID_NOTES, &g_notes_registered, combo, out_active, active_cap);
 }
 
 BOOL as_hotkeys_rebind_exact(HWND hwnd, int id, const char *new_combo,
@@ -269,7 +281,13 @@ BOOL as_hotkeys_rebind_exact(HWND hwnd, int id, const char *new_combo,
     UINT mods = 0, vk = 0;
     if (!as_hotkey_parse(new_combo, &mods, &vk)) return FALSE;
 
-    BOOL *flag = (id == AS_HOTKEY_ID_SPOTLIGHT) ? &g_spotlight_registered : &g_launchpad_registered;
+    BOOL *flag;
+    switch (id) {
+    case AS_HOTKEY_ID_SPOTLIGHT: flag = &g_spotlight_registered; break;
+    case AS_HOTKEY_ID_LAUNCHPAD: flag = &g_launchpad_registered; break;
+    case AS_HOTKEY_ID_NOTES: flag = &g_notes_registered; break;
+    default: return FALSE;
+    }
     if (*flag) {
         UnregisterHotKey(hwnd, id);
         *flag = FALSE;
@@ -305,7 +323,11 @@ void as_hotkeys_unregister_all(HWND hwnd)
         if (g_launchpad_registered) {
             UnregisterHotKey(hwnd, AS_HOTKEY_ID_LAUNCHPAD);
         }
+        if (g_notes_registered) {
+            UnregisterHotKey(hwnd, AS_HOTKEY_ID_NOTES);
+        }
     }
     g_spotlight_registered = FALSE;
     g_launchpad_registered = FALSE;
+    g_notes_registered = FALSE;
 }

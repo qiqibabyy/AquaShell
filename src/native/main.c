@@ -15,6 +15,7 @@
 #include "../panels/launchpad_panel.h"
 #include "../panels/spotlight_panel.h"
 #include "../panels/settings_panel.h"
+#include "../panels/notes_panel.h"
 
 static LONG WINAPI emergency_exception_filter(EXCEPTION_POINTERS *info)
 {
@@ -49,6 +50,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
     wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     AsCliOptions cli = as_cli_parse(argc, (const wchar_t *const *)argv);
     if (argv) LocalFree(argv);
+
+    if (cli.self_test_notes) {
+        HRESULT hr = OleInitialize(NULL);
+        BOOL ok = as_notes_panel_selftest(instance, FALSE);
+        if (SUCCEEDED(hr)) OleUninitialize();
+        as_log_info("AquaShell Notes self-test: %s", ok ? "pass" : "fail");
+        as_log_shutdown();
+        return ok ? 0 : 104;
+    }
 
     /* Lightweight out-of-process crash watchdog (~1 MB RAM, no COM/GPU/UI) */
     if (cli.watchdog) {

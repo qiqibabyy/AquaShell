@@ -22,6 +22,8 @@
 #include "../panels/calendar_panel.h"
 #include "../panels/launchpad_panel.h"
 #include "../panels/spotlight_panel.h"
+#include "../panels/notes_panel.h"
+#include "../panels/notes_quick.h"
 #include "../panels/settings_panel.h"
 #include "../search/calculator.h"
 #include "../search/file_index.h"
@@ -84,6 +86,7 @@ enum {
     k_timer_performance_begin = 25,
     k_timer_performance_end = 26,
     k_timer_input_poll = 27,
+    k_timer_notes_restore = 28,
     k_input_poll_ms = 300,
     k_attention_tick_ms = 250,
     k_drop_open_with_delay_ms = 300,
@@ -111,7 +114,8 @@ enum {
     k_msg_jump_ready = WM_APP + 21,
     k_msg_jump_result = WM_APP + 22,
     k_msg_surface_luma = WM_APP + 23,
-    k_msg_quick_state = WM_APP + 24
+    k_msg_quick_state = WM_APP + 24,
+    k_msg_open_note = WM_APP + 26
     /* WM_APP + 25 is AS_MSG_SHELL_SETTINGS_MENU (control_center.h) */
 };
 
@@ -161,6 +165,9 @@ enum {
     k_cmd_power_efficiency = 233,
     k_cmd_power_balanced = 234,
     k_cmd_power_performance = 235,
+    k_cmd_notes = 236,
+    k_cmd_quick_note = 237,
+    k_cmd_pin_notes = 238,
     k_cmd_settings_page_base = 240,
     k_cmd_input_layout_base = 300,
     k_cmd_jump_base = 400
@@ -232,8 +239,10 @@ static volatile LONG g_catalog_scan_busy;
 static volatile LONG g_file_index_busy;
 static char g_active_spotlight_hotkey[32];
 static char g_active_launchpad_hotkey[32];
+static char g_active_notes_hotkey[32];
 static char g_last_spotlight_hotkey_cfg[32];
 static char g_last_launchpad_hotkey_cfg[32];
+static char g_last_notes_hotkey_cfg[32];
 static BOOL g_hotkey_warned;
 static BOOL g_last_file_search_enabled;
 static int g_last_file_search_depth;
@@ -249,6 +258,7 @@ static AsTrayDragGeom g_tray_drag_base_geom;
 static wchar_t g_tray_alt_rdown_key[160];
 static BOOL g_tray_alt_rdown_hidden;
 static wchar_t g_tray_menu_key[160];
+static char g_note_to_open[40];
 
 static const GUID k_shell_folder_programs = {
     0xA77F5D77u, 0x2E2Bu, 0x44C3u, { 0xA6u, 0xA2u, 0xABu, 0xA6u, 0x01u, 0x05u, 0x4Au, 0x51u }
@@ -370,6 +380,14 @@ static void open_native_spotlight(void)
     as_panel_toggle_spotlight(cursor, prev_fg);
 }
 
+static void open_native_quick_note(void)
+{
+    as_panel_close_spotlight(FALSE);
+    as_panel_close_launchpad(FALSE);
+    if (!as_notes_quick_open(g_instance, g_dark))
+        as_log_warn("Could not open the quick note window");
+}
+
 static void on_confirm_open_search_settings(void *ctx)
 {
     (void)ctx;
@@ -384,6 +402,7 @@ static void write_runtime_status(void)
     memset(&st, 0, sizeof(st));
     strncpy(st.active_spotlight_hotkey, g_active_spotlight_hotkey, sizeof(st.active_spotlight_hotkey) - 1);
     strncpy(st.active_launchpad_hotkey, g_active_launchpad_hotkey, sizeof(st.active_launchpad_hotkey) - 1);
+    strncpy(st.active_notes_hotkey, g_active_notes_hotkey, sizeof(st.active_notes_hotkey) - 1);
     as_taskbar_third_party_detected(st.taskbar_problem, ARRAYSIZE(st.taskbar_problem));
     const wchar_t *bak = as_config_store_corrupt_backup();
     if (bak && bak[0]) lstrcpynW(st.corrupt_backup, bak, ARRAYSIZE(st.corrupt_backup));
@@ -425,17 +444,21 @@ static void show_hotkey_conflict_notice(void)
 
 static void register_shell_hotkeys(BOOL defer_warning)
 {
-    if (!g_menu || g_self_test_mode) return;
+    if (!g_menu || g_self_test_mode || g_hotkeys_suspended) return;
     const AsConfig *cfg = as_config_store_get();
+    UnregisterHotKey(g_menu, AS_HOTKEY_ID_NOTES);
     as_hotkeys_register_spotlight(g_menu, cfg->spotlight.hotkey,
         g_active_spotlight_hotkey, sizeof(g_active_spotlight_hotkey));
     as_hotkeys_register_launchpad(g_menu, cfg->launchpad.hotkey,
         g_active_launchpad_hotkey, sizeof(g_active_launchpad_hotkey));
+    as_hotkeys_register_notes(g_menu, cfg->notes.hotkey, g_active_notes_hotkey, sizeof(g_active_notes_hotkey));
 
     strncpy(g_last_spotlight_hotkey_cfg, cfg->spotlight.hotkey, sizeof(g_last_spotlight_hotkey_cfg) - 1);
     g_last_spotlight_hotkey_cfg[sizeof(g_last_spotlight_hotkey_cfg) - 1] = 0;
     strncpy(g_last_launchpad_hotkey_cfg, cfg->launchpad.hotkey, sizeof(g_last_launchpad_hotkey_cfg) - 1);
     g_last_launchpad_hotkey_cfg[sizeof(g_last_launchpad_hotkey_cfg) - 1] = 0;
+    strncpy(g_last_notes_hotkey_cfg, cfg->notes.hotkey, sizeof(g_last_notes_hotkey_cfg) - 1);
+    g_last_notes_hotkey_cfg[sizeof(g_last_notes_hotkey_cfg) - 1] = 0;
 
     if (!g_hotkey_warned && _stricmp(g_active_spotlight_hotkey, cfg->spotlight.hotkey) != 0) {
         g_hotkey_warned = TRUE;
@@ -485,6 +508,8 @@ static void shutdown_clean_guard(void)
     as_popup_menu_close();
     as_confirm_dialog_close();
     as_panel_close_all_native();
+    as_notes_quick_shutdown();
+    as_notes_panel_shutdown();
     as_status_shutdown();
     as_watchdog_signal_clean_exit();
     as_config_store_flush();
@@ -626,6 +651,10 @@ static void open_dock_item(HWND owner, int index)
             open_native_launchpad();
             return;
         }
+        if (item->panel && wcscmp(item->panel, AS_DOCK_NOTES_PANEL) == 0) {
+            PostMessageW(g_menu, AS_MSG_SHELL_EXEC_CMD, k_cmd_notes, 0);
+            return;
+        }
         if (item->window_count > 0 && item->windows[0] && IsWindow(item->windows[0])) {
             as_window_activate(item->windows[0]);
             return;
@@ -765,6 +794,23 @@ static int find_duplicate_pin(const AsConfig *cfg, const AsPinCandidate *c)
 {
     int dup = as_pin_find_duplicate(cfg, c);
     return dup >= 0 ? dup : as_apps_find_existing_pin(cfg, &c->pin);
+}
+
+static BOOL has_notes_pin(const AsConfig *cfg)
+{
+    for (int i = 0; i < cfg->dock.pinned_count; i++) {
+        if (as_config_is_notes_pin(&cfg->dock.pinned[i])) return TRUE;
+    }
+    return FALSE;
+}
+
+static void pin_notes_in_dock(void)
+{
+    AsConfig *cfg = as_config_store_begin_edit();
+    if (!cfg || has_notes_pin(cfg)) return;
+    AsPinnedApp pin;
+    as_config_init_notes_pin(&pin);
+    if (insert_dock_pin(cfg, &pin, -1)) commit_pin_change_and_refresh();
 }
 
 static void pin_running_item_by_key(const wchar_t *key, int insert_idx)
@@ -1276,6 +1322,9 @@ static void on_popup_menu_select(int command_id, void *ctx)
     case k_cmd_pin:
         pin_running_item_by_key(g_menu_ctx.key, -1);
         break;
+    case k_cmd_pin_notes:
+        pin_notes_in_dock();
+        break;
     case k_cmd_reveal:
         if (g_menu_ctx.reveal_path[0]) {
             as_launcher_reveal_in_explorer(g_menu_ctx.reveal_path);
@@ -1348,6 +1397,14 @@ static void on_popup_menu_select(int command_id, void *ctx)
         break;
     case k_cmd_spotlight:
         open_native_spotlight();
+        break;
+    case k_cmd_notes:
+        as_panel_close_spotlight(FALSE);
+        as_panel_close_launchpad(FALSE);
+        as_notes_panel_open(g_instance, g_dark, NULL);
+        break;
+    case k_cmd_quick_note:
+        open_native_quick_note();
         break;
     case k_cmd_sleep:
         as_confirm_dialog_show(
@@ -1483,6 +1540,13 @@ static int compose_dock_menu(AsMenuEntry *out, const AsJumpList *jump)
     return count + g_dock_menu_count;
 }
 
+static void add_dock_notes_pin_entry(AsMenuEntry *entries, int *count)
+{
+    if (has_notes_pin(as_config_store_get())) return;
+    add_menu_item(entries, count, AS_MAX_POPUP_MENU_ITEMS,
+        L"\u5C06\u4FBF\u7B7E\u56FA\u5B9A\u5230 Dock", k_cmd_pin_notes, TRUE, FALSE, FALSE);
+}
+
 static void show_dock_context_menu(int dock_index, POINT fallback_screen)
 {
     as_popup_menu_close();
@@ -1592,9 +1656,11 @@ static void show_dock_context_menu(int dock_index, POINT fallback_screen)
         }
         if (!item->is_file_zone) {
             add_menu_sep(entries, &count, ARRAYSIZE(entries));
+            add_dock_notes_pin_entry(entries, &count);
             add_menu_item(entries, &count, ARRAYSIZE(entries), L"Dock \x8BBE\x7F6E\x2026", k_cmd_dock_settings, TRUE, FALSE, FALSE);
         }
     } else {
+        add_dock_notes_pin_entry(entries, &count);
         add_menu_item(entries, &count, ARRAYSIZE(entries), L"Dock \x8BBE\x7F6E\x2026", k_cmd_dock_settings, TRUE, FALSE, FALSE);
         add_menu_sep(entries, &count, ARRAYSIZE(entries));
         add_menu_item(entries, &count, ARRAYSIZE(entries), L"\x9000\x51FA AquaShell", k_cmd_quit_shell, TRUE, FALSE, TRUE);
@@ -1651,6 +1717,9 @@ static void show_logo_menu(POINT screen_anchor)
     if (lp_combo && lp_combo[0]) {
         MultiByteToWideChar(CP_UTF8, 0, lp_combo, -1, lp_hint, ARRAYSIZE(lp_hint));
     }
+    wchar_t note_hint[32] = {0};
+    if (g_active_notes_hotkey[0])
+        MultiByteToWideChar(CP_UTF8, 0, g_active_notes_hotkey, -1, note_hint, ARRAYSIZE(note_hint));
 
     add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"\x5173\x4E8E AquaShell", NULL, k_cmd_about, TRUE, FALSE, FALSE, FALSE);
     add_menu_sep(entries, &count, ARRAYSIZE(entries));
@@ -1658,6 +1727,9 @@ static void show_logo_menu(POINT screen_anchor)
     add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"AquaShell \x8BBE\x7F6E\x2026", NULL, k_cmd_shell_settings, TRUE, FALSE, FALSE, FALSE);
     add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"\x542F\x52A8\x53F0", lp_hint[0] ? lp_hint : NULL, k_cmd_launchpad, TRUE, FALSE, FALSE, FALSE);
     add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"\x641C\x7D22", spot_hint[0] ? spot_hint : NULL, k_cmd_spotlight, TRUE, FALSE, FALSE, FALSE);
+    add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"\x4FBF\x7B7E", NULL, k_cmd_notes, TRUE, FALSE, FALSE, FALSE);
+    add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"新建快速便签",
+        note_hint[0] ? note_hint : NULL, k_cmd_quick_note, TRUE, FALSE, FALSE, FALSE);
     add_menu_sep(entries, &count, ARRAYSIZE(entries));
     add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"\x7761\x7720\x2026", NULL, k_cmd_sleep, TRUE, FALSE, FALSE, FALSE);
     add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"\x91CD\x65B0\x542F\x52A8\x2026", NULL, k_cmd_restart, TRUE, FALSE, FALSE, FALSE);
@@ -2300,6 +2372,8 @@ static void position_bars(void)
     g_menu_dpi = menu_desc.dpi ? menu_desc.dpi : USER_DEFAULT_SCREEN_DPI;
     g_dock_dpi = dock_desc.dpi ? dock_desc.dpi : USER_DEFAULT_SCREEN_DPI;
     g_dark = resolve_effective_dark_theme(cfg);
+    as_notes_panel_set_theme(g_dark);
+    as_notes_quick_set_theme(g_dark);
     AsSurfaceEnv surface_env;
     as_surface_env_query(&surface_env, g_dark);
     AsColor accent = surface_env.system_accent;
@@ -2587,7 +2661,8 @@ static void apply_reloaded_config(void)
 
     if (!g_self_test_mode) {
         if (_stricmp(cfg->spotlight.hotkey, g_last_spotlight_hotkey_cfg) != 0 ||
-            _stricmp(cfg->launchpad.hotkey, g_last_launchpad_hotkey_cfg) != 0) {
+            _stricmp(cfg->launchpad.hotkey, g_last_launchpad_hotkey_cfg) != 0 ||
+            _stricmp(cfg->notes.hotkey, g_last_notes_hotkey_cfg) != 0) {
             g_hotkey_warned = FALSE;
             register_shell_hotkeys(FALSE);
         }
@@ -3013,7 +3088,24 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             const COPYDATASTRUCT *copy = (const COPYDATASTRUCT *)lparam;
             if (copy->dwData == AS_APPEARANCE_COPYDATA) return handle_appearance_preview((HWND)wparam, copy);
             if (copy->dwData == AS_TRAY_ICON_COPYDATA) return handle_settings_tray_icon((HWND)wparam, copy);
+            if (copy->dwData == AS_NOTES_OPEN_COPYDATA) {
+                HWND sender = (HWND)wparam;
+                if (!sender || sender != FindWindowW(AS_SPOTLIGHT_PANEL_CLASS, NULL) ||
+                    !copy->lpData || copy->cbData < 2 || copy->cbData > sizeof(g_note_to_open)) return FALSE;
+                const char *id = (const char *)copy->lpData;
+                if (memchr(id, 0, copy->cbData) != id + copy->cbData - 1) return FALSE;
+                memcpy(g_note_to_open, id, copy->cbData);
+                return PostMessageW(g_menu, k_msg_open_note, 0, 0);
+            }
             return handle_launchpad_dock_request((HWND)wparam, copy);
+        }
+        return 0;
+    case k_msg_open_note:
+        if (window == g_menu && g_note_to_open[0]) {
+            char id[sizeof(g_note_to_open)];
+            memcpy(id, g_note_to_open, sizeof(id));
+            g_note_to_open[0] = 0;
+            as_notes_panel_open(g_instance, g_dark, id);
         }
         return 0;
     case WM_NCHITTEST:
@@ -3214,6 +3306,11 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             } else {
                 KillTimer(g_menu, k_timer_tray_drag_poll);
             }
+            return 0;
+        }
+        if (window == g_menu && wparam == k_timer_notes_restore) {
+            KillTimer(g_menu, k_timer_notes_restore);
+            as_notes_panel_restore(g_instance, g_dark);
             return 0;
         }
         if (window == g_menu && wparam == k_timer_net_boot) {
@@ -3434,6 +3531,8 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
                 }
             } else if (wparam == AS_HOTKEY_ID_LAUNCHPAD) {
                 open_native_launchpad();
+            } else if (wparam == AS_HOTKEY_ID_NOTES) {
+                open_native_quick_note();
             }
         }
         return 0;
@@ -3691,6 +3790,10 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
     }
     case WM_CLOSE:
         if (window == g_menu) {
+            if (!as_notes_quick_flush() || !as_notes_panel_flush()) {
+                MessageBoxW(g_menu, L"便签保存失败，请检查便签窗口并重试。", L"AquaShell", MB_OK | MB_ICONWARNING);
+                return 0;
+            }
             shutdown_clean_guard();
             DestroyWindow(window);
         } else if (g_menu) {
@@ -3706,6 +3809,7 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
         break;
     case WM_QUERYENDSESSION:
         if (window == g_menu) {
+            if (!as_notes_quick_flush() || !as_notes_panel_flush()) return FALSE;
             as_watchdog_signal_clean_exit();
             as_config_store_flush();
         }
@@ -3917,9 +4021,12 @@ static int run_m3_apps_and_cache_selftest(void)
     AsConfig *fresh_cfg = (AsConfig *)calloc(1, sizeof(AsConfig));
     if (!fresh_cfg) return 57;
     as_config_init_defaults(fresh_cfg);
+    int base_pin_count = fresh_cfg->dock.pinned_count;
     if (!as_catalog_resolve_default_pins(fresh_cfg) ||
         !fresh_cfg->general.first_run_completed ||
-        fresh_cfg->dock.pinned_count < 4) {
+        fresh_cfg->dock.pinned_count < base_pin_count ||
+        fresh_cfg->dock.pinned_count > base_pin_count + 1 ||
+        !as_config_is_notes_pin(&fresh_cfg->dock.pinned[fresh_cfg->dock.pinned_count - 2])) {
         free(fresh_cfg);
         return 58;
     }
@@ -4502,6 +4609,7 @@ static int run_selftest_assertions(HINSTANCE instance)
     }
 
     /* Milestone 9: Fullscreen, mixed DPI, hot-unplug fallback, virtual desktop & compositor clock */
+    if (!as_notes_panel_selftest(instance, g_dark)) return 104;
     int m9_rc = run_m9_multiscreen_fs_vdesk_selftest();
     if (m9_rc != 0) return m9_rc;
 
@@ -4566,11 +4674,15 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
         as_log_info("App catalog initialized (%d deduplicated apps)", as_catalog_count());
     }
 
-    if (!g_self_test_mode && !as_config_store_get()->general.first_run_completed) {
+    if (!g_self_test_mode) {
         AsConfig *mut_cfg = as_config_store_begin_edit();
-        if (mut_cfg && as_catalog_resolve_default_pins(mut_cfg)) {
-            as_config_store_commit_edit(TRUE);
-            as_log_info("Resolved dynamic default pins (pinned count=%d)", mut_cfg->dock.pinned_count);
+        if (mut_cfg) {
+            BOOL upgraded = as_config_upgrade_dock_notes(mut_cfg);
+            BOOL resolved = as_catalog_resolve_default_pins(mut_cfg);
+            if (upgraded || resolved) {
+                as_config_store_commit_edit(TRUE);
+                as_log_info("Applied Dock default pins (pinned count=%d)", mut_cfg->dock.pinned_count);
+            }
         }
     }
 
@@ -4664,6 +4776,7 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
         g_hotkey_warned = FALSE;
         register_shell_hotkeys(TRUE);
         SetTimer(g_menu, k_timer_net_boot, 150, NULL);
+        SetTimer(g_menu, k_timer_notes_restore, 300, NULL);
         if (catalog_from_cache) {
             SetTimer(g_menu, k_timer_catalog_boot, 2500, NULL);
         }
@@ -4809,6 +4922,7 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
                 running = FALSE;
                 break;
             }
+            if (as_notes_panel_route_tab(&msg)) continue;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

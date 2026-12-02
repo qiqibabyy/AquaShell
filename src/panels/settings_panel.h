@@ -57,6 +57,7 @@ BOOL as_settings_matches_preset(const AsConfig *cfg, const AsAppearancePreset *p
 typedef struct {
     char active_spotlight_hotkey[32];
     char active_launchpad_hotkey[32];
+    char active_notes_hotkey[32];
     wchar_t taskbar_problem[256];
     wchar_t corrupt_backup[AS_PATH_CAP];
     int catalog_count;

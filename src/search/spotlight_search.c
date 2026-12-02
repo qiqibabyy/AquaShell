@@ -21,6 +21,7 @@ static const BuiltinCommand k_commands[] = {
     { L"\x6253\x5F00 AquaShell \x8BBE\x7F6E", { L"settings", L"aquashell", L"shezhi", NULL }, 0xE713, AS_SP_CMD_SETTINGS },
     { L"\x6253\x5F00\x7CFB\x7EDF\x8BBE\x7F6E", { L"windows settings", L"xitongshezhi", NULL, NULL }, 0xE713, AS_SP_CMD_SYS_SETTINGS },
     { L"\x542F\x52A8\x53F0", { L"launchpad", L"qidongtai", NULL, NULL }, 0xE80A, AS_SP_CMD_LAUNCHPAD },
+    { L"\x6253\x5F00\x4FBF\x7B7E", { L"notes", L"stickies", L"beiqian", NULL }, 0xE70B, AS_SP_CMD_NOTES },
     { L"\x6E05\x7A7A\x56DE\x6536\x7AD9", { L"empty trash", L"recycle bin", L"huishouzhan", NULL }, 0xE74D, AS_SP_CMD_EMPTY_TRASH },
     { L"\x9000\x51FA AquaShell", { L"quit aquashell", L"tuichu", NULL, NULL }, 0xE7E8, AS_SP_CMD_QUIT }
 };
@@ -50,6 +51,7 @@ const wchar_t *as_spotlight_kind_label(AsSearchResultKind kind)
     case AS_SR_APP:        return L"\x5E94\x7528"; /* 应用 */
     case AS_SR_COMMAND:    return L"\x547D\x4EE4"; /* 命令 */
     case AS_SR_FILE:       return L"\x6587\x4EF6"; /* 文件 */
+    case AS_SR_NOTE:       return L"\x4FBF\x7B7E"; /* 便签 */
     default:               return L"";
     }
 }
@@ -58,7 +60,11 @@ static int compare_results(const void *a, const void *b)
 {
     const AsSpotlightResult *ra = (const AsSpotlightResult *)a;
     const AsSpotlightResult *rb = (const AsSpotlightResult *)b;
-    if (ra->kind != rb->kind) return (int)ra->kind - (int)rb->kind;
+    if (ra->kind != rb->kind) {
+        if (ra->kind == AS_SR_NOTE && rb->kind == AS_SR_FILE) return -1;
+        if (ra->kind == AS_SR_FILE && rb->kind == AS_SR_NOTE) return 1;
+        return (int)ra->kind - (int)rb->kind;
+    }
     if (rb->score != ra->score) return rb->score - ra->score;
     return (int)wcslen(ra->title) - (int)wcslen(rb->title);
 }
@@ -73,6 +79,17 @@ int as_spotlight_search(
     const AsFileIndex *files,
     AsSpotlightResult *out_results,
     int max_out)
+{
+    return as_spotlight_search_with_notes(query, calc_enabled, apps, app_keys, app_count,
+        recent, files, NULL, 0, out_results, max_out);
+}
+
+int as_spotlight_search_with_notes(
+    const wchar_t *query, BOOL calc_enabled,
+    const AsAppEntry *apps, const AsPinyinKey *app_keys, int app_count,
+    const AsRecentConfig *recent, const AsFileIndex *files,
+    const AsNoteSearchHit *notes, int note_count,
+    AsSpotlightResult *out_results, int max_out)
 {
     if (!query || !out_results || max_out <= 0) return 0;
 
@@ -162,7 +179,23 @@ int as_spotlight_search(
         }
     }
 
-    /* 4. Files (max 5) */
+    for (int i = 0; notes && i < note_count && i < 5 && total < (int)ARRAYSIZE(all); i++) {
+        const AsNoteSearchHit *hit = &notes[i];
+        AsSpotlightResult *r = &all[total++];
+        memset(r, 0, sizeof(*r));
+        r->kind = AS_SR_NOTE;
+        strcpy(r->note_id, hit->id);
+        lstrcpynW(r->title, hit->title, ARRAYSIZE(r->title));
+        lstrcpynW(r->subtitle, hit->snippet[0] ? hit->snippet : as_spotlight_kind_label(r->kind),
+            ARRAYSIZE(r->subtitle));
+        r->glyph = 0xE70B;
+        r->highlight_start = hit->highlight_start;
+        r->highlight_length = hit->highlight_length;
+        r->score = hit->score;
+        r->app_index = -1;
+    }
+
+    /* Files (max 5) */
     if (files && files->count > 0) {
         AsFileHit hits[6];
         int ffound = as_file_index_query(files, trimmed, hits, 5);

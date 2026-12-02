@@ -91,6 +91,8 @@ BOOL as_bitmap_save_png_file_sta(const AsBitmap *bmp, const wchar_t *path);
 AsBitmap *as_bitmap_from_hicon(HICON icon, int target_px);
 AsBitmap *as_bitmap_from_hicon_sta(HICON icon, int target_px);
 AsBitmap *as_bitmap_from_hbitmap_sta(HBITMAP bitmap, int target_px);
+/* Anti-aliased filled circle with an optional ring (menu colour swatches); ring.a == 0 draws none */
+AsBitmap *as_bitmap_create_dot(int diameter_px, AsColor fill, AsColor ring);
 void as_bitmap_destroy(AsBitmap *bmp);
 SIZE as_bitmap_size(const AsBitmap *bmp);
 /* Alpha-blend a bitmap at its own size onto a GDI DC */
@@ -206,12 +208,16 @@ AsCanvas *as_canvas_create_ex(HWND hwnd, BOOL transparent);
 /* WIC-backed canvas for deterministic captures of the same drawing code. */
 AsCanvas *as_canvas_create_offscreen(int width_px, int height_px);
 BOOL      as_canvas_save_png(AsCanvas *canvas, const wchar_t *path);
+/* Push an offscreen canvas of exactly the window's size to a WS_EX_LAYERED window (per-pixel alpha) */
+BOOL      as_canvas_present_layered(AsCanvas *canvas, HWND hwnd);
 void      as_canvas_destroy(AsCanvas *canvas);
 void      as_canvas_set_dark_frame(HWND hwnd, BOOL dark_frame);
 /* Mica system backdrop behind the whole window (frame extended into the client); FALSE when unsupported */
 BOOL      as_canvas_set_mica(HWND hwnd, BOOL enable);
 BOOL      as_canvas_resize(AsCanvas *canvas, int width_px, int height_px);
 BOOL      as_canvas_begin(AsCanvas *canvas, AsColor clear_color);
+/* Offset later drawing (as_canvas_begin resets it) */
+void      as_canvas_set_translation(AsCanvas *canvas, float dx, float dy);
 BOOL      as_canvas_end(AsCanvas *canvas);
 void      as_canvas_push_clip(AsCanvas *canvas, float x, float y, float w, float h);
 void      as_canvas_pop_clip(AsCanvas *canvas);

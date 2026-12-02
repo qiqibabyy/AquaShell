@@ -5,6 +5,9 @@
 #include "../ui/surface_style.h"
 #include "../ui/dock_metrics.h"
 
+#define AS_DOCK_NOTES_PIN_ID L"app.notes"
+#define AS_DOCK_NOTES_TARGET L"notes"
+
 enum {
     AS_CONFIG_SCHEMA_VERSION = 1,
     AS_MAX_PINNED_APPS = 48,
@@ -97,6 +100,7 @@ typedef struct {
     int jump_list_max_per_category;
     AsPinnedApp pinned[AS_MAX_PINNED_APPS];
     int pinned_count;
+    BOOL notes_pin_migrated;
     BOOL badges;
     AsBadgeStyle badge_style;
     AsBadgeBounce badge_bounce;
@@ -164,6 +168,10 @@ typedef struct {
 } AsSpotlightConfig;
 
 typedef struct {
+    char hotkey[32];
+} AsNotesConfig;
+
+typedef struct {
     wchar_t app_ids[AS_MAX_RECENT_APPS][320];
     int count;
 } AsRecentConfig;
@@ -199,6 +207,7 @@ typedef struct {
     AsMenuBarConfig menu_bar;
     AsLaunchpadConfig launchpad;
     AsSpotlightConfig spotlight;
+    AsNotesConfig notes;
     AsRecentConfig recent;
     /* Raw comma-free JSON entries ("key": <raw_value>) for unknown top-level fields */
     char extra_root_fields[AS_CONFIG_EXTRA_JSON_CAP];
@@ -210,6 +219,9 @@ BOOL as_aquatheme_load(const wchar_t *path, AsAppearancePreset *out);
 BOOL as_aquatheme_save(const wchar_t *path, const AsAppearancePreset *preset);
 
 void as_config_init_defaults(AsConfig *cfg);
+void as_config_init_notes_pin(AsPinnedApp *pin);
+BOOL as_config_is_notes_pin(const AsPinnedApp *pin);
+BOOL as_config_upgrade_dock_notes(AsConfig *cfg);
 void as_config_normalize(AsConfig *cfg);
 
 BOOL as_config_parse_json(const char *json_utf8, size_t len, AsConfig *out_cfg);

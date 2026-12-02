@@ -87,6 +87,11 @@ void page_general(SpState *st)
     }
     ui_group_end(st);
 
+    ui_caption(st, L"\x5FEB\x6377\x952E");
+    ui_group_begin(st);
+    ui_hotkey(st, L"\x65B0\x5EFA\x5FEB\x901F\x4FBF\x7B7E", SP_HOTKEY_NOTES);
+    ui_group_end(st);
+
     ui_caption(st, L"\x542F\x52A8\x4E0E\x4EFB\x52A1\x680F");
     ui_group_begin(st);
     if (ui_toggle(st, L"\x767B\x5F55 Windows \x65F6\x542F\x52A8 AquaShell", L"\x5199\x5165\x5F53\x524D\x7528\x6237\x7684\x201C\x542F\x52A8\x201D\x9879\xFF0C\x4E0D\x9700\x8981\x7BA1\x7406\x5458\x6743\x9650", &c->general.start_on_boot)) {

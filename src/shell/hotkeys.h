@@ -9,7 +9,8 @@ extern "C" {
 
 enum {
     AS_HOTKEY_ID_SPOTLIGHT = 0xA001,
-    AS_HOTKEY_ID_LAUNCHPAD = 0xA002
+    AS_HOTKEY_ID_LAUNCHPAD = 0xA002,
+    AS_HOTKEY_ID_NOTES = 0xA003
 };
 
 /* Parses "Alt+Space", "Ctrl+Alt+L", "Win+F2", etc. Requires >= 1 modifier and a valid VK. */
@@ -24,6 +25,9 @@ BOOL as_hotkeys_register_spotlight(HWND hwnd, const char *preferred, char *out_a
 
 /* Registers Launchpad hotkey (optional, no fallback chain). */
 BOOL as_hotkeys_register_launchpad(HWND hwnd, const char *combo, char *out_active, size_t active_cap);
+
+/* Registers the Quick Note hotkey. A conflict leaves out_active empty. */
+BOOL as_hotkeys_register_notes(HWND hwnd, const char *combo, char *out_active, size_t active_cap);
 
 /* Rebinds exact combo (no fallback); if registration fails, restores fallback_old and returns FALSE. */
 BOOL as_hotkeys_rebind_exact(HWND hwnd, int id, const char *new_combo,

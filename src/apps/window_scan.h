@@ -5,6 +5,8 @@
 #include "../core/config.h"
 #include "attention.h"
 
+#define AS_DOCK_NOTES_PANEL L"internal:notes"
+
 enum {
     AS_MAX_DOCK_ITEMS = 64,
     AS_MAX_TRACKED_WINDOWS = 256,

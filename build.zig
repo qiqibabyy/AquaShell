@@ -87,6 +87,11 @@ pub fn build(b: *std.Build) void {
             "src/status/wifi_networks.c",
             "src/status/input_method.c",
             "src/panels/panel_launcher.c",
+            "src/panels/notes_store.c",
+            "src/panels/notes_text.c",
+            "src/panels/notes_chrome.c",
+            "src/panels/notes_panel.c",
+            "src/panels/notes_quick.c",
             "src/panels/control_center.c",
             "src/panels/calendar_panel.c",
             "src/panels/launchpad_layout.c",
@@ -166,6 +171,7 @@ pub fn build(b: *std.Build) void {
         "windowscodecs",
         "imm32",
         "comdlg32",
+        "comctl32",
         "shlwapi",
     };
     for (system_libs) |lib| {
@@ -253,6 +259,8 @@ pub fn build(b: *std.Build) void {
             "src/panels/launchpad_store.c",
             "src/panels/launchpad_transfer.c",
             "src/panels/settings_logic.c",
+            "src/panels/notes_store.c",
+            "src/panels/notes_text.c",
             "src/panels/sp_anim.c",
             "src/status/menu_status.c",
             "src/status/wifi_networks.c",

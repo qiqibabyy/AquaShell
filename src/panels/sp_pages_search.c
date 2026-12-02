@@ -21,7 +21,7 @@ void page_search(SpState *st)
     wchar_t v[48];
     ui_title(st, L"\x805A\x7126\x641C\x7D22");
     ui_group_begin(st);
-    ui_hotkey(st, L"\x5FEB\x6377\x952E", 1);
+    ui_hotkey(st, L"\x5FEB\x6377\x952E", SP_HOTKEY_SPOTLIGHT);
     if (ui_toggle(st, L"\x8BA1\x7B97\x5668", L"\x8F93\x5165\x7B97\x5F0F\x76F4\x63A5\x663E\x793A\x7ED3\x679C\xFF0C\x56DE\x8F66\x590D\x5236", &c->spotlight.enable_calculator)) sp_commit(st);
     if (ui_toggle(st, L"\x5168\x5C4F\x5E94\x7528\x4E2D\x7981\x7528\x5FEB\x6377\x952E", NULL, &c->spotlight.disable_in_fullscreen)) sp_commit(st);
     ui_group_end(st);

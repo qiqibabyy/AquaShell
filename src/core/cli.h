@@ -8,6 +8,7 @@ typedef struct {
     BOOL recover;
     BOOL restart_explorer;
     BOOL self_test;
+    BOOL self_test_notes;
     BOOL autostart;
     BOOL watchdog;
     DWORD watchdog_pid;

@@ -9,6 +9,8 @@
 #include <string.h>
 #include <wchar.h>
 
+static const char k_default_notes_hotkey[] = "Alt+N";
+
 static int ascii_icmp(const char *a, const char *b)
 {
     if (!a || !b) return a == b ? 0 : (a ? 1 : -1);
@@ -43,6 +45,65 @@ static void copy_wide_from_utf8(wchar_t *dst, size_t cap, const char *utf8)
     if (written <= 0) {
         dst[cap - 1] = 0;
     }
+}
+
+void as_config_init_notes_pin(AsPinnedApp *pin)
+{
+    *pin = (AsPinnedApp){
+        .id = AS_DOCK_NOTES_PIN_ID, .name = L"\x4FBF\x7B7E", .kind = L"internal",
+        .target = AS_DOCK_NOTES_TARGET, .icon_cache_key = L"internal.notes", .zone = L"apps",
+    };
+}
+
+BOOL as_config_is_notes_pin(const AsPinnedApp *pin)
+{
+    return _wcsicmp(pin->id, AS_DOCK_NOTES_PIN_ID) == 0 ||
+        (_wcsicmp(pin->kind, L"internal") == 0 && _wcsicmp(pin->target, AS_DOCK_NOTES_TARGET) == 0);
+}
+
+static BOOL is_legacy_notepad_pin(const AsPinnedApp *pin, const wchar_t *system_notepad)
+{
+    if (_wcsicmp(pin->zone, L"files") == 0) return FALSE;
+    static const wchar_t notepad_aumid[] = L"Microsoft.WindowsNotepad_8wekyb3d8bbwe!App";
+    return _wcsicmp(pin->id, L"app.notepad") == 0 ||
+        _wcsicmp(pin->id, L"pin:af:Microsoft.WindowsNotepad_8wekyb3d8bbwe!App") == 0 ||
+        _wcsicmp(pin->app_user_model_id, notepad_aumid) == 0 ||
+        _wcsicmp(pin->target, L"shell:AppsFolder\\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App") == 0 ||
+        _wcsicmp(pin->target, L"notepad.exe") == 0 ||
+        (*system_notepad && _wcsicmp(pin->target, system_notepad) == 0);
+}
+
+BOOL as_config_upgrade_dock_notes(AsConfig *cfg)
+{
+    if (!cfg || cfg->dock.notes_pin_migrated) return FALSE;
+    AsDockConfig *dock = &cfg->dock;
+    dock->notes_pin_migrated = TRUE;
+
+    wchar_t system_notepad[AS_PATH_CAP] = {0};
+    DWORD path_len = ExpandEnvironmentStringsW(L"%SystemRoot%\\System32\\notepad.exe",
+        system_notepad, ARRAYSIZE(system_notepad));
+    if (!path_len || path_len >= ARRAYSIZE(system_notepad)) system_notepad[0] = 0;
+    int replace_at = -1;
+    for (int i = 0; i < dock->pinned_count; i++) {
+        if (is_legacy_notepad_pin(&dock->pinned[i], system_notepad)) {
+            replace_at = i;
+            break;
+        }
+    }
+    if (replace_at < 0) return TRUE;
+
+    int kept = 0;
+    for (int i = 0; i < dock->pinned_count; i++) {
+        const AsPinnedApp *pin = &dock->pinned[i];
+        if (i == replace_at) {
+            as_config_init_notes_pin(&dock->pinned[kept++]);
+        } else if (!as_config_is_notes_pin(pin) && !is_legacy_notepad_pin(pin, system_notepad)) {
+            if (kept != i) dock->pinned[kept] = *pin;
+            kept++;
+        }
+    }
+    dock->pinned_count = kept;
+    return TRUE;
 }
 
 void as_config_init_defaults(AsConfig *cfg)
@@ -103,7 +164,8 @@ void as_config_init_defaults(AsConfig *cfg)
     }
     cfg->dock.badge_alias_count = 0;
 
-    cfg->dock.pinned_count = 3;
+    cfg->dock.pinned_count = 4;
+    cfg->dock.notes_pin_migrated = TRUE;
     lstrcpynW(cfg->dock.pinned[0].id, L"app.launchpad", ARRAYSIZE(cfg->dock.pinned[0].id));
     lstrcpynW(cfg->dock.pinned[0].name, L"\x542F\x52A8\x53F0", ARRAYSIZE(cfg->dock.pinned[0].name));
     lstrcpynW(cfg->dock.pinned[0].kind, L"internal", ARRAYSIZE(cfg->dock.pinned[0].kind));
@@ -119,12 +181,14 @@ void as_config_init_defaults(AsConfig *cfg)
     lstrcpynW(cfg->dock.pinned[1].icon_cache_key, L"explorer.exe", ARRAYSIZE(cfg->dock.pinned[1].icon_cache_key));
     cfg->dock.pinned[1].show_in_launchpad = TRUE;
 
-    lstrcpynW(cfg->dock.pinned[2].id, L"app.settings", ARRAYSIZE(cfg->dock.pinned[2].id));
-    lstrcpynW(cfg->dock.pinned[2].name, L"AquaShell \x8BBE\x7F6E", ARRAYSIZE(cfg->dock.pinned[2].name));
-    lstrcpynW(cfg->dock.pinned[2].kind, L"internal", ARRAYSIZE(cfg->dock.pinned[2].kind));
-    lstrcpynW(cfg->dock.pinned[2].target, L"settings", ARRAYSIZE(cfg->dock.pinned[2].target));
-    lstrcpynW(cfg->dock.pinned[2].icon_cache_key, L"internal.settings", ARRAYSIZE(cfg->dock.pinned[2].icon_cache_key));
-    cfg->dock.pinned[2].show_in_launchpad = TRUE;
+    as_config_init_notes_pin(&cfg->dock.pinned[2]);
+
+    lstrcpynW(cfg->dock.pinned[3].id, L"app.settings", ARRAYSIZE(cfg->dock.pinned[3].id));
+    lstrcpynW(cfg->dock.pinned[3].name, L"AquaShell \x8BBE\x7F6E", ARRAYSIZE(cfg->dock.pinned[3].name));
+    lstrcpynW(cfg->dock.pinned[3].kind, L"internal", ARRAYSIZE(cfg->dock.pinned[3].kind));
+    lstrcpynW(cfg->dock.pinned[3].target, L"settings", ARRAYSIZE(cfg->dock.pinned[3].target));
+    lstrcpynW(cfg->dock.pinned[3].icon_cache_key, L"internal.settings", ARRAYSIZE(cfg->dock.pinned[3].icon_cache_key));
+    cfg->dock.pinned[3].show_in_launchpad = TRUE;
 
     cfg->menu_bar.enabled = TRUE;
     cfg->menu_bar.height = 28;
@@ -165,6 +229,8 @@ void as_config_init_defaults(AsConfig *cfg)
     lstrcpynW(cfg->spotlight.paths[3], L"Pictures", ARRAYSIZE(cfg->spotlight.paths[3]));
     cfg->spotlight.enable_calculator = TRUE;
     cfg->spotlight.disable_in_fullscreen = FALSE;
+
+    copy_ascii(cfg->notes.hotkey, sizeof(cfg->notes.hotkey), k_default_notes_hotkey);
 
     cfg->recent.count = 0;
 }
@@ -373,6 +439,10 @@ void as_config_normalize(AsConfig *cfg)
     if (cfg->spotlight.max_index_entries > 500000) cfg->spotlight.max_index_entries = 500000;
     if (cfg->spotlight.path_count < 0) cfg->spotlight.path_count = 0;
     if (cfg->spotlight.path_count > AS_MAX_SPOTLIGHT_PATHS) cfg->spotlight.path_count = AS_MAX_SPOTLIGHT_PATHS;
+
+    if (!cfg->notes.hotkey[0]) {
+        copy_ascii(cfg->notes.hotkey, sizeof(cfg->notes.hotkey), k_default_notes_hotkey);
+    }
 
     if (cfg->recent.count < 0) cfg->recent.count = 0;
     if (cfg->recent.count > AS_MAX_RECENT_APPS) cfg->recent.count = AS_MAX_RECENT_APPS;
@@ -910,6 +980,7 @@ static BOOL parse_dock_field(const char *key, JsonReader *r, void *ctx)
     if (ascii_icmp(key, "showRecycleBin") == 0) return jr_parse_bool(r, &d->show_recycle_bin);
     if (ascii_icmp(key, "showUnpinnedRunningApps") == 0) return jr_parse_bool(r, &d->show_unpinned_running_apps);
     if (ascii_icmp(key, "clickMinimizesIfFrontmost") == 0) return jr_parse_bool(r, &d->click_minimizes_if_frontmost);
+    if (ascii_icmp(key, "notesPinMigrated") == 0) return jr_parse_bool(r, &d->notes_pin_migrated);
     if (ascii_icmp(key, "pinned") == 0) return parse_pinned_array(r, d);
     if (ascii_icmp(key, "badges") == 0) return jr_parse_bool(r, &d->badges);
     if (ascii_icmp(key, "badgeStyle") == 0) {
@@ -1153,6 +1224,14 @@ static BOOL parse_spotlight_field(const char *key, JsonReader *r, void *ctx)
     return jr_skip_value(r);
 }
 
+static BOOL parse_notes_field(const char *key, JsonReader *r, void *ctx)
+{
+    AsNotesConfig *notes = (AsNotesConfig *)ctx;
+    if (ascii_icmp(key, "hotkey") == 0)
+        return jr_parse_string_or_null_utf8(r, notes->hotkey, sizeof(notes->hotkey));
+    return jr_skip_value(r);
+}
+
 static BOOL parse_recent_field(const char *key, JsonReader *r, void *ctx)
 {
     AsRecentConfig *rc = (AsRecentConfig *)ctx;
@@ -1309,6 +1388,7 @@ static BOOL parse_root_field(const char *key, JsonReader *r, void *ctx)
     if (ascii_icmp(key, "menuBar") == 0) return jr_parse_object(r, parse_menubar_field, &cfg->menu_bar);
     if (ascii_icmp(key, "launchpad") == 0) return jr_parse_object(r, parse_launchpad_field, &cfg->launchpad);
     if (ascii_icmp(key, "spotlight") == 0) return jr_parse_object(r, parse_spotlight_field, &cfg->spotlight);
+    if (ascii_icmp(key, "notes") == 0) return jr_parse_object(r, parse_notes_field, &cfg->notes);
     if (ascii_icmp(key, "recent") == 0) return jr_parse_object(r, parse_recent_field, &cfg->recent);
 
     jr_skip_ws_and_comments(r);
@@ -1334,6 +1414,7 @@ BOOL as_config_parse_json(const char *json_utf8, size_t len, AsConfig *out_cfg)
     AsConfig *parsed = (AsConfig *)calloc(1, sizeof(AsConfig));
     if (!parsed) return FALSE;
     as_config_init_defaults(parsed);
+    parsed->dock.notes_pin_migrated = FALSE;
 
     JsonReader r = { json_utf8, len, 0, 0 };
     jr_skip_ws_and_comments(&r);
@@ -1619,6 +1700,7 @@ size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t o
     jw_fmt(&w, "    \"showRecycleBin\": %s,\r\n", cfg->dock.show_recycle_bin ? "true" : "false");
     jw_fmt(&w, "    \"showUnpinnedRunningApps\": %s,\r\n", cfg->dock.show_unpinned_running_apps ? "true" : "false");
     jw_fmt(&w, "    \"clickMinimizesIfFrontmost\": %s,\r\n", cfg->dock.click_minimizes_if_frontmost ? "true" : "false");
+    jw_fmt(&w, "    \"notesPinMigrated\": %s,\r\n", cfg->dock.notes_pin_migrated ? "true" : "false");
     jw_fmt(&w, "    \"badgeSources\": { \"tray\": %s, \"flash\": %s, \"overlay\": %s, \"title\": %s },\r\n",
         cfg->dock.badge_source_tray ? "true" : "false", cfg->dock.badge_source_flash ? "true" : "false",
         cfg->dock.badge_source_overlay ? "true" : "false", cfg->dock.badge_source_title ? "true" : "false");
@@ -1721,6 +1803,10 @@ size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t o
     jw_cstr(&w, "],\r\n");
     jw_fmt(&w, "    \"enableCalculator\": %s,\r\n", cfg->spotlight.enable_calculator ? "true" : "false");
     jw_fmt(&w, "    \"disableInFullscreen\": %s\r\n", cfg->spotlight.disable_in_fullscreen ? "true" : "false");
+    jw_cstr(&w, "  },\r\n");
+
+    jw_cstr(&w, "  \"notes\": {\r\n");
+    jw_cstr(&w, "    \"hotkey\": "); jw_escaped_utf8(&w, cfg->notes.hotkey); jw_cstr(&w, "\r\n");
     jw_cstr(&w, "  },\r\n");
 
     jw_cstr(&w, "  \"recent\": {\r\n");

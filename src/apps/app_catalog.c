@@ -608,16 +608,6 @@ static const AsAppEntry *find_default_browser_entry(void)
     return fallback;
 }
 
-static const AsAppEntry *find_notepad_entry(void)
-{
-    for (int i = 0; i < g_entry_count; i++) {
-        if (g_entries[i].aumid[0] && wide_contains_ci(g_entries[i].aumid, L"WindowsNotepad")) {
-            return &g_entries[i];
-        }
-    }
-    return as_catalog_find_by_name(L"\x8BB0\x4E8B\x672C", L"Notepad");
-}
-
 static BOOL pin_already_present(const AsDockConfig *dock, const AsPinnedApp *cand)
 {
     for (int i = 0; i < dock->pinned_count; i++) {
@@ -660,46 +650,17 @@ BOOL as_catalog_resolve_default_pins(AsConfig *cfg)
     }
     if (insert_pos == 0 && cfg->dock.pinned_count > 0) insert_pos = 1;
 
-    BOOL modified = FALSE;
-
     const AsAppEntry *browser = find_default_browser_entry();
     if (browser) {
         AsPinnedApp pin;
         as_catalog_pin_from_entry(browser, &pin);
         if (!pin_already_present(&cfg->dock, &pin)) {
-            insert_pin_at(&cfg->dock, insert_pos++, &pin);
-            modified = TRUE;
-        }
-    }
-
-    const AsAppEntry *notepad = find_notepad_entry();
-    if (notepad) {
-        AsPinnedApp pin;
-        as_catalog_pin_from_entry(notepad, &pin);
-        if (!pin_already_present(&cfg->dock, &pin)) {
-            insert_pin_at(&cfg->dock, insert_pos++, &pin);
-            modified = TRUE;
-        }
-    } else {
-        wchar_t sys_notepad[AS_PATH_CAP] = {0};
-        DWORD len = ExpandEnvironmentStringsW(L"%SystemRoot%\\System32\\notepad.exe", sys_notepad, ARRAYSIZE(sys_notepad));
-        if (len > 0 && len < ARRAYSIZE(sys_notepad) && GetFileAttributesW(sys_notepad) != INVALID_FILE_ATTRIBUTES) {
-            AsPinnedApp pin = {0};
-            lstrcpynW(pin.id, L"app.notepad", ARRAYSIZE(pin.id));
-            lstrcpynW(pin.name, L"\x8BB0\x4E8B\x672C", ARRAYSIZE(pin.name));
-            lstrcpynW(pin.kind, L"exe", ARRAYSIZE(pin.kind));
-            lstrcpynW(pin.target, sys_notepad, ARRAYSIZE(pin.target));
-            lstrcpynW(pin.icon_cache_key, sys_notepad, ARRAYSIZE(pin.icon_cache_key));
-            pin.show_in_launchpad = TRUE;
-            if (!pin_already_present(&cfg->dock, &pin)) {
-                insert_pin_at(&cfg->dock, insert_pos++, &pin);
-                modified = TRUE;
-            }
+            insert_pin_at(&cfg->dock, insert_pos, &pin);
         }
     }
 
     cfg->general.first_run_completed = TRUE;
-    return modified || TRUE;
+    return TRUE;
 }
 
 typedef struct {

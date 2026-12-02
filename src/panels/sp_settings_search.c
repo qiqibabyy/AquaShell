@@ -23,6 +23,7 @@ static const SearchSetting settings[] = {
     {L"\u51cf\u5c11\u52a8\u753b", L"\u52a8\u753b \u6548\u679c", L"\u901a\u7528", L"\u51cf\u5c11\u52a8\u753b", AS_SETTINGS_PAGE_GENERAL},
     {L"Windows \u4efb\u52a1\u680f", L"\u4efb\u52a1\u680f \u4fee\u590d \u9690\u85cf \u6062\u590d taskbar", L"\u901a\u7528", L"\u9690\u85cf Windows \u4efb\u52a1\u680f", AS_SETTINGS_PAGE_GENERAL},
     {L"\u767b\u5f55\u65f6\u542f\u52a8", L"\u5f00\u673a \u81ea\u542f autostart", L"\u901a\u7528", L"\u767b\u5f55 Windows \u65f6\u542f\u52a8 AquaShell", AS_SETTINGS_PAGE_GENERAL},
+    {L"\u4fbf\u7b7e\u5feb\u6377\u952e", L"\u65b0\u5efa\u5feb\u901f\u4fbf\u7b7e notes hotkey alt+n", L"\u901a\u7528", L"\u65b0\u5efa\u5feb\u901f\u4fbf\u7b7e", AS_SETTINGS_PAGE_GENERAL},
     {L"\u542f\u52a8\u53f0\u5feb\u6377\u952e", L"\u542f\u52a8\u53f0 \u5feb\u6377\u952e \u5e94\u7528 launchpad", L"\u542f\u52a8\u53f0", NULL, AS_SETTINGS_PAGE_LAUNCHPAD},
     {L"\u805a\u7126\u641c\u7d22\u5feb\u6377\u952e", L"\u805a\u7126 \u641c\u7d22 \u5feb\u6377\u952e \u6587\u4ef6 spotlight", L"\u805a\u7126\u641c\u7d22", NULL, AS_SETTINGS_PAGE_SEARCH},
     {L"\u7248\u672c\u4e0e\u65e5\u5fd7", L"\u5173\u4e8e \u65e5\u5fd7 \u914d\u7f6e license", L"\u5173\u4e8e AquaShell", NULL, AS_SETTINGS_PAGE_ABOUT}

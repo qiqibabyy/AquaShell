@@ -1,4 +1,5 @@
 #include "spotlight_panel.h"
+#include "notes_panel.h"
 #include "../apps/app_catalog.h"
 #include "../apps/dock_actions.h"
 #include "../apps/icon_cache.h"
@@ -26,8 +27,9 @@
 
 enum {
     k_sp_max_results = 10,
-    k_sp_max_headers = 4,
+    k_sp_max_headers = 5,
     k_sp_icon_queue_cap = 64,
+    k_sp_max_notes = 5,
 
     k_sp_timer_caret = 1,
     k_sp_timer_debounce = 2,
@@ -35,6 +37,7 @@ enum {
     WM_SP_APPS_READY  = WM_APP + 70,
     WM_SP_FILES_READY = WM_APP + 71,
     WM_SP_ICON_READY  = WM_APP + 72,
+    WM_SP_NOTES_READY = WM_APP + 73,
 
     SP_HIT_NONE = 0,
     SP_HIT_SEARCH = 1,
@@ -57,6 +60,18 @@ typedef struct {
     AsAppEntry *entries;
     int count;
 } SpAppsMsg;
+
+/* Notes may refer to an external file. Keep its I/O off the UI thread, including on close. */
+typedef struct {
+    SRWLOCK lock;
+    HANDLE wake;
+    HWND recipient;
+    LONG refs;
+    UINT query_gen, result_gen;
+    wchar_t query[256];
+    AsNoteSearchHit hits[k_sp_max_notes];
+    int count;
+} SpNotesWorker;
 
 typedef enum {
     SP_EXEC_NONE = 0,
@@ -114,6 +129,8 @@ typedef struct {
     int app_count;
     AsFileIndex files;
     BOOL files_loaded;
+    SpNotesWorker *notes_worker;
+    UINT notes_query_gen;
 
     /* Results */
     AsSpotlightResult results[k_sp_max_results];
@@ -166,6 +183,67 @@ static void sp_update_search_visual(SpState *st);
 static void sp_run_query_now(SpState *st);
 static void sp_close_now(SpState *st, BOOL restore_focus);
 static void sp_execute_row(SpState *st, int index, BOOL reveal_in_explorer);
+
+static void sp_notes_release(SpNotesWorker *worker)
+{
+    if (InterlockedDecrement(&worker->refs) == 0) {
+        CloseHandle(worker->wake);
+        free(worker);
+    }
+}
+
+static DWORD WINAPI sp_notes_worker_proc(LPVOID param)
+{
+    SpNotesWorker *worker = param;
+    while (WaitForSingleObject(worker->wake, INFINITE) == WAIT_OBJECT_0) {
+        wchar_t query[256];
+        AcquireSRWLockShared(&worker->lock);
+        BOOL running = worker->recipient != NULL;
+        UINT generation = worker->query_gen;
+        wcscpy(query, worker->query);
+        ReleaseSRWLockShared(&worker->lock);
+        if (!running) break;
+        if (!query[0]) continue;
+
+        AsNoteSearchHit hits[k_sp_max_notes];
+        int count = as_notes_search_disk(NULL, query, hits, ARRAYSIZE(hits));
+        AcquireSRWLockExclusive(&worker->lock);
+        if (worker->recipient && generation == worker->query_gen && count > 0) {
+            worker->count = count;
+            worker->result_gen = generation;
+            memcpy(worker->hits, hits, (size_t)count * sizeof(*hits));
+            PostMessageW(worker->recipient, WM_SP_NOTES_READY, generation, 0);
+        }
+        ReleaseSRWLockExclusive(&worker->lock);
+    }
+    sp_notes_release(worker);
+    return 0;
+}
+
+static void sp_queue_notes(SpState *st, const wchar_t *query)
+{
+    UINT generation = ++st->notes_query_gen;
+    SpNotesWorker *worker = st->notes_worker;
+    if (!worker && query[0] && st->hwnd && !st->selftest_mode) {
+        worker = calloc(1, sizeof(*worker));
+        if (!worker) return;
+        InitializeSRWLock(&worker->lock);
+        worker->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!worker->wake) { free(worker); return; }
+        worker->refs = 2;
+        worker->recipient = st->hwnd;
+        HANDLE thread = CreateThread(NULL, 0, sp_notes_worker_proc, worker, 0, NULL);
+        if (!thread) { CloseHandle(worker->wake); free(worker); return; }
+        CloseHandle(thread);
+        st->notes_worker = worker;
+    }
+    if (!worker) return;
+    AcquireSRWLockExclusive(&worker->lock);
+    worker->query_gen = generation;
+    lstrcpynW(worker->query, query, ARRAYSIZE(worker->query));
+    ReleaseSRWLockExclusive(&worker->lock);
+    SetEvent(worker->wake);
+}
 
 /* --- Clipboard Helper --- */
 
@@ -665,12 +743,9 @@ static void sp_build_effective_query(const SpState *st, wchar_t *out, size_t cap
     }
 }
 
-static void sp_run_query_now(SpState *st)
+static void sp_render_query(SpState *st, const wchar_t *eff, const AsNoteSearchHit *notes, int note_count,
+    const AsSpotlightResult *previous)
 {
-    if (!st) return;
-    st->query_pending = FALSE;
-    if (st->hwnd) KillTimer(st->hwnd, k_sp_timer_debounce);
-
     st->query_gen++;
     sp_clear_icon_queue(st);
     for (int i = 0; i < k_sp_max_results; i++) {
@@ -680,19 +755,26 @@ static void sp_run_query_now(SpState *st)
         }
     }
 
-    wchar_t eff[256];
-    sp_build_effective_query(st, eff, ARRAYSIZE(eff));
-
-    st->result_count = as_spotlight_search(
+    st->result_count = as_spotlight_search_with_notes(
         eff,
         st->cfg.spotlight.enable_calculator,
         st->apps, st->app_keys, st->app_count,
         &st->cfg.recent,
         st->files_loaded ? &st->files : NULL,
+        notes, note_count,
         st->results,
         k_sp_max_results);
 
     st->selected_row = (st->result_count > 0) ? 0 : -1;
+    for (int i = 0; previous && i < st->result_count; i++) {
+        const AsSpotlightResult *result = &st->results[i];
+        if (result->kind == previous->kind && result->app_index == previous->app_index &&
+            result->command_id == previous->command_id && wcscmp(result->title, previous->title) == 0 &&
+            wcscmp(result->file_path, previous->file_path) == 0 && strcmp(result->note_id, previous->note_id) == 0) {
+            st->selected_row = i;
+            break;
+        }
+    }
     sp_layout_and_render_results(st);
 
     /* Request async icons for App & File rows */
@@ -702,6 +784,17 @@ static void sp_run_query_now(SpState *st)
             sp_queue_icon(st, i, st->results[i].icon_source);
         }
     }
+}
+
+static void sp_run_query_now(SpState *st)
+{
+    if (!st) return;
+    st->query_pending = FALSE;
+    if (st->hwnd) KillTimer(st->hwnd, k_sp_timer_debounce);
+    wchar_t query[256];
+    sp_build_effective_query(st, query, ARRAYSIZE(query));
+    sp_render_query(st, query, NULL, 0, NULL);
+    sp_queue_notes(st, query);
 }
 
 /* --- Direct Text Editing (keeps TSF in sync) --- */
@@ -819,6 +912,15 @@ static void sp_record_recent_app(const wchar_t *app_id)
     free(cfg);
 }
 
+static HWND sp_allow_notes_host(void)
+{
+    HWND core = FindWindowW(L"AquaShell.MenuBar", NULL);
+    DWORD pid = 0;
+    if (core) GetWindowThreadProcessId(core, &pid);
+    if (pid) AllowSetForegroundWindow(pid);
+    return core;
+}
+
 static void sp_execute_row(SpState *st, int index, BOOL reveal_in_explorer)
 {
     if (!st || index < 0 || index >= st->result_count) return;
@@ -843,6 +945,7 @@ static void sp_execute_row(SpState *st, int index, BOOL reveal_in_explorer)
         sp_close_now(st, FALSE);
         break;
     case AS_SR_COMMAND:
+        if (r->command_id == AS_SP_CMD_NOTES) sp_allow_notes_host();
         st->pending_exec.kind = SP_EXEC_COMMAND;
         st->pending_exec.cmd_id = r->command_id;
         sp_close_now(st, FALSE);
@@ -852,6 +955,16 @@ static void sp_execute_row(SpState *st, int index, BOOL reveal_in_explorer)
         lstrcpynW(st->pending_exec.text, r->file_path, ARRAYSIZE(st->pending_exec.text));
         sp_close_now(st, FALSE);
         break;
+    case AS_SR_NOTE: {
+        HWND core = sp_allow_notes_host();
+        COPYDATASTRUCT data = { AS_NOTES_OPEN_COPYDATA, (DWORD)strlen(r->note_id) + 1, (void *)r->note_id };
+        DWORD_PTR opened = 0;
+        if (core && SendMessageTimeoutW(core, WM_COPYDATA, (WPARAM)st->hwnd,
+                (LPARAM)&data, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &opened) && opened) {
+            sp_close_now(st, FALSE);
+        }
+        break;
+    }
     default:
         break;
     }
@@ -985,6 +1098,28 @@ static LRESULT CALLBACK sp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
             st->files_loaded = TRUE;
             free(idx);
             if (st->query[0] || st->ime_comp[0]) sp_run_query_now(st);
+        }
+        return 0;
+    }
+
+    case WM_SP_NOTES_READY: {
+        SpNotesWorker *worker = st->notes_worker;
+        if (!worker || st->closing || st->query_pending || (UINT)wparam != st->notes_query_gen) return 0;
+        AsNoteSearchHit hits[k_sp_max_notes];
+        wchar_t query[256];
+        int count = 0;
+        AcquireSRWLockShared(&worker->lock);
+        if (worker->result_gen == st->notes_query_gen) {
+            count = worker->count;
+            memcpy(hits, worker->hits, (size_t)count * sizeof(*hits));
+            wcscpy(query, worker->query);
+        }
+        ReleaseSRWLockShared(&worker->lock);
+        if (count) {
+            AsSpotlightResult previous;
+            BOOL selected = st->selected_row > 0 && st->selected_row < st->result_count;
+            if (selected) previous = st->results[st->selected_row];
+            sp_render_query(st, query, hits, count, selected ? &previous : NULL);
         }
         return 0;
     }
@@ -1321,6 +1456,16 @@ static BOOL sp_create_window(SpState *st, HINSTANCE instance)
 static void sp_cleanup(SpState *st)
 {
     if (!st) return;
+
+    if (st->notes_worker) {
+        SpNotesWorker *worker = st->notes_worker;
+        AcquireSRWLockExclusive(&worker->lock);
+        worker->recipient = NULL;
+        ReleaseSRWLockExclusive(&worker->lock);
+        SetEvent(worker->wake);
+        sp_notes_release(worker);
+        st->notes_worker = NULL;
+    }
 
     if (!st->selftest_mode) {
         InterlockedExchange(&st->icon_stop, 1);

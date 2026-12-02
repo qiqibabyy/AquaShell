@@ -42,6 +42,10 @@ enum {
 
 typedef enum { UI_MEASURE = 0, UI_PAINT, UI_CLICK, UI_DRAG, UI_RELEASE, UI_KEY } UiMode;
 
+typedef enum {
+    SP_HOTKEY_NONE, SP_HOTKEY_SPOTLIGHT, SP_HOTKEY_LAUNCHPAD, SP_HOTKEY_NOTES
+} SpHotkey;
+
 typedef struct {
     AsColor bg;          /* opaque window colour when Mica is unavailable */
     AsColor sidebar;     /* sidebar tint over the backdrop */
@@ -146,7 +150,7 @@ typedef struct SpState {
     float x0, w, y;
     const wchar_t *page_title;
     /* hotkey capture */
-    int capture;                 /* 0 none, 1 spotlight, 2 launchpad */
+    SpHotkey capture;
     wchar_t capture_hint[128];
     wchar_t notice[200];
     AsBitmap *logo;
@@ -200,7 +204,7 @@ typedef struct SpState {
 /* settings_panel.c */
 void sp_invalidate(SpState *st);
 void sp_notice(SpState *st, const wchar_t *text);
-void sp_commit(SpState *st);
+BOOL sp_commit(SpState *st);
 void sp_preview_change(SpState *st, unsigned flags, BOOL final);
 void sp_preview_cancel(SpState *st);
 void sp_set_page(SpState *st, AsSettingsPage page);
@@ -235,7 +239,7 @@ BOOL sp_prompt_fields(SpState *st, const wchar_t *title,
 void sp_open_folder(const wchar_t *path);
 BOOL sp_pick_folder(HWND owner, const wchar_t *title, wchar_t *out, size_t cap);
 int  sp_pick_app_files(HWND owner, wchar_t *buf, size_t cap);
-void ui_hotkey(SpState *st, const wchar_t *label, int which);
+void ui_hotkey(SpState *st, const wchar_t *label, SpHotkey which);
 
 /* sp_pages_*.c */
 void page_general(SpState *st);

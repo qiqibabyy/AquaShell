@@ -49,7 +49,7 @@ void page_launchpad(SpState *st)
     AsConfig *c = &st->cfg;
     ui_title(st, L"\x542F\x52A8\x53F0");
     ui_group_begin(st);
-    ui_hotkey(st, L"\x5FEB\x6377\x952E", 2);
+    ui_hotkey(st, L"\x5FEB\x6377\x952E", SP_HOTKEY_LAUNCHPAD);
     static const wchar_t *const k_click[2] = { L"\x5355\x51FB", L"\x53CC\x51FB" };
     int click = _stricmp(c->launchpad.click_to_open, "double") == 0 ? 1 : 0;
     if (ui_segmented(st, L"\x6253\x5F00\x5E94\x7528", NULL, k_click, 2, &click)) {

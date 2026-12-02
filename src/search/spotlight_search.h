@@ -4,6 +4,7 @@
 #include "../native/win32_common.h"
 #include "../apps/app_catalog.h"
 #include "../core/config.h"
+#include "../panels/notes_store.h"
 #include "pinyin.h"
 #include "file_index.h"
 
@@ -15,7 +16,8 @@ typedef enum {
     AS_SR_CALCULATOR = 0,
     AS_SR_APP = 1,
     AS_SR_COMMAND = 2,
-    AS_SR_FILE = 3
+    AS_SR_FILE = 3,
+    AS_SR_NOTE = 4
 } AsSearchResultKind;
 
 /* Command IDs matching ShellHost k_cmd_* values for seamless Spotlight -> Core IPC */
@@ -28,6 +30,7 @@ typedef enum {
     AS_SP_CMD_SETTINGS = 217,
     AS_SP_CMD_SYS_SETTINGS = 209,
     AS_SP_CMD_LAUNCHPAD = 210,
+    AS_SP_CMD_NOTES = 236,
     AS_SP_CMD_EMPTY_TRASH = 206,
     AS_SP_CMD_QUIT = 208
 } AsSpotlightCommandId;
@@ -39,6 +42,7 @@ typedef struct {
     wchar_t icon_source[AS_PATH_CAP];
     wchar_t calc_value[64];
     wchar_t file_path[AS_PATH_CAP];
+    char note_id[40];
     wchar_t glyph;
     BOOL is_dir;
     int highlight_start;
@@ -61,6 +65,13 @@ int as_spotlight_search(
     const AsFileIndex *files,
     AsSpotlightResult *out_results,
     int max_out);
+
+int as_spotlight_search_with_notes(
+    const wchar_t *query, BOOL calc_enabled,
+    const AsAppEntry *apps, const AsPinyinKey *app_keys, int app_count,
+    const AsRecentConfig *recent, const AsFileIndex *files,
+    const AsNoteSearchHit *notes, int note_count,
+    AsSpotlightResult *out_results, int max_out);
 
 const wchar_t *as_spotlight_kind_label(AsSearchResultKind kind);
 

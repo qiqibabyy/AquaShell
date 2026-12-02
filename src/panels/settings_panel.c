@@ -201,22 +201,23 @@ static void merge_preview_edits(SpState *st, unsigned flags)
     free(latest);
 }
 
-void sp_commit(SpState *st)
+BOOL sp_commit(SpState *st)
 {
     unsigned flags = st->preview_flags;
     clear_settings_preview(st);
     if (flags && !st->selftest) merge_preview_edits(st, flags);
     as_config_normalize(&st->cfg);
-    if (st->selftest) return;
+    if (st->selftest) return TRUE;
     sp_icons_request(st);
     if (!as_config_save(NULL, &st->cfg)) {
         sp_notice(st, L"\x4FDD\x5B58\x5931\x8D25\xFF0C\x914D\x7F6E\x6587\x4EF6\x53EF\x80FD\x88AB\x5360\x7528");
-        return;
+        return FALSE;
     }
     wchar_t path[AS_PATH_CAP];
     if (as_paths_config_file(path, ARRAYSIZE(path))) file_mtime(path, &st->cfg_mtime);
     HWND core = sp_core_hwnd();
     if (core) PostMessageW(core, AS_MSG_SHELL_RELOAD_CONFIG, 0, 0);
+    return TRUE;
 }
 
 static void send_appearance_preview(SpState *st)
@@ -269,10 +270,24 @@ BOOL sp_post_core(SpState *st, UINT msg, WPARAM wp)
 
 /* ---------- hotkey capture ---------- */
 
-static void sp_hotkey_status(SpState *st, int which, wchar_t *out, size_t cap, AsColor *out_color)
+static char *sp_hotkey_preferred(SpState *st, SpHotkey which)
 {
-    const char *want = which == 1 ? st->cfg.spotlight.hotkey : st->cfg.launchpad.hotkey;
-    const char *active = which == 1 ? st->rt.active_spotlight_hotkey : st->rt.active_launchpad_hotkey;
+    if (which == SP_HOTKEY_SPOTLIGHT) return st->cfg.spotlight.hotkey;
+    if (which == SP_HOTKEY_LAUNCHPAD) return st->cfg.launchpad.hotkey;
+    return st->cfg.notes.hotkey;
+}
+
+static const char *sp_hotkey_active(const SpState *st, SpHotkey which)
+{
+    if (which == SP_HOTKEY_SPOTLIGHT) return st->rt.active_spotlight_hotkey;
+    if (which == SP_HOTKEY_LAUNCHPAD) return st->rt.active_launchpad_hotkey;
+    return st->rt.active_notes_hotkey;
+}
+
+static void sp_hotkey_status(SpState *st, SpHotkey which, wchar_t *out, size_t cap, AsColor *out_color)
+{
+    const char *want = sp_hotkey_preferred(st, which);
+    const char *active = sp_hotkey_active(st, which);
     *out_color = st->pal.sub;
     if (st->capture == which) {
         lstrcpynW(out, st->capture_hint[0] ? st->capture_hint : L"\x6309\x4E0B\x65B0\x7684\x7EC4\x5408\x952E\xFF0C" L"Esc \x53D6\x6D88", (int)cap);
@@ -298,7 +313,7 @@ static void sp_hotkey_status(SpState *st, int which, wchar_t *out, size_t cap, A
     }
 }
 
-static void sp_capture_begin(SpState *st, int which)
+static void sp_capture_begin(SpState *st, SpHotkey which)
 {
     st->capture = which;
     st->capture_hint[0] = 0;
@@ -312,7 +327,7 @@ static void sp_capture_begin(SpState *st, int which)
 static void sp_capture_end(SpState *st)
 {
     if (!st->capture) return;
-    st->capture = 0;
+    st->capture = SP_HOTKEY_NONE;
     st->capture_hint[0] = 0;
     if (!st->selftest) sp_post_core(NULL, AS_MSG_SHELL_SUSPEND_HOTKEYS, 0);
     sp_invalidate(st);
@@ -335,9 +350,28 @@ static UINT current_mods(void)
     return m;
 }
 
-static void sp_capture_key(SpState *st, UINT vk)
+static BOOL sp_hotkey_match(const char *combo, UINT mods, UINT vk)
 {
-    UINT mods = current_mods();
+    UINT other_mods, other_vk;
+    return as_hotkey_parse(combo, &other_mods, &other_vk) && other_mods == mods && other_vk == vk;
+}
+
+static const wchar_t *sp_hotkey_conflict(SpState *st, UINT mods, UINT vk)
+{
+    static const wchar_t *const names[] = {
+        NULL, L"\x641C\x7D22", L"\x542F\x52A8\x53F0", L"\x4FBF\x7B7E"
+    };
+    BOOL have_active = st->rt_ok && (st->selftest || sp_core_hwnd());
+    for (SpHotkey which = SP_HOTKEY_SPOTLIGHT; which <= SP_HOTKEY_NOTES; which++) {
+        if (which == st->capture) continue;
+        if (sp_hotkey_match(sp_hotkey_preferred(st, which), mods, vk) ||
+            (have_active && sp_hotkey_match(sp_hotkey_active(st, which), mods, vk))) return names[which];
+    }
+    return NULL;
+}
+
+static void sp_capture_key(SpState *st, UINT vk, UINT mods)
+{
     if (vk == VK_ESCAPE && mods == 0) {
         sp_capture_end(st);
         return;
@@ -356,10 +390,9 @@ static void sp_capture_key(SpState *st, UINT vk)
     }
     wchar_t combo_w[40] = {0};
     MultiByteToWideChar(CP_UTF8, 0, combo, -1, combo_w, ARRAYSIZE(combo_w));
-    const char *other = st->capture == 1 ? st->cfg.launchpad.hotkey : st->cfg.spotlight.hotkey;
-    if (_stricmp(other, combo) == 0) {
-        swprintf(st->capture_hint, ARRAYSIZE(st->capture_hint), L"%ls \x5DF2\x7528\x4E8E%ls\xFF0C\x8BF7\x6362\x4E00\x4E2A", combo_w,
-            st->capture == 1 ? L"\x542F\x52A8\x53F0" : L"\x641C\x7D22");
+    const wchar_t *other = sp_hotkey_conflict(st, mods, vk);
+    if (other) {
+        swprintf(st->capture_hint, ARRAYSIZE(st->capture_hint), L"%ls \x5DF2\x7528\x4E8E%ls\xFF0C\x8BF7\x6362\x4E00\x4E2A", combo_w, other);
         sp_invalidate(st);
         return;
     }
@@ -372,24 +405,31 @@ static void sp_capture_key(SpState *st, UINT vk)
         }
         UnregisterHotKey(st->hwnd, k_sp_test_hotkey_id);
     }
-    char *dst = st->capture == 1 ? st->cfg.spotlight.hotkey : st->cfg.launchpad.hotkey;
+    /* Commit any pending appearance preview before editing a different setting. */
+    if (st->preview_flags && !sp_commit(st)) return;
+    char *dst = sp_hotkey_preferred(st, st->capture);
+    char previous[32];
+    memcpy(previous, dst, sizeof(previous));
     strncpy(dst, combo, 31);
     dst[31] = 0;
-    sp_commit(st);
+    if (!sp_commit(st)) {
+        memcpy(dst, previous, sizeof(previous));
+        return;
+    }
     sp_capture_end(st);
     wchar_t msg[96];
     swprintf(msg, ARRAYSIZE(msg), L"\x5FEB\x6377\x952E\x5DF2\x6539\x4E3A %ls", combo_w);
     sp_notice(st, msg);
 }
 
-void ui_hotkey(SpState *st, const wchar_t *label, int which)
+void ui_hotkey(SpState *st, const wchar_t *label, SpHotkey which)
 {
     wchar_t status[160];
     AsColor scol;
     sp_hotkey_status(st, which, status, ARRAYSIZE(status), &scol);
     float h = S(st, 58);
     float top = ui_row(st, h);
-    const char *combo = which == 1 ? st->cfg.spotlight.hotkey : st->cfg.launchpad.hotkey;
+    const char *combo = sp_hotkey_preferred(st, which);
     wchar_t combo_w[40] = {0};
     MultiByteToWideChar(CP_UTF8, 0, combo, -1, combo_w, ARRAYSIZE(combo_w));
     const wchar_t *pill = st->capture == which ? L"\x8BF7\x6309\x952E\x2026" : combo_w;
@@ -403,6 +443,7 @@ void ui_hotkey(SpState *st, const wchar_t *label, int which)
         if (st->capture == which) sp_capture_end(st);
         else sp_capture_begin(st, which);
     }
+    sp_mark(st, label, st->last_id, px, py, pw, ph);
     ui_focus_shape(st, px - S(st, 2), py - S(st, 2), pw + S(st, 4), ph + S(st, 4), S(st, 9));
     if (painting(st)) {
         ui_label(st, top, h, label, status, scol, pw + S(st, 16));
@@ -750,7 +791,7 @@ static void sp_mouse_down(SpState *st, POINT pt)
         sp_invalidate(st);
         return;
     }
-    int capture_before = st->capture;
+    SpHotkey capture_before = st->capture;
     ui_pass(st, UI_MEASURE);
     st->click_pt = pt;
     ui_pass(st, UI_CLICK);
@@ -1056,7 +1097,7 @@ static LRESULT CALLBACK sp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
         if (st->capture) {
-            sp_capture_key(st, (UINT)wparam);
+            sp_capture_key(st, (UINT)wparam, current_mods());
             return 0;
         }
         {
@@ -1337,6 +1378,32 @@ static BOOL test_key(SpState *st, UINT vk, BOOL shift)
     return sp_handle_key(st, vk, shift, FALSE, FALSE);
 }
 
+static BOOL test_notes_hotkey(SpState *st)
+{
+    sp_set_page(st, AS_SETTINGS_PAGE_GENERAL);
+    if (strcmp(st->cfg.notes.hotkey, "Alt+N") != 0) return FALSE;
+    const SpMark *mark = test_find(st, L"\x65B0\x5EFA\x5FEB\x901F\x4FBF\x7B7E");
+    if (!mark) return FALSE;
+    test_click(st, mark->x + mark->w / 2, mark->y + mark->h / 2);
+    if (st->capture != SP_HOTKEY_NOTES) return FALSE;
+
+    sp_capture_key(st, VK_SPACE, MOD_ALT);
+    if (st->capture != SP_HOTKEY_NOTES || !st->capture_hint[0]) return FALSE;
+    sp_capture_key(st, VK_SPACE, MOD_CONTROL);
+    if (st->capture != SP_HOTKEY_NOTES || !st->capture_hint[0]) return FALSE;
+    sp_capture_key(st, 'J', MOD_CONTROL | MOD_SHIFT);
+    if (st->capture != SP_HOTKEY_NONE || strcmp(st->cfg.notes.hotkey, "Ctrl+Shift+J") != 0) return FALSE;
+
+    sp_capture_begin(st, SP_HOTKEY_LAUNCHPAD);
+    sp_capture_key(st, 'J', MOD_CONTROL | MOD_SHIFT);
+    if (st->capture != SP_HOTKEY_LAUNCHPAD || !st->capture_hint[0]) return FALSE;
+    sp_capture_key(st, VK_ESCAPE, 0);
+    if (st->capture != SP_HOTKEY_NONE) return FALSE;
+
+    memcpy(st->cfg.notes.hotkey, "Alt+N", sizeof("Alt+N"));
+    return TRUE;
+}
+
 static BOOL test_widgets_page(SpState *st)
 {
     sp_set_page(st, AS_SETTINGS_PAGE_WIDGETS);
@@ -1563,6 +1630,7 @@ BOOL as_panel_settings_selftest(HINSTANCE instance, UINT dpi, BOOL dark)
     st->rt_ok = TRUE;
     strncpy(st->rt.active_spotlight_hotkey, "Ctrl+Space", sizeof(st->rt.active_spotlight_hotkey) - 1);
     strncpy(st->rt.active_launchpad_hotkey, "Ctrl+Alt+L", sizeof(st->rt.active_launchpad_hotkey) - 1);
+    strncpy(st->rt.active_notes_hotkey, "Alt+N", sizeof(st->rt.active_notes_hotkey) - 1);
     st->rt.catalog_count = 42;
     st->rt.file_index_count = 1234;
     g_sp = st;
@@ -1619,6 +1687,7 @@ BOOL as_panel_settings_selftest(HINSTANCE instance, UINT dpi, BOOL dark)
         st->focus_id = 0;
         st->focus_visible = FALSE;
     }
+    if (ok && !test_notes_hotkey(st)) { ok = FALSE; fail = 16; }
     if (ok && !test_widgets_page(st)) { ok = FALSE; fail = 8; }
     if (ok) {
         static const wchar_t query[] = L"透明";

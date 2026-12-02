@@ -14,6 +14,7 @@ BOOL as_paths_wpf_taskbar_journal(wchar_t *buf, size_t cap);
 BOOL as_paths_log_dir(wchar_t *buf, size_t cap, BOOL ensure_dir);
 BOOL as_paths_icon_cache_dir(wchar_t *buf, size_t cap, BOOL ensure_dir);
 BOOL as_paths_pin_shortcuts_dir(wchar_t *buf, size_t cap, BOOL ensure_dir);
+BOOL as_paths_notes_dir(wchar_t *buf, size_t cap, BOOL ensure_dir);
 BOOL as_paths_app_catalog_cache(wchar_t *buf, size_t cap, BOOL ensure_dir);
 BOOL as_paths_file_index_cache(wchar_t *buf, size_t cap, BOOL ensure_dir);
 BOOL as_paths_runtime_status_file(wchar_t *buf, size_t cap, BOOL ensure_dir);

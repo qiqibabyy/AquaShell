@@ -18,6 +18,8 @@ AsCliOptions as_cli_parse(int argc, const wchar_t *const *argv)
             opts.restart_explorer = TRUE;
         } else if (!_wcsicmp(arg, L"--selftest")) {
             opts.self_test = TRUE;
+        } else if (!_wcsicmp(arg, L"--selftest-notes")) {
+            opts.self_test_notes = TRUE;
         } else if (!_wcsicmp(arg, L"--autostart")) {
             opts.autostart = TRUE;
         } else if (!_wcsicmp(arg, L"--watchdog")) {
