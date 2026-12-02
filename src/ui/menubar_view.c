@@ -103,6 +103,9 @@ static BOOL g_charging;
 static wchar_t g_volume_icon = 0xE74F;
 static wchar_t g_network_icon = 0xEB5E;
 static wchar_t g_network_name[64];
+static int g_focus_state;     /* AsRadioState */
+static int g_bluetooth_state; /* AsRadioState */
+static wchar_t g_input_label[8] = L"\u4e2d";
 
 static int px(int logical)
 {
@@ -403,6 +406,9 @@ static BOOL parse_item_slot(const char *name, AsMenuBarSlot *out_slot)
     if (!_stricmp(name, "battery")) { *out_slot = AS_BAR_BATTERY; return TRUE; }
     if (!_stricmp(name, "control") || !_stricmp(name, "controlCenter")) { *out_slot = AS_BAR_CONTROL; return TRUE; }
     if (!_stricmp(name, "clock") || !_stricmp(name, "time")) { *out_slot = AS_BAR_CLOCK; return TRUE; }
+    if (!_stricmp(name, "input") || !_stricmp(name, "ime")) { *out_slot = AS_BAR_INPUT; return TRUE; }
+    if (!_stricmp(name, "bluetooth")) { *out_slot = AS_BAR_BLUETOOTH; return TRUE; }
+    if (!_stricmp(name, "settings")) { *out_slot = AS_BAR_SETTINGS; return TRUE; }
     return FALSE;
 }
 
@@ -931,6 +937,8 @@ static void rebuild_menubar_visuals(void)
 
     sync_surface();
     AsColor fg = g_res.text;
+    AsColor dim = fg;
+    dim.a = (uint8_t)(fg.a * 45 / 100);
 
     AsPlateSpec plate;
     memset(&plate, 0, sizeof(plate));
@@ -1057,7 +1065,30 @@ static void rebuild_menubar_visuals(void)
         case AS_BAR_FOCUS: {
             place_right_slot(AS_BAR_FOCUS, &right, g_bar_h, px(16));
             bar_glyph(g_slot_visuals[AS_BAR_FOCUS], px(16), g_bar_h,
-                0xE708, (float)px(15), fg, px(16), NULL, label_style, 0, FALSE);
+                0xE708, (float)px(15), g_focus_state == 1 ? fg : dim, px(16), NULL, label_style, 0, FALSE);
+            break;
+        }
+        case AS_BAR_BLUETOOTH: {
+            place_right_slot(AS_BAR_BLUETOOTH, &right, g_bar_h, px(16));
+            bar_glyph(g_slot_visuals[AS_BAR_BLUETOOTH], px(16), g_bar_h,
+                0xE702, (float)px(15), g_bluetooth_state == 1 ? fg : dim, px(16), NULL, label_style, 0, FALSE);
+            break;
+        }
+        case AS_BAR_SETTINGS: {
+            place_right_slot(AS_BAR_SETTINGS, &right, g_bar_h, px(16));
+            bar_glyph(g_slot_visuals[AS_BAR_SETTINGS], px(16), g_bar_h,
+                0xE713, (float)px(15), fg, px(16), NULL, label_style, 0, FALSE);
+            break;
+        }
+        case AS_BAR_INPUT: {
+            AsTextStyle input_style = label_style;
+            input_style.font_weight = 600;
+            input_style.align = AS_TEXT_ALIGN_CENTER;
+            SIZE in_sz = {0, 0};
+            as_visual_measure_text(g_input_label, input_style, (float)px(60), (float)g_bar_h, &in_sz);
+            int in_w = in_sz.cx + 2 < px(16) ? px(16) : in_sz.cx + 2;
+            place_right_slot(AS_BAR_INPUT, &right, g_bar_h, in_w);
+            bar_text(g_slot_visuals[AS_BAR_INPUT], in_w, g_bar_h, g_input_label, input_style);
             break;
         }
         default:
@@ -1210,6 +1241,42 @@ BOOL as_menubar_refresh_status(BOOL include_network)
         lstrcpynW(g_network_name, value, ARRAYSIZE(g_network_name));
     }
     return changed;
+}
+
+BOOL as_menubar_set_focus_state(int radio_state)
+{
+    if (radio_state == g_focus_state) return FALSE;
+    g_focus_state = radio_state;
+    return TRUE;
+}
+
+BOOL as_menubar_set_bluetooth_state(int radio_state)
+{
+    if (radio_state == g_bluetooth_state) return FALSE;
+    g_bluetooth_state = radio_state;
+    return TRUE;
+}
+
+BOOL as_menubar_set_input_label(const wchar_t *label)
+{
+    if (!label || !label[0] || !wcscmp(label, g_input_label)) return FALSE;
+    lstrcpynW(g_input_label, label, ARRAYSIZE(g_input_label));
+    return TRUE;
+}
+
+BOOL as_menubar_shows(AsMenuBarSlot slot)
+{
+    for (int i = 0; i < g_right_count; i++) {
+        if (g_right_order[i] == slot) return TRUE;
+    }
+    return FALSE;
+}
+
+BOOL as_menubar_slot_rect(AsMenuBarSlot slot, RECT *out_rc)
+{
+    if ((int)slot < 0 || slot >= AS_BAR_COUNT || !out_rc) return FALSE;
+    *out_rc = g_slot_rects[slot];
+    return out_rc->right > out_rc->left;
 }
 
 void as_menubar_commit_updates(void)

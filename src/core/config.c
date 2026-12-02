@@ -135,12 +135,17 @@ void as_config_init_defaults(AsConfig *cfg)
     cfg->menu_bar.tray_attention_style = AS_TRAY_ATTENTION_DOT;
     cfg->menu_bar.tray_layout_count = 0;
     copy_ascii(cfg->menu_bar.tray_new_icon_placement, sizeof(cfg->menu_bar.tray_new_icon_placement), "visibleLeft");
-    cfg->menu_bar.item_count = 5;
-    copy_ascii(cfg->menu_bar.items[0], sizeof(cfg->menu_bar.items[0]), "focus");
-    copy_ascii(cfg->menu_bar.items[1], sizeof(cfg->menu_bar.items[1]), "volume");
-    copy_ascii(cfg->menu_bar.items[2], sizeof(cfg->menu_bar.items[2]), "network");
-    copy_ascii(cfg->menu_bar.items[3], sizeof(cfg->menu_bar.items[3]), "battery");
-    copy_ascii(cfg->menu_bar.items[4], sizeof(cfg->menu_bar.items[4]), "clock");
+    static const char *const k_default_items[] = { "input", "focus", "volume", "network", "battery", "settings", "clock" };
+    cfg->menu_bar.item_count = (int)ARRAYSIZE(k_default_items);
+    for (int i = 0; i < cfg->menu_bar.item_count; i++) {
+        copy_ascii(cfg->menu_bar.items[i], sizeof(cfg->menu_bar.items[i]), k_default_items[i]);
+    }
+    cfg->menu_bar.items_revision = AS_MENUBAR_ITEMS_REVISION;
+    static const char *const k_default_cc[] = { "wifi", "bluetooth", "focus", "dark", "brightness", "volume" };
+    cfg->menu_bar.cc_module_count = (int)ARRAYSIZE(k_default_cc);
+    for (int i = 0; i < cfg->menu_bar.cc_module_count; i++) {
+        copy_ascii(cfg->menu_bar.cc_modules[i], sizeof(cfg->menu_bar.cc_modules[i]), k_default_cc[i]);
+    }
 
     cfg->launchpad.columns = 7;
     cfg->launchpad.rows = 5;
@@ -219,6 +224,30 @@ static void normalize_appearance(AsAppearanceConfig *a)
     }
 }
 
+static int menubar_item_index(const AsMenuBarConfig *m, const char *id)
+{
+    for (int i = 0; i < m->item_count; i++) {
+        if (ascii_icmp(m->items[i], id) == 0) return i;
+    }
+    return -1;
+}
+
+static void menubar_insert_item(AsMenuBarConfig *m, int at, const char *id)
+{
+    if (m->item_count >= AS_MAX_MENUBAR_ITEMS || menubar_item_index(m, id) >= 0) return;
+    if (at < 0 || at > m->item_count) at = m->item_count;
+    for (int i = m->item_count; i > at; i--) memcpy(m->items[i], m->items[i - 1], sizeof(m->items[i]));
+    copy_ascii(m->items[at], sizeof(m->items[at]), id);
+    m->item_count++;
+}
+
+/* Configs written before revision 2 never offered the input-method and settings items. */
+static void migrate_menubar_items(AsMenuBarConfig *m)
+{
+    menubar_insert_item(m, 0, "input");
+    menubar_insert_item(m, menubar_item_index(m, "clock"), "settings");
+}
+
 void as_config_normalize(AsConfig *cfg)
 {
     if (!cfg) return;
@@ -283,6 +312,13 @@ void as_config_normalize(AsConfig *cfg)
     }
     if (cfg->menu_bar.item_count < 0) cfg->menu_bar.item_count = 0;
     if (cfg->menu_bar.item_count > AS_MAX_MENUBAR_ITEMS) cfg->menu_bar.item_count = AS_MAX_MENUBAR_ITEMS;
+    if (cfg->menu_bar.items_revision < AS_MENUBAR_ITEMS_REVISION) {
+        migrate_menubar_items(&cfg->menu_bar);
+    }
+    cfg->menu_bar.items_revision = AS_MENUBAR_ITEMS_REVISION;
+    cfg->menu_bar.items_revision_seen = FALSE;
+    if (cfg->menu_bar.cc_module_count < 0) cfg->menu_bar.cc_module_count = 0;
+    if (cfg->menu_bar.cc_module_count > AS_MAX_CC_MODULES) cfg->menu_bar.cc_module_count = AS_MAX_CC_MODULES;
 
     if (ascii_icmp(cfg->menu_bar.tray_new_icon_placement, "hidden") == 0) {
         copy_ascii(cfg->menu_bar.tray_new_icon_placement, sizeof(cfg->menu_bar.tray_new_icon_placement), "hidden");
@@ -1075,7 +1111,17 @@ static BOOL parse_menubar_field(const char *key, JsonReader *r, void *ctx)
             ARRAYSIZE(k_tray_attention_styles));
         return TRUE;
     }
-    if (ascii_icmp(key, "items") == 0) return parse_ascii_string_array(r, m->items, AS_MAX_MENUBAR_ITEMS, &m->item_count);
+    if (ascii_icmp(key, "items") == 0) {
+        if (!m->items_revision_seen) m->items_revision = 0;
+        return parse_ascii_string_array(r, m->items, AS_MAX_MENUBAR_ITEMS, &m->item_count);
+    }
+    if (ascii_icmp(key, "itemsRevision") == 0) {
+        m->items_revision_seen = TRUE;
+        return jr_parse_int_field(r, &m->items_revision);
+    }
+    if (ascii_icmp(key, "controlCenter") == 0) {
+        return parse_ascii_string_array(r, m->cc_modules, AS_MAX_CC_MODULES, &m->cc_module_count);
+    }
     return jr_skip_value(r);
 }
 
@@ -1641,6 +1687,13 @@ size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t o
     for (int i = 0; i < cfg->menu_bar.item_count; i++) {
         if (i > 0) jw_cstr(&w, ", ");
         jw_escaped_utf8(&w, cfg->menu_bar.items[i]);
+    }
+    jw_cstr(&w, "],\r\n");
+    jw_fmt(&w, "    \"itemsRevision\": %d,\r\n", cfg->menu_bar.items_revision);
+    jw_cstr(&w, "    \"controlCenter\": [");
+    for (int i = 0; i < cfg->menu_bar.cc_module_count; i++) {
+        if (i > 0) jw_cstr(&w, ", ");
+        jw_escaped_utf8(&w, cfg->menu_bar.cc_modules[i]);
     }
     jw_cstr(&w, "]\r\n");
     jw_cstr(&w, "  },\r\n");

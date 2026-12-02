@@ -71,6 +71,15 @@ const char *as_settings_page_name(AsSettingsPage page);
 
 BOOL as_settings_menubar_has_item(const AsMenuBarConfig *mb, const char *id);
 BOOL as_settings_toggle_menubar_item(AsMenuBarConfig *mb, const char *id, BOOL enable);
+/* Every id a user can place, in default order. */
+const char *const *as_settings_menubar_catalog(int *out_count);
+const char *const *as_settings_cc_catalog(int *out_count);
+/* Shown items in stored order, then the remaining catalog ids hidden; returns catalog_count. */
+int as_settings_item_layout(char (*items)[24], int count, const char *const *catalog, int catalog_count,
+    const char **out_ids, BOOL *out_visible);
+void as_settings_item_move(const char **ids, BOOL *visible, int n, int from, int to);
+/* Stores the visible ids in order. */
+void as_settings_item_apply(char (*items)[24], int *count, int cap, const char *const *ids, const BOOL *visible, int n);
 
 int as_settings_move_pin(AsConfig *cfg, int index, int delta);
 BOOL as_settings_add_spotlight_path(AsSpotlightConfig *sp, const wchar_t *path);

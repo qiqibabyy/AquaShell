@@ -85,6 +85,7 @@ pub fn build(b: *std.Build) void {
             "src/search/spotlight_search.c",
             "src/status/menu_status.c",
             "src/status/wifi_networks.c",
+            "src/status/input_method.c",
             "src/panels/panel_launcher.c",
             "src/panels/control_center.c",
             "src/panels/calendar_panel.c",
@@ -254,6 +255,7 @@ pub fn build(b: *std.Build) void {
             "src/panels/sp_anim.c",
             "src/status/menu_status.c",
             "src/status/wifi_networks.c",
+            "src/status/input_method.c",
             "src/ui/dock_drop.c",
             "src/ui/dock_metrics.c",
             "src/ui/surface_style.c",
@@ -279,6 +281,7 @@ pub fn build(b: *std.Build) void {
     test_mod.linkSystemLibrary("ws2_32", .{});
     test_mod.linkSystemLibrary("shlwapi", .{});
     test_mod.linkSystemLibrary("oleaut32", .{});
+    test_mod.linkSystemLibrary("imm32", .{});
 
     const unit_tests = b.addTest(.{
         .name = "aquashell-native-tests",

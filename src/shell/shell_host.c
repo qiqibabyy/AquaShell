@@ -26,6 +26,8 @@
 #include "../search/calculator.h"
 #include "../search/file_index.h"
 #include "../status/menu_status.h"
+#include "../status/system_controls.h"
+#include "../status/input_method.h"
 #include "../render/render.h"
 #include "../ui/dock_view.h"
 #include "../ui/dock_drop.h"
@@ -81,6 +83,8 @@ enum {
     k_timer_appearance_preview = 24,
     k_timer_performance_begin = 25,
     k_timer_performance_end = 26,
+    k_timer_input_poll = 27,
+    k_input_poll_ms = 300,
     k_attention_tick_ms = 250,
     k_drop_open_with_delay_ms = 300,
     k_drop_leave_hide_ms = 600,
@@ -106,7 +110,9 @@ enum {
     k_msg_attention_changed = WM_APP + 20,
     k_msg_jump_ready = WM_APP + 21,
     k_msg_jump_result = WM_APP + 22,
-    k_msg_surface_luma = WM_APP + 23
+    k_msg_surface_luma = WM_APP + 23,
+    k_msg_quick_state = WM_APP + 24
+    /* WM_APP + 25 is AS_MSG_SHELL_SETTINGS_MENU (control_center.h) */
 };
 
 #ifndef WM_DWMCOLORIZATIONCOLORCHANGED
@@ -150,6 +156,13 @@ enum {
     k_cmd_login_item = 228,
     k_cmd_jump_unavailable = 229,
     k_cmd_copy_url = 230,
+    k_cmd_input_native = 231,
+    k_cmd_input_alpha = 232,
+    k_cmd_power_efficiency = 233,
+    k_cmd_power_balanced = 234,
+    k_cmd_power_performance = 235,
+    k_cmd_settings_page_base = 240,
+    k_cmd_input_layout_base = 300,
     k_cmd_jump_base = 400
 };
 
@@ -1117,6 +1130,108 @@ static void copy_text_to_clipboard(const wchar_t *text)
     CloseClipboard();
 }
 
+typedef struct {
+    const wchar_t *title;
+    const wchar_t *uri;
+} SettingsPageLink;
+
+static const SettingsPageLink k_settings_pages[] = {
+    { L"\u663e\u793a", L"ms-settings:display" },
+    { L"\u58f0\u97f3", L"ms-settings:sound" },
+    { L"\u7f51\u7edc\u548c Internet", L"ms-settings:network" },
+    { L"\u84dd\u7259\u548c\u5176\u4ed6\u8bbe\u5907", L"ms-settings:bluetooth" },
+    { L"\u7535\u6e90\u548c\u7535\u6c60", L"ms-settings:powersleep" },
+    { L"\u901a\u77e5", L"ms-settings:notifications" },
+    { L"\u4e2a\u6027\u5316", L"ms-settings:personalization" },
+    { L"\u8bed\u8a00\u548c\u533a\u57df", L"ms-settings:regionlanguage" },
+};
+
+static HWND g_input_target;
+static AsInputLayout g_input_layouts[AS_INPUT_MAX_LAYOUTS];
+static int g_input_layout_count;
+static int g_quick_focus;     /* AsRadioState */
+static int g_quick_bluetooth; /* AsRadioState */
+static volatile LONG g_quick_poll_busy;
+static volatile LONG g_bt_toggle_busy;
+
+enum { k_quick_failed = 1, k_quick_from_toggle = 2 };
+
+static DWORD WINAPI quick_state_thread(LPVOID param)
+{
+    int set_bt = (int)(INT_PTR)param;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    LPARAM flags = 0;
+    if (set_bt >= 0) {
+        flags |= k_quick_from_toggle;
+        if (!as_ctrl_set_bluetooth_state(set_bt != 0)) flags |= k_quick_failed;
+    }
+    int focus = as_ctrl_get_focus_state();
+    int bt = (set_bt >= 0 || as_menubar_shows(AS_BAR_BLUETOOTH)) ? as_ctrl_get_bluetooth_state() : AS_RADIO_UNKNOWN;
+    if (SUCCEEDED(hr)) CoUninitialize();
+    InterlockedExchange(set_bt >= 0 ? &g_bt_toggle_busy : &g_quick_poll_busy, 0);
+    PostMessageW(g_menu, k_msg_quick_state, MAKEWPARAM(focus, bt), flags);
+    return 0;
+}
+
+/* set_bt: -1 just polls Do Not Disturb / Bluetooth, 0/1 switches Bluetooth first. */
+static void start_quick_state(int set_bt)
+{
+    volatile LONG *busy = set_bt >= 0 ? &g_bt_toggle_busy : &g_quick_poll_busy;
+    if (InterlockedCompareExchange(busy, 1, 0) != 0) return;
+    HANDLE th = CreateThread(NULL, 0, quick_state_thread, (LPVOID)(INT_PTR)set_bt, 0, NULL);
+    if (th) CloseHandle(th);
+    else InterlockedExchange(busy, 0);
+}
+
+static void on_quick_state(WPARAM wparam, LPARAM flags)
+{
+    int focus = (int)LOWORD(wparam);
+    int bt = (int)HIWORD(wparam);
+    BOOL dirty = FALSE;
+    if (focus != AS_RADIO_UNKNOWN) {
+        g_quick_focus = focus;
+        dirty |= as_menubar_set_focus_state(focus);
+    }
+    if (bt != AS_RADIO_UNKNOWN && ((flags & k_quick_from_toggle) || !g_bt_toggle_busy)) {
+        g_quick_bluetooth = bt;
+        dirty |= as_menubar_set_bluetooth_state(bt);
+    }
+    if (flags & k_quick_failed) show_jump_notice(L"\u65e0\u6cd5\u5207\u6362\u84dd\u7259");
+    if (dirty && !g_menu_fullscreen) as_menubar_commit_updates();
+}
+
+static void toggle_focus_now(void)
+{
+    BOOL turn_on = as_ctrl_get_focus_state() != AS_RADIO_ON;
+    if (!as_ctrl_set_focus_state(turn_on)) {
+        show_jump_notice(L"\u65e0\u6cd5\u5207\u6362\u52ff\u6270\u6a21\u5f0f");
+        return;
+    }
+    g_quick_focus = turn_on ? AS_RADIO_ON : AS_RADIO_OFF;
+    if (as_menubar_set_focus_state(g_quick_focus)) as_menubar_commit_updates();
+}
+
+static void toggle_bluetooth_async(void)
+{
+    if (g_quick_bluetooth == AS_RADIO_UNAVAILABLE) {
+        show_jump_notice(L"\u672a\u627e\u5230\u84dd\u7259\u9002\u914d\u5668");
+        return;
+    }
+    BOOL turn_on = g_quick_bluetooth != AS_RADIO_ON;
+    if (g_bt_toggle_busy) return;
+    start_quick_state(turn_on ? 1 : 0);
+    if (as_menubar_set_bluetooth_state(turn_on ? AS_RADIO_ON : AS_RADIO_OFF)) as_menubar_commit_updates();
+}
+
+static void poll_input_label(void)
+{
+    if (g_menu_fullscreen || !as_menubar_shows(AS_BAR_INPUT)) return;
+    AsInputState state;
+    if (as_input_query(NULL, &state) && as_menubar_set_input_label(state.label)) {
+        as_menubar_commit_updates();
+    }
+}
+
 static void on_bar_menu_dismiss(void *ctx)
 {
     (void)ctx;
@@ -1130,6 +1245,15 @@ static void on_popup_menu_select(int command_id, void *ctx)
         if (!as_jump_list_execute_async(g_dock_jumps, command_id - k_cmd_jump_base, g_menu, k_msg_jump_result)) {
             show_jump_notice(L"\u9879\u76EE\u4E0D\u53EF\u7528");
         }
+        return;
+    }
+    if (command_id >= k_cmd_input_layout_base && command_id < k_cmd_input_layout_base + g_input_layout_count) {
+        as_input_activate(g_input_target, g_input_layouts[command_id - k_cmd_input_layout_base].hkl);
+        return;
+    }
+    if (command_id >= k_cmd_settings_page_base &&
+        command_id < k_cmd_settings_page_base + (int)ARRAYSIZE(k_settings_pages)) {
+        ShellExecuteW(g_menu, L"open", k_settings_pages[command_id - k_cmd_settings_page_base].uri, NULL, NULL, SW_SHOWNORMAL);
         return;
     }
     if (command_id >= k_cmd_win_base && command_id < k_cmd_win_base + AS_MAX_ITEM_WINDOWS) {
@@ -1172,6 +1296,18 @@ static void on_popup_menu_select(int command_id, void *ctx)
     case k_cmd_copy_url:
         copy_text_to_clipboard(g_menu_ctx.url);
         break;
+    case k_cmd_input_native:
+    case k_cmd_input_alpha:
+        as_input_set_native(g_input_target, command_id == k_cmd_input_native);
+        break;
+    case k_cmd_power_efficiency:
+    case k_cmd_power_balanced:
+    case k_cmd_power_performance: {
+        AsPowerMode mode = command_id == k_cmd_power_efficiency ? AS_POWER_MODE_EFFICIENCY :
+            command_id == k_cmd_power_performance ? AS_POWER_MODE_PERFORMANCE : AS_POWER_MODE_BALANCED;
+        if (!as_ctrl_set_power_mode(mode)) show_jump_notice(L"\u65e0\u6cd5\u5207\u6362\u7535\u6e90\u6a21\u5f0f");
+        break;
+    }
     case k_cmd_quit_app:
         /* Polite WM_CLOSE only; NEVER TerminateProcess (PRD A7 / A-AC7) */
         for (int i = 0; i < g_menu_ctx.window_count; i++) {
@@ -1576,6 +1712,112 @@ static void show_front_app_menu(POINT screen_anchor)
     }
 }
 
+static void add_menu_header(AsMenuEntry *arr, int *count, int max_n, const wchar_t *text)
+{
+    add_menu_item_ex(arr, count, max_n, text, NULL, 0, FALSE, FALSE, FALSE, FALSE);
+    if (*count > 0) arr[*count - 1].header = TRUE;
+}
+
+static void show_bar_popup(AsMenuEntry *entries, int count, POINT anchor)
+{
+    g_popup_open = TRUE;
+    if (!as_popup_menu_show(g_instance, g_menu, entries, count, anchor,
+            FALSE, FALSE, g_menu_dpi, g_dark,
+            on_popup_menu_select, on_bar_menu_dismiss, NULL)) {
+        g_popup_open = FALSE;
+    }
+}
+
+static void show_settings_menu(POINT anchor)
+{
+    AsMenuEntry entries[16];
+    int count = 0;
+    add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"AquaShell \u8bbe\u7f6e\u2026", NULL, k_cmd_shell_settings, TRUE, FALSE, FALSE, FALSE);
+    add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"\u7cfb\u7edf\u8bbe\u7f6e\u2026", NULL, k_cmd_sys_settings, TRUE, FALSE, FALSE, FALSE);
+    add_menu_sep(entries, &count, ARRAYSIZE(entries));
+    add_menu_header(entries, &count, ARRAYSIZE(entries), L"Windows \u8bbe\u7f6e");
+    for (int i = 0; i < (int)ARRAYSIZE(k_settings_pages); i++) {
+        add_menu_item_ex(entries, &count, ARRAYSIZE(entries), k_settings_pages[i].title, NULL,
+            k_cmd_settings_page_base + i, TRUE, FALSE, FALSE, FALSE);
+    }
+    show_bar_popup(entries, count, anchor);
+}
+
+static void show_battery_menu(POINT anchor)
+{
+    SYSTEM_POWER_STATUS ps;
+    if (!GetSystemPowerStatus(&ps) || ps.BatteryFlag == 255 || (ps.BatteryFlag & 128)) return;
+    AsMenuEntry entries[16];
+    int count = 0;
+    wchar_t line[96];
+    int percent = ps.BatteryLifePercent <= 100 ? ps.BatteryLifePercent : 0;
+
+    swprintf(line, ARRAYSIZE(line), L"\u7535\u6c60  %d%%", percent);
+    add_menu_item_ex(entries, &count, ARRAYSIZE(entries), line, NULL, 0, FALSE, FALSE, TRUE, FALSE);
+    add_menu_item_ex(entries, &count, ARRAYSIZE(entries),
+        ps.ACLineStatus == 1 ? L"\u7535\u6e90\uff1a\u7535\u6e90\u9002\u914d\u5668" : L"\u7535\u6e90\uff1a\u7535\u6c60",
+        NULL, 0, FALSE, FALSE, FALSE, FALSE);
+    if (ps.ACLineStatus == 1) {
+        const wchar_t *state = (ps.BatteryFlag & 8) ? L"\u6b63\u5728\u5145\u7535" :
+            percent >= 100 ? L"\u5df2\u5145\u6ee1" : L"\u672a\u5728\u5145\u7535";
+        add_menu_item_ex(entries, &count, ARRAYSIZE(entries), state, NULL, 0, FALSE, FALSE, FALSE, FALSE);
+    } else if (ps.BatteryLifeTime != (DWORD)-1) {
+        DWORD minutes = ps.BatteryLifeTime / 60;
+        swprintf(line, ARRAYSIZE(line), L"\u5269\u4f59\u7ea6 %lu \u5c0f\u65f6 %lu \u5206\u949f",
+            (unsigned long)(minutes / 60), (unsigned long)(minutes % 60));
+        add_menu_item_ex(entries, &count, ARRAYSIZE(entries), line, NULL, 0, FALSE, FALSE, FALSE, FALSE);
+    } else {
+        add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"\u6b63\u5728\u4f30\u7b97\u5269\u4f59\u65f6\u95f4\u2026", NULL, 0, FALSE, FALSE, FALSE, FALSE);
+    }
+    if (ps.SystemStatusFlag == 1) {
+        add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"\u8282\u7535\u6a21\u5f0f\u5df2\u5f00\u542f", NULL, 0, FALSE, FALSE, FALSE, FALSE);
+    }
+
+    AsPowerMode mode = as_ctrl_get_power_mode();
+    if (mode != AS_POWER_MODE_UNKNOWN) {
+        BOOL can_change = ps.SystemStatusFlag != 1;
+        add_menu_sep(entries, &count, ARRAYSIZE(entries));
+        add_menu_header(entries, &count, ARRAYSIZE(entries), L"\u7535\u6e90\u6a21\u5f0f");
+        add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"\u6700\u4f73\u80fd\u6548", NULL, k_cmd_power_efficiency,
+            can_change, mode == AS_POWER_MODE_EFFICIENCY, FALSE, FALSE);
+        add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"\u5e73\u8861", NULL, k_cmd_power_balanced,
+            can_change, mode == AS_POWER_MODE_BALANCED, FALSE, FALSE);
+        add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"\u6700\u4f73\u6027\u80fd", NULL, k_cmd_power_performance,
+            can_change, mode == AS_POWER_MODE_PERFORMANCE, FALSE, FALSE);
+    }
+    show_bar_popup(entries, count, anchor);
+}
+
+static void show_input_menu(POINT anchor)
+{
+    AsMenuEntry entries[AS_INPUT_MAX_LAYOUTS + 6];
+    int count = 0;
+    AsInputState state;
+    g_input_target = GetForegroundWindow();
+    BOOL have = as_input_query(g_input_target, &state);
+    if (!have) g_input_target = NULL;
+    g_input_layout_count = as_input_list_layouts(g_input_layouts, AS_INPUT_MAX_LAYOUTS);
+
+    for (int i = 0; i < g_input_layout_count; i++) {
+        add_menu_item_ex(entries, &count, ARRAYSIZE(entries), g_input_layouts[i].name, NULL,
+            k_cmd_input_layout_base + i, have, have && g_input_layouts[i].hkl == state.hkl, FALSE, FALSE);
+    }
+    if (have && state.has_ime) {
+        BOOL zh = PRIMARYLANGID(state.lang) == LANG_CHINESE;
+        wchar_t native_hint[8];
+        wchar_t alpha_hint[8];
+        as_input_label(state.lang, TRUE, TRUE, native_hint, ARRAYSIZE(native_hint));
+        as_input_label(state.lang, TRUE, FALSE, alpha_hint, ARRAYSIZE(alpha_hint));
+        add_menu_sep(entries, &count, ARRAYSIZE(entries));
+        add_menu_item_ex(entries, &count, ARRAYSIZE(entries), zh ? L"\u4e2d\u6587" : L"\u672c\u5730\u8f93\u5165",
+            native_hint, k_cmd_input_native, TRUE, state.native, FALSE, FALSE);
+        add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"\u82f1\u6587",
+            alpha_hint, k_cmd_input_alpha, TRUE, !state.native, FALSE, FALSE);
+    }
+    if (count == 0) return;
+    show_bar_popup(entries, count, anchor);
+}
+
 static BOOL is_any_tray_dragging(void)
 {
     return (g_tray_drag.phase == AS_TRAY_DRAG_ACTIVE) || as_tray_overflow_is_dragging();
@@ -1909,11 +2151,24 @@ static void handle_menu_click(HWND window, LPARAM lparam)
         break;
     }
     case AS_BAR_FOCUS:
-        ShellExecuteW(window, L"open", L"ms-settings:notifications", NULL, NULL, SW_SHOWNORMAL);
+    case AS_BAR_BLUETOOTH: {
+        POINT anchor = { (slot_rect.left + slot_rect.right) / 2, slot_rect.bottom + menu_px(4) };
+        ClientToScreen(window, &anchor);
+        g_menu_ctx.anchor = anchor;
+        if (slot == AS_BAR_FOCUS) toggle_focus_now();
+        else toggle_bluetooth_async();
         break;
+    }
     case AS_BAR_BATTERY:
-        ShellExecuteW(window, L"open", L"ms-settings:batterysaver", NULL, NULL, SW_SHOWNORMAL);
+    case AS_BAR_INPUT:
+    case AS_BAR_SETTINGS: {
+        POINT anchor = { slot_rect.left, slot_rect.bottom + menu_px(2) };
+        ClientToScreen(window, &anchor);
+        if (slot == AS_BAR_BATTERY) show_battery_menu(anchor);
+        else if (slot == AS_BAR_INPUT) show_input_menu(anchor);
+        else show_settings_menu(anchor);
         break;
+    }
     case AS_BAR_CLOCK: {
         POINT anchor = { (slot_rect.left + slot_rect.right) / 2, slot_rect.bottom };
         ClientToScreen(window, &anchor);
@@ -3024,6 +3279,10 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             arm_autohide_if_needed();
             return 0;
         }
+        if (window == g_menu && wparam == k_timer_input_poll) {
+            poll_input_label();
+            return 0;
+        }
         if (window == g_menu && wparam == k_timer_taskbar_suppress) {
             as_taskbar_suppress_tick();
             as_tray_host_keep_first();
@@ -3065,6 +3324,9 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
                     menu_dirty = TRUE;
                 }
             }
+            if (check_vol && (as_menubar_shows(AS_BAR_FOCUS) || as_menubar_shows(AS_BAR_BLUETOOTH))) {
+                start_quick_state(-1);
+            }
             /* Recycle bin & safety reconciliation every 15s; live windows are event-driven */
             if (!g_dock_fullscreen && g_scan_ticks % 15 == 0) {
                 sync_dock_windows_now();
@@ -3073,6 +3335,21 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             if (menu_dirty && !g_menu_fullscreen) {
                 as_menubar_commit_updates();
             }
+        }
+        return 0;
+    case k_msg_quick_state:
+        if (window == g_menu) on_quick_state(wparam, lparam);
+        return 0;
+    case AS_MSG_SHELL_SETTINGS_MENU:
+        if (window == g_menu) {
+            POINT anchor = { (int)(INT_PTR)wparam, (int)(INT_PTR)lparam };
+            RECT gear;
+            if (as_menubar_slot_rect(AS_BAR_SETTINGS, &gear)) {
+                anchor.x = gear.left;
+                anchor.y = gear.bottom + menu_px(2);
+                ClientToScreen(g_menu, &anchor);
+            }
+            show_settings_menu(anchor);
         }
         return 0;
     case k_msg_attention_changed:
@@ -4378,6 +4655,9 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
     SetTimer(g_menu, k_timer_ui_tick, 1000, NULL);
     if (!g_self_test_mode) {
         SetTimer(g_menu, k_timer_taskbar_suppress, 250, NULL);
+        SetTimer(g_menu, k_timer_input_poll, k_input_poll_ms, NULL);
+        poll_input_label();
+        start_quick_state(-1);
     }
 
     if (!g_self_test_mode) {

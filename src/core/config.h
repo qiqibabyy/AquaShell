@@ -9,6 +9,8 @@ enum {
     AS_CONFIG_SCHEMA_VERSION = 1,
     AS_MAX_PINNED_APPS = 48,
     AS_MAX_MENUBAR_ITEMS = 12,
+    AS_MENUBAR_ITEMS_REVISION = 2,
+    AS_MAX_CC_MODULES = 8,
     AS_MAX_TRAY_LAYOUT = 128,
     AS_MAX_TRAY_ATTENTION_IGNORE = 32,
     AS_MAX_BADGE_TITLE_APPS = 16,
@@ -132,8 +134,12 @@ typedef struct {
     AsTrayAttentionStyle tray_attention_style;
     wchar_t tray_attention_ignore[AS_MAX_TRAY_ATTENTION_IGNORE][160]; /* tray keys */
     int tray_attention_ignore_count;
-    char items[AS_MAX_MENUBAR_ITEMS][24];
+    char items[AS_MAX_MENUBAR_ITEMS][24]; /* status items, left to right */
     int item_count;
+    int items_revision;       /* AS_MENUBAR_ITEMS_REVISION once new built-in items were offered */
+    BOOL items_revision_seen; /* parse-time only */
+    char cc_modules[AS_MAX_CC_MODULES][24]; /* Control Center modules, top to bottom */
+    int cc_module_count;
 } AsMenuBarConfig;
 
 typedef struct {

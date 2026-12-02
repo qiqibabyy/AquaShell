@@ -55,29 +55,102 @@ BOOL as_settings_menubar_has_item(const AsMenuBarConfig *mb, const char *id)
     return FALSE;
 }
 
+static const char *const k_menubar_catalog[] = {
+    "input", "focus", "bluetooth", "volume", "network", "battery", "control", "settings", "clock"
+};
+static const char *const k_cc_catalog[] = { "wifi", "bluetooth", "focus", "dark", "brightness", "volume" };
+
+const char *const *as_settings_menubar_catalog(int *out_count)
+{
+    if (out_count) *out_count = (int)(sizeof(k_menubar_catalog) / sizeof(k_menubar_catalog[0]));
+    return k_menubar_catalog;
+}
+
+const char *const *as_settings_cc_catalog(int *out_count)
+{
+    if (out_count) *out_count = (int)(sizeof(k_cc_catalog) / sizeof(k_cc_catalog[0]));
+    return k_cc_catalog;
+}
+
+static int item_index(char (*items)[24], int count, const char *id)
+{
+    for (int i = 0; i < count; i++) {
+        if (ascii_icmp(items[i], id) == 0) return i;
+    }
+    return -1;
+}
+
 BOOL as_settings_toggle_menubar_item(AsMenuBarConfig *mb, const char *id, BOOL enable)
 {
     if (!mb || !id || !id[0]) return FALSE;
-    static const char *const k_order[5] = { "focus", "volume", "network", "battery", "clock" };
-
-    BOOL present[5] = { FALSE, FALSE, FALSE, FALSE, FALSE };
-    for (int k = 0; k < 5; k++) {
-        present[k] = as_settings_menubar_has_item(mb, k_order[k]);
-        if (ascii_icmp(k_order[k], id) == 0) {
-            present[k] = enable ? TRUE : FALSE;
-        }
+    int at = item_index(mb->items, mb->item_count, id);
+    if (!enable) {
+        if (at < 0) return TRUE;
+        for (int i = at; i + 1 < mb->item_count; i++) memcpy(mb->items[i], mb->items[i + 1], sizeof(mb->items[i]));
+        mb->item_count--;
+        return TRUE;
     }
-
-    int next_count = 0;
-    for (int k = 0; k < 5; k++) {
-        if (present[k]) {
-            strncpy(mb->items[next_count], k_order[k], sizeof(mb->items[next_count]) - 1);
-            mb->items[next_count][sizeof(mb->items[next_count]) - 1] = 0;
-            next_count++;
-        }
-    }
-    mb->item_count = next_count;
+    if (at >= 0) return TRUE;
+    if (mb->item_count >= AS_MAX_MENUBAR_ITEMS) return FALSE;
+    int clock = item_index(mb->items, mb->item_count, "clock");
+    int insert = clock == mb->item_count - 1 ? clock : mb->item_count;
+    for (int i = mb->item_count; i > insert; i--) memcpy(mb->items[i], mb->items[i - 1], sizeof(mb->items[i]));
+    strncpy(mb->items[insert], id, sizeof(mb->items[insert]) - 1);
+    mb->items[insert][sizeof(mb->items[insert]) - 1] = 0;
+    mb->item_count++;
     return TRUE;
+}
+
+int as_settings_item_layout(char (*items)[24], int count, const char *const *catalog, int catalog_count,
+    const char **out_ids, BOOL *out_visible)
+{
+    int n = 0;
+    for (int i = 0; i < count; i++) {
+        for (int k = 0; k < catalog_count; k++) {
+            if (ascii_icmp(items[i], catalog[k]) != 0) continue;
+            BOOL dup = FALSE;
+            for (int j = 0; j < n; j++) dup = dup || out_ids[j] == catalog[k];
+            if (!dup) {
+                out_ids[n] = catalog[k];
+                out_visible[n] = TRUE;
+                n++;
+            }
+            break;
+        }
+    }
+    for (int k = 0; k < catalog_count; k++) {
+        if (item_index(items, count, catalog[k]) >= 0) continue;
+        out_ids[n] = catalog[k];
+        out_visible[n] = FALSE;
+        n++;
+    }
+    return n;
+}
+
+void as_settings_item_move(const char **ids, BOOL *visible, int n, int from, int to)
+{
+    if (from < 0 || from >= n || to < 0 || to >= n || from == to) return;
+    const char *id = ids[from];
+    BOOL vis = visible[from];
+    int step = to > from ? 1 : -1;
+    for (int i = from; i != to; i += step) {
+        ids[i] = ids[i + step];
+        visible[i] = visible[i + step];
+    }
+    ids[to] = id;
+    visible[to] = vis;
+}
+
+void as_settings_item_apply(char (*items)[24], int *count, int cap, const char *const *ids, const BOOL *visible, int n)
+{
+    int out = 0;
+    for (int i = 0; i < n && out < cap; i++) {
+        if (!visible[i]) continue;
+        strncpy(items[out], ids[i], 23);
+        items[out][23] = 0;
+        out++;
+    }
+    *count = out;
 }
 
 int as_settings_move_pin(AsConfig *cfg, int index, int delta)

@@ -22,9 +22,24 @@ BOOL as_ctrl_set_brightness(int percent_0_100);
 AsRadioState as_ctrl_get_wifi_state(void);
 BOOL as_ctrl_set_wifi_state(BOOL on);
 
-/* Bluetooth radio state & toggle (returns FALSE when OS requires Settings UI) */
+/* Bluetooth radio via Windows.Devices.Radios; blocks up to a few seconds */
 AsRadioState as_ctrl_get_bluetooth_state(void);
 BOOL as_ctrl_set_bluetooth_state(BOOL on);
+
+/* Windows 11 "Do not disturb" (priority-only profile) */
+AsRadioState as_ctrl_get_focus_state(void);
+BOOL as_ctrl_set_focus_state(BOOL on);
+
+typedef enum {
+    AS_POWER_MODE_UNKNOWN = 0,
+    AS_POWER_MODE_EFFICIENCY,
+    AS_POWER_MODE_BALANCED,
+    AS_POWER_MODE_PERFORMANCE
+} AsPowerMode;
+
+/* Settings > Power mode (powrprof overlay schemes) */
+AsPowerMode as_ctrl_get_power_mode(void);
+BOOL as_ctrl_set_power_mode(AsPowerMode mode);
 
 /* Open a Windows ms-settings: URI */
 BOOL as_ctrl_open_settings_uri(const wchar_t *uri);

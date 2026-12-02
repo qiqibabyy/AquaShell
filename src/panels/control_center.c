@@ -17,6 +17,7 @@ enum {
     WM_CC_SCAN_DONE  = WM_APP + 20,
     WM_CC_JOIN_DONE  = WM_APP + 21,
     WM_CC_LEAVE_DONE = WM_APP + 22,
+    WM_CC_BT_DONE    = WM_APP + 23,
     k_cc_timer_sync  = 1,
     k_cc_timer_caret = 2,
     CC_HIT_WIFI      = 1,
@@ -26,9 +27,7 @@ enum {
     CC_HIT_BRIGHT    = 5,
     CC_HIT_MUTE      = 6,
     CC_HIT_VOLUME    = 7,
-    CC_HIT_LINK_DISP = 8,
-    CC_HIT_LINK_SND  = 9,
-    CC_HIT_LINK_PWR  = 10,
+    CC_HIT_SETTINGS  = 8,
     CC_HIT_WIFI_MORE = 11,
     CC_HIT_W_BACK    = 12,
     CC_HIT_W_SWITCH  = 13,
@@ -44,6 +43,8 @@ enum {
 };
 
 typedef enum { CC_PAGE_MAIN = 0, CC_PAGE_WIFI } CcPage;
+/* Tiles come first in this enum; everything after CC_MOD_DARK is a full-width slider block. */
+typedef enum { CC_MOD_WIFI = 0, CC_MOD_BT, CC_MOD_FOCUS, CC_MOD_DARK, CC_MOD_BRIGHT, CC_MOD_VOLUME, CC_MOD_COUNT } CcModule;
 typedef enum { CC_EXP_ACTIONS = 0, CC_EXP_PASSWORD, CC_EXP_BUSY } CcExpandMode;
 
 typedef struct {
@@ -69,9 +70,7 @@ typedef struct {
     AsVisual *v_vol_mute;
     AsVisual *v_vol_slider;
     AsVisual *v_sep;
-    AsVisual *v_link_disp;
-    AsVisual *v_link_snd;
-    AsVisual *v_link_pwr;
+    AsVisual *v_settings;
     AsVisual *v_tile_wifi_more;
 
     AsVisual *v_w_back;
@@ -109,6 +108,9 @@ typedef struct {
 
     AsRadioState wifi_state;
     AsRadioState bt_state;
+    AsRadioState focus_state;
+    BOOL bt_busy;
+    BOOL focus_failed;
     wchar_t wifi_sub[48];
     wchar_t bt_sub[48];
     int brightness; /* -1 = hidden / unsupported */
@@ -135,8 +137,10 @@ static DWORD WINAPI cc_probe_thread(LPVOID param)
     int bright = as_ctrl_get_brightness();
     AsRadioState wifi = as_ctrl_get_wifi_state();
     AsRadioState bt = as_ctrl_get_bluetooth_state();
+    AsRadioState focus = as_ctrl_get_focus_state();
     if (hwnd && IsWindow(hwnd)) {
-        PostMessageW(hwnd, WM_CC_PROBE_DONE, (WPARAM)bright, MAKELPARAM((WORD)wifi, (WORD)bt));
+        PostMessageW(hwnd, WM_CC_PROBE_DONE, MAKEWPARAM((WORD)(bright + 1), (WORD)focus),
+            MAKELPARAM((WORD)wifi, (WORD)bt));
     }
     return 0;
 }
@@ -186,6 +190,18 @@ static DWORD WINAPI cc_wifi_toggle_thread(LPVOID param)
     AsRadioState st = ok ? (job->target_on ? AS_RADIO_ON : AS_RADIO_OFF) : as_ctrl_get_wifi_state();
     if (job->hwnd && IsWindow(job->hwnd)) {
         PostMessageW(job->hwnd, WM_CC_WIFI_DONE, (WPARAM)(ok ? 1 : 0), (LPARAM)st);
+    }
+    free(job);
+    return 0;
+}
+
+static DWORD WINAPI cc_bt_toggle_thread(LPVOID param)
+{
+    WifiToggleJob *job = (WifiToggleJob *)param;
+    BOOL ok = as_ctrl_set_bluetooth_state(job->target_on);
+    AsRadioState state = as_ctrl_get_bluetooth_state();
+    if (job->hwnd && IsWindow(job->hwnd)) {
+        PostMessageW(job->hwnd, WM_CC_BT_DONE, (WPARAM)(ok ? 1 : 0), (LPARAM)state);
     }
     free(job);
     return 0;
@@ -323,7 +339,7 @@ static void cc_show_main(CcState *st, BOOL on)
     AsVisual *vs[] = {
         st->v_tile_wifi, st->v_tile_wifi_more, st->v_tile_bt, st->v_tile_focus, st->v_tile_dark,
         st->v_bright_hdr, st->v_bright_val, st->v_bright_slider, st->v_vol_hdr, st->v_vol_val,
-        st->v_vol_mute, st->v_vol_slider, st->v_sep, st->v_link_disp, st->v_link_snd, st->v_link_pwr
+        st->v_vol_mute, st->v_vol_slider, st->v_sep, st->v_settings
     };
     for (size_t i = 0; i < ARRAYSIZE(vs); i++) cc_show(vs[i], on);
 }
@@ -357,9 +373,73 @@ static int cc_selected_index(const CcState *st)
     return -1;
 }
 
+static int cc_parse_module(const char *id)
+{
+    static const char *const k_ids[CC_MOD_COUNT] = { "wifi", "bluetooth", "focus", "dark", "brightness", "volume" };
+    for (int i = 0; i < CC_MOD_COUNT; i++) {
+        if (_stricmp(id, k_ids[i]) == 0) return i;
+    }
+    return -1;
+}
+
+static const wchar_t *cc_focus_sub(const CcState *st)
+{
+    if (st->focus_failed) return L"\u5207\u6362\u5931\u8d25";
+    switch (st->focus_state) {
+    case AS_RADIO_ON: return L"\u5df2\u5f00\u542f";
+    case AS_RADIO_OFF: return L"\u5df2\u5173\u95ed";
+    case AS_RADIO_UNAVAILABLE: return L"\u4e0d\u53ef\u7528";
+    default: return L"\u68c0\u6d4b\u4e2d\u2026";
+    }
+}
+
+static void cc_render_tile(CcState *st, int module, RECT r)
+{
+    int w = r.right - r.left;
+    int h = r.bottom - r.top;
+    AsVisual *v = NULL;
+    switch (module) {
+    case CC_MOD_WIFI: {
+        int more_w = cc_px(st, 34);
+        const AsWifiNetwork *joined = cc_connected_network(st);
+        v = st->v_tile_wifi;
+        as_visual_render_toggle_tile_split(v, w, h, 0xE701, L"Wi-Fi",
+            joined ? joined->ssid : st->wifi_sub,
+            st->wifi_state == AS_RADIO_ON, st->hovered_hit == CC_HIT_WIFI,
+            more_w, st->hovered_hit == CC_HIT_WIFI_MORE, st->dark, st->dpi);
+        as_visual_set_hit_box(v, CC_HIT_WIFI, (RECT){ r.left, r.top, r.right - more_w, r.bottom });
+        as_visual_set_visible(st->v_tile_wifi_more, TRUE);
+        as_visual_set_hit_box(st->v_tile_wifi_more, CC_HIT_WIFI_MORE, (RECT){ r.right - more_w, r.top, r.right, r.bottom });
+        break;
+    }
+    case CC_MOD_BT:
+        v = st->v_tile_bt;
+        as_visual_render_toggle_tile(v, w, h, 0xE702, L"\u84dd\u7259", st->bt_sub,
+            st->bt_state == AS_RADIO_ON, st->hovered_hit == CC_HIT_BT, st->dark, st->dpi);
+        as_visual_set_hit_box(v, CC_HIT_BT, r);
+        break;
+    case CC_MOD_FOCUS:
+        v = st->v_tile_focus;
+        as_visual_render_toggle_tile(v, w, h, 0xE708, L"\u52ff\u6270\u6a21\u5f0f", cc_focus_sub(st),
+            st->focus_state == AS_RADIO_ON, st->hovered_hit == CC_HIT_FOCUS, st->dark, st->dpi);
+        as_visual_set_hit_box(v, CC_HIT_FOCUS, r);
+        break;
+    case CC_MOD_DARK:
+        v = st->v_tile_dark;
+        as_visual_render_toggle_tile(v, w, h, 0xE793,
+            L"\u6df1\u8272\u6a21\u5f0f", st->dark ? L"\u5df2\u5f00\u542f" : L"\u5df2\u5173\u95ed",
+            st->dark, st->hovered_hit == CC_HIT_DARK, st->dark, st->dpi);
+        as_visual_set_hit_box(v, CC_HIT_DARK, r);
+        break;
+    default:
+        return;
+    }
+    as_visual_set_transform(v, (float)r.left, (float)r.top, 1.0f, 1.0f);
+    as_visual_set_visible(v, TRUE);
+}
+
 static void cc_render_main(CcState *st)
 {
-    BOOL show_bright = (st->brightness >= 0);
     int pad = cc_px(st, 14);
     int gap = cc_px(st, 10);
     int win_w = cc_px(st, 320);
@@ -370,148 +450,113 @@ static void cc_render_main(CcState *st)
     int slider_h = cc_px(st, 24);
     int link_h = cc_px(st, 30);
 
-    int y = pad;
-    int y_row1 = y; y += tile_h + gap;
-    int y_row2 = y; y += tile_h + cc_px(st, 14);
-
-    int y_bright_lbl = y;
-    int y_bright_sl = y + label_h + cc_px(st, 4);
-    if (show_bright) {
-        y = y_bright_sl + slider_h + cc_px(st, 12);
-    }
-
-    int y_vol_lbl = y;
-    int y_vol_sl = y + label_h + cc_px(st, 4);
-    y = y_vol_sl + slider_h + cc_px(st, 14);
-
-    int y_sep = y;
-    y += cc_px(st, 12);
-    int y_links = y;
-    y += link_h + pad;
-
-    cc_apply_frame(st, win_w, y);
     cc_show_wifi(st, FALSE);
-    cc_show_main(st, TRUE);
-
-    /* 2x2 Toggle Tiles */
-    int more_w = cc_px(st, 34);
-    RECT r_wifi  = { pad, y_row1, pad + tile_w - more_w, y_row1 + tile_h };
-    RECT r_wifi_more = { pad + tile_w - more_w, y_row1, pad + tile_w, y_row1 + tile_h };
-    RECT r_bt    = { pad + tile_w + gap, y_row1, pad + inner_w, y_row1 + tile_h };
-    RECT r_focus = { pad, y_row2, pad + tile_w, y_row2 + tile_h };
-    RECT r_dark  = { pad + tile_w + gap, y_row2, pad + inner_w, y_row2 + tile_h };
-
-    const AsWifiNetwork *joined = cc_connected_network(st);
-    as_visual_render_toggle_tile_split(st->v_tile_wifi, tile_w, tile_h, 0xE701, L"Wi-Fi",
-        joined ? joined->ssid : st->wifi_sub,
-        st->wifi_state == AS_RADIO_ON, st->hovered_hit == CC_HIT_WIFI,
-        more_w, st->hovered_hit == CC_HIT_WIFI_MORE, st->dark, st->dpi);
-    as_visual_set_transform(st->v_tile_wifi, (float)pad, (float)r_wifi.top, 1.0f, 1.0f);
-    as_visual_set_hit_box(st->v_tile_wifi, CC_HIT_WIFI, r_wifi);
-    as_visual_set_hit_box(st->v_tile_wifi_more, CC_HIT_WIFI_MORE, r_wifi_more);
-
-    as_visual_render_toggle_tile(st->v_tile_bt, r_bt.right - r_bt.left, tile_h, 0xE702,
-        L"\x84DD\x7259", st->bt_sub, /* 蓝牙 */
-        st->bt_state == AS_RADIO_ON, st->hovered_hit == CC_HIT_BT, st->dark, st->dpi);
-    as_visual_set_transform(st->v_tile_bt, (float)r_bt.left, (float)r_bt.top, 1.0f, 1.0f);
-    as_visual_set_hit_box(st->v_tile_bt, CC_HIT_BT, r_bt);
-
-    as_visual_render_toggle_tile(st->v_tile_focus, tile_w, tile_h, 0xE708,
-        L"\x4E13\x6CE8", L"\x6253\x5F00\x8BBE\x7F6E", /* 专注 / 打开设置 */
-        FALSE, st->hovered_hit == CC_HIT_FOCUS, st->dark, st->dpi);
-    as_visual_set_transform(st->v_tile_focus, (float)r_focus.left, (float)r_focus.top, 1.0f, 1.0f);
-    as_visual_set_hit_box(st->v_tile_focus, CC_HIT_FOCUS, r_focus);
-
-    as_visual_render_toggle_tile(st->v_tile_dark, r_dark.right - r_dark.left, tile_h, 0xE793,
-        L"\x6DF1\x8272\x6A21\x5F0F", st->dark ? L"\x5DF2\x5F00\x542F" : L"\x5DF2\x5173\x95ED",
-        st->dark, st->hovered_hit == CC_HIT_DARK, st->dark, st->dpi);
-    as_visual_set_transform(st->v_tile_dark, (float)r_dark.left, (float)r_dark.top, 1.0f, 1.0f);
-    as_visual_set_hit_box(st->v_tile_dark, CC_HIT_DARK, r_dark);
+    cc_show_main(st, FALSE);
+    st->rc_bright_slider = (RECT){0};
+    st->rc_vol_slider = (RECT){0};
 
     AsColor lbl_col = st->dark ? as_rgba(255, 255, 255, 232) : as_rgba(22, 22, 26, 232);
     AsColor sub_col = st->dark ? as_rgba(255, 255, 255, 155) : as_rgba(22, 22, 26, 150);
     AsTextStyle hdr_style = { L"Microsoft YaHei UI", (float)cc_px(st, 12), 600, lbl_col, AS_TEXT_ALIGN_LEFT, FALSE };
     AsTextStyle val_style = { L"Segoe UI Variable Text", (float)cc_px(st, 12), 400, sub_col, AS_TEXT_ALIGN_RIGHT, FALSE };
 
-    /* Brightness section (hidden when no WMI display is available) */
-    as_visual_set_visible(st->v_bright_hdr, show_bright);
-    as_visual_set_visible(st->v_bright_val, show_bright);
-    as_visual_set_visible(st->v_bright_slider, show_bright);
-    if (show_bright) {
-        as_visual_render_text(st->v_bright_hdr, inner_w / 2, label_h, L"\x663E\x793A\x5668\x4EAE\x5EA6", hdr_style);
-        as_visual_set_transform(st->v_bright_hdr, (float)pad, (float)y_bright_lbl, 1.0f, 1.0f);
+    /* Modules follow menuBar.controlCenter; tiles flow through a two-column grid, sliders take full rows. */
+    int y = pad;
+    int col = 0;
+    BOOL placed[CC_MOD_COUNT] = { FALSE };
+    for (int i = 0; i < st->cfg.menu_bar.cc_module_count; i++) {
+        int m = cc_parse_module(st->cfg.menu_bar.cc_modules[i]);
+        if (m < 0 || placed[m]) continue;
+        placed[m] = TRUE;
+        if (m <= CC_MOD_DARK) {
+            int x = pad + col * (tile_w + gap);
+            RECT r = { x, y, col ? pad + inner_w : x + tile_w, y + tile_h };
+            cc_render_tile(st, m, r);
+            if (++col == 2) {
+                col = 0;
+                y += tile_h + gap;
+            }
+            continue;
+        }
+        if (col) {
+            col = 0;
+            y += tile_h + gap;
+        }
+        if (m == CC_MOD_BRIGHT && st->brightness < 0) continue;
+        int y_lbl = y + cc_px(st, 4);
+        int y_sl = y_lbl + label_h + cc_px(st, 4);
+        if (m == CC_MOD_BRIGHT) {
+            as_visual_render_text(st->v_bright_hdr, inner_w / 2, label_h, L"\u663e\u793a\u5668\u4eae\u5ea6", hdr_style);
+            as_visual_set_transform(st->v_bright_hdr, (float)pad, (float)y_lbl, 1.0f, 1.0f);
+            wchar_t btxt[16];
+            swprintf(btxt, ARRAYSIZE(btxt), L"%d%%", st->brightness);
+            as_visual_render_text(st->v_bright_val, inner_w / 2, label_h, btxt, val_style);
+            as_visual_set_transform(st->v_bright_val, (float)(pad + inner_w / 2), (float)y_lbl, 1.0f, 1.0f);
+            st->rc_bright_slider = (RECT){ pad, y_sl, pad + inner_w, y_sl + slider_h };
+            as_visual_render_slider(st->v_bright_slider, inner_w, slider_h,
+                (float)st->brightness / 100.0f, TRUE, st->dark, st->dpi);
+            as_visual_set_transform(st->v_bright_slider, (float)pad, (float)y_sl, 1.0f, 1.0f);
+            as_visual_set_hit_box(st->v_bright_slider, CC_HIT_BRIGHT, st->rc_bright_slider);
+            as_visual_set_visible(st->v_bright_hdr, TRUE);
+            as_visual_set_visible(st->v_bright_val, TRUE);
+            as_visual_set_visible(st->v_bright_slider, TRUE);
+        } else {
+            as_visual_render_text(st->v_vol_hdr, inner_w / 2, label_h, L"\u58f0\u97f3", hdr_style);
+            as_visual_set_transform(st->v_vol_hdr, (float)pad, (float)y_lbl, 1.0f, 1.0f);
+            wchar_t vtxt[24];
+            if (st->muted) lstrcpynW(vtxt, L"\u9759\u97f3", ARRAYSIZE(vtxt));
+            else swprintf(vtxt, ARRAYSIZE(vtxt), L"%d%%", (int)(st->volume * 100.0f + 0.5f));
+            as_visual_render_text(st->v_vol_val, inner_w / 2, label_h, vtxt, val_style);
+            as_visual_set_transform(st->v_vol_val, (float)(pad + inner_w / 2), (float)y_lbl, 1.0f, 1.0f);
 
-        wchar_t btxt[16];
-        swprintf(btxt, ARRAYSIZE(btxt), L"%d%%", st->brightness);
-        as_visual_render_text(st->v_bright_val, inner_w / 2, label_h, btxt, val_style);
-        as_visual_set_transform(st->v_bright_val, (float)(pad + inner_w / 2), (float)y_bright_lbl, 1.0f, 1.0f);
+            int mute_w = cc_px(st, 28);
+            int mute_gap = cc_px(st, 8);
+            RECT r_mute = { pad, y_sl, pad + mute_w, y_sl + slider_h };
+            wchar_t mglyph[2] = { as_status_volume_glyph_for(st->volume, st->muted), 0 };
+            AsTextStyle mstyle = { L"Segoe Fluent Icons", (float)cc_px(st, 13), 400, lbl_col, AS_TEXT_ALIGN_CENTER, FALSE };
+            AsColor mbg = (st->hovered_hit == CC_HIT_MUTE)
+                ? (st->dark ? as_rgba(255, 255, 255, 38) : as_rgba(0, 0, 0, 24))
+                : (st->dark ? as_rgba(255, 255, 255, 20) : as_rgba(0, 0, 0, 12));
+            as_visual_render_round_button(st->v_vol_mute, mute_w, slider_h, mglyph, mstyle,
+                (float)cc_px(st, 8), mbg, as_rgba(0, 0, 0, 0));
+            as_visual_set_transform(st->v_vol_mute, (float)r_mute.left, (float)r_mute.top, 1.0f, 1.0f);
+            as_visual_set_hit_box(st->v_vol_mute, CC_HIT_MUTE, r_mute);
 
-        st->rc_bright_slider = (RECT){ pad, y_bright_sl, pad + inner_w, y_bright_sl + slider_h };
-        as_visual_render_slider(st->v_bright_slider, inner_w, slider_h,
-            (float)st->brightness / 100.0f, TRUE, st->dark, st->dpi);
-        as_visual_set_transform(st->v_bright_slider, (float)pad, (float)y_bright_sl, 1.0f, 1.0f);
-        as_visual_set_hit_box(st->v_bright_slider, CC_HIT_BRIGHT, st->rc_bright_slider);
-    } else {
-        st->rc_bright_slider = (RECT){0};
-        as_visual_set_hit_box(st->v_bright_slider, -1, (RECT){0});
+            int vsl_w = inner_w - mute_w - mute_gap;
+            st->rc_vol_slider = (RECT){ pad + mute_w + mute_gap, y_sl, pad + inner_w, y_sl + slider_h };
+            as_visual_render_slider(st->v_vol_slider, vsl_w, slider_h,
+                st->muted ? 0.0f : st->volume, !st->muted, st->dark, st->dpi);
+            as_visual_set_transform(st->v_vol_slider, (float)st->rc_vol_slider.left, (float)st->rc_vol_slider.top, 1.0f, 1.0f);
+            as_visual_set_hit_box(st->v_vol_slider, CC_HIT_VOLUME, st->rc_vol_slider);
+            as_visual_set_visible(st->v_vol_hdr, TRUE);
+            as_visual_set_visible(st->v_vol_val, TRUE);
+            as_visual_set_visible(st->v_vol_mute, TRUE);
+            as_visual_set_visible(st->v_vol_slider, TRUE);
+        }
+        y = y_sl + slider_h + cc_px(st, 12);
     }
+    if (col) y += tile_h + gap;
+    y += cc_px(st, 2);
 
-    /* Volume section */
-    as_visual_render_text(st->v_vol_hdr, inner_w / 2, label_h, L"\x58F0\x97F3", hdr_style);
-    as_visual_set_transform(st->v_vol_hdr, (float)pad, (float)y_vol_lbl, 1.0f, 1.0f);
-
-    wchar_t vtxt[24];
-    if (st->muted) lstrcpynW(vtxt, L"\x9759\x97F3", ARRAYSIZE(vtxt));
-    else swprintf(vtxt, ARRAYSIZE(vtxt), L"%d%%", (int)(st->volume * 100.0f + 0.5f));
-    as_visual_render_text(st->v_vol_val, inner_w / 2, label_h, vtxt, val_style);
-    as_visual_set_transform(st->v_vol_val, (float)(pad + inner_w / 2), (float)y_vol_lbl, 1.0f, 1.0f);
-
-    int mute_w = cc_px(st, 28);
-    int mute_gap = cc_px(st, 8);
-    RECT r_mute = { pad, y_vol_sl, pad + mute_w, y_vol_sl + slider_h };
-    wchar_t mglyph[2] = { as_status_volume_glyph_for(st->volume, st->muted), 0 };
-    AsTextStyle mstyle = { L"Segoe Fluent Icons", (float)cc_px(st, 13), 400, lbl_col, AS_TEXT_ALIGN_CENTER, FALSE };
-    AsColor mbg = (st->hovered_hit == CC_HIT_MUTE)
-        ? (st->dark ? as_rgba(255, 255, 255, 38) : as_rgba(0, 0, 0, 24))
-        : (st->dark ? as_rgba(255, 255, 255, 20) : as_rgba(0, 0, 0, 12));
-    as_visual_render_round_button(st->v_vol_mute, mute_w, slider_h, mglyph, mstyle,
-        (float)cc_px(st, 8), mbg, as_rgba(0, 0, 0, 0));
-    as_visual_set_transform(st->v_vol_mute, (float)r_mute.left, (float)r_mute.top, 1.0f, 1.0f);
-    as_visual_set_hit_box(st->v_vol_mute, CC_HIT_MUTE, r_mute);
-
-    int vsl_w = inner_w - mute_w - mute_gap;
-    st->rc_vol_slider = (RECT){ pad + mute_w + mute_gap, y_vol_sl, pad + inner_w, y_vol_sl + slider_h };
-    as_visual_render_slider(st->v_vol_slider, vsl_w, slider_h,
-        st->muted ? 0.0f : st->volume, !st->muted, st->dark, st->dpi);
-    as_visual_set_transform(st->v_vol_slider, (float)st->rc_vol_slider.left, (float)st->rc_vol_slider.top, 1.0f, 1.0f);
-    as_visual_set_hit_box(st->v_vol_slider, CC_HIT_VOLUME, st->rc_vol_slider);
-
-    /* Separator */
     AsColor sep_col = st->dark ? as_rgba(255, 255, 255, 28) : as_rgba(0, 0, 0, 22);
     as_visual_render_solid_bar(st->v_sep, inner_w, 1, sep_col, as_rgba(0, 0, 0, 0));
-    as_visual_set_transform(st->v_sep, (float)pad, (float)y_sep, 1.0f, 1.0f);
+    as_visual_set_transform(st->v_sep, (float)pad, (float)y, 1.0f, 1.0f);
+    as_visual_set_visible(st->v_sep, TRUE);
+    y += cc_px(st, 12);
 
-    /* Bottom quick links */
-    int link_gap = cc_px(st, 8);
-    int link_w = (inner_w - 2 * link_gap) / 3;
+    /* The one way out to settings: the menu bar's settings menu */
     AsTextStyle lstyle = { L"Microsoft YaHei UI", (float)cc_px(st, 12), 400, lbl_col, AS_TEXT_ALIGN_CENTER, FALSE };
-    const wchar_t *link_labels[3] = { L"\x663E\x793A\x5668", L"\x58F0\x97F3", L"\x7535\x6E90" };
-    AsVisual *link_vis[3] = { st->v_link_disp, st->v_link_snd, st->v_link_pwr };
-    int link_ids[3] = { CC_HIT_LINK_DISP, CC_HIT_LINK_SND, CC_HIT_LINK_PWR };
+    AsColor lbg = st->hovered_hit == CC_HIT_SETTINGS
+        ? (st->dark ? as_rgba(255, 255, 255, 42) : as_rgba(0, 0, 0, 26))
+        : (st->dark ? as_rgba(255, 255, 255, 18) : as_rgba(0, 0, 0, 12));
+    as_visual_render_round_button(st->v_settings, inner_w, link_h, L"\u8bbe\u7f6e\u2026", lstyle,
+        (float)cc_px(st, 8), lbg, as_rgba(0, 0, 0, 0));
+    as_visual_set_transform(st->v_settings, (float)pad, (float)y, 1.0f, 1.0f);
+    as_visual_set_hit_box(st->v_settings, CC_HIT_SETTINGS, (RECT){ pad, y, pad + inner_w, y + link_h });
+    as_visual_set_visible(st->v_settings, TRUE);
+    y += link_h + pad;
 
-    for (int i = 0; i < 3; i++) {
-        int lx = pad + i * (link_w + link_gap);
-        int lw = (i == 2) ? (pad + inner_w - lx) : link_w;
-        RECT lr = { lx, y_links, lx + lw, y_links + link_h };
-        BOOL hov = (st->hovered_hit == link_ids[i]);
-        AsColor lbg = hov
-            ? (st->dark ? as_rgba(255, 255, 255, 42) : as_rgba(0, 0, 0, 26))
-            : (st->dark ? as_rgba(255, 255, 255, 18) : as_rgba(0, 0, 0, 12));
-        as_visual_render_round_button(link_vis[i], lw, link_h, link_labels[i], lstyle,
-            (float)cc_px(st, 8), lbg, as_rgba(0, 0, 0, 0));
-        as_visual_set_transform(link_vis[i], (float)lx, (float)y_links, 1.0f, 1.0f);
-        as_visual_set_hit_box(link_vis[i], link_ids[i], lr);
-    }
+    cc_apply_frame(st, win_w, y);
 }
 
 static void cc_render_button(CcState *st, AsVisual *v, RECT r, const wchar_t *label, BOOL accent, int hit)
@@ -980,6 +1025,54 @@ static void cc_password_input(CcState *st, wchar_t ch)
     cc_render_all(st);
 }
 
+static void cc_set_radio_sub(wchar_t *out, size_t cap, AsRadioState state)
+{
+    lstrcpynW(out,
+        state == AS_RADIO_ON ? L"\u5df2\u5f00\u542f" :
+        state == AS_RADIO_OFF ? L"\u5df2\u5173\u95ed" :
+        state == AS_RADIO_UNAVAILABLE ? L"\u4e0d\u53ef\u7528" : L"\u68c0\u6d4b\u4e2d\u2026",
+        (int)cap);
+}
+
+static void cc_toggle_bluetooth(CcState *st)
+{
+    if (st->bt_busy) return;
+    if (st->bt_state == AS_RADIO_UNAVAILABLE) {
+        lstrcpynW(st->bt_sub, L"\u672a\u627e\u5230\u84dd\u7259\u9002\u914d\u5668", ARRAYSIZE(st->bt_sub));
+        cc_render_all(st);
+        return;
+    }
+    BOOL turn_on = st->bt_state != AS_RADIO_ON;
+    if (st->selftest_mode) {
+        st->bt_state = turn_on ? AS_RADIO_ON : AS_RADIO_OFF;
+        cc_set_radio_sub(st->bt_sub, ARRAYSIZE(st->bt_sub), st->bt_state);
+        cc_render_all(st);
+        return;
+    }
+    WifiToggleJob *job = (WifiToggleJob *)calloc(1, sizeof(*job));
+    if (!job) return;
+    job->hwnd = st->hwnd;
+    job->target_on = turn_on;
+    st->bt_busy = TRUE;
+    lstrcpynW(st->bt_sub, turn_on ? L"\u6b63\u5728\u6253\u5f00\u2026" : L"\u6b63\u5728\u5173\u95ed\u2026", ARRAYSIZE(st->bt_sub));
+    cc_start_thread(cc_bt_toggle_thread, job);
+    cc_render_all(st);
+}
+
+static void cc_open_settings_menu(CcState *st)
+{
+    HWND menu = FindWindowW(L"AquaShell.MenuBar", NULL);
+    if (!st->selftest_mode && menu) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(menu, &pid);
+        AllowSetForegroundWindow(pid);
+        RECT wr = {0};
+        GetWindowRect(st->hwnd, &wr);
+        PostMessageW(menu, AS_MSG_SHELL_SETTINGS_MENU, (WPARAM)(INT_PTR)wr.left, (LPARAM)(INT_PTR)wr.top);
+    }
+    if (!st->selftest_mode) DestroyWindow(st->hwnd);
+}
+
 static void cc_handle_click(CcState *st, int hit)
 {
     if (st->page == CC_PAGE_WIFI) {
@@ -998,16 +1091,18 @@ static void cc_handle_click(CcState *st, int hit)
         cc_toggle_wifi_radio(st);
         break;
     case CC_HIT_BT:
-        if (!as_ctrl_set_bluetooth_state(st->bt_state != AS_RADIO_ON)) {
-            lstrcpynW(st->bt_sub, L"\x65E0\x6CD5\x76F4\x63A5\x5207\x6362\xFF0C\x5DF2\x6253\x5F00\x8BBE\x7F6E",
-                ARRAYSIZE(st->bt_sub));
-            cc_render_all(st);
-            as_ctrl_open_settings_uri(L"ms-settings:bluetooth");
-        }
+        cc_toggle_bluetooth(st);
         break;
-    case CC_HIT_FOCUS:
-        as_ctrl_open_settings_uri(L"ms-settings:notifications");
-        DestroyWindow(st->hwnd);
+    case CC_HIT_FOCUS: {
+        BOOL turn_on = st->focus_state != AS_RADIO_ON;
+        st->focus_failed = !st->selftest_mode && !as_ctrl_set_focus_state(turn_on);
+        if (st->focus_failed) st->focus_state = as_ctrl_get_focus_state();
+        else st->focus_state = turn_on ? AS_RADIO_ON : AS_RADIO_OFF;
+        cc_render_all(st);
+        break;
+    }
+    case CC_HIT_SETTINGS:
+        cc_open_settings_menu(st);
         break;
     case CC_HIT_DARK:
         st->dark = !st->dark;
@@ -1022,18 +1117,6 @@ static void cc_handle_click(CcState *st, int hit)
             cc_notify_menubar_audio();
         }
         cc_render_all(st);
-        break;
-    case CC_HIT_LINK_DISP:
-        as_ctrl_open_settings_uri(L"ms-settings:display");
-        DestroyWindow(st->hwnd);
-        break;
-    case CC_HIT_LINK_SND:
-        as_ctrl_open_settings_uri(L"ms-settings:sound");
-        DestroyWindow(st->hwnd);
-        break;
-    case CC_HIT_LINK_PWR:
-        as_ctrl_open_settings_uri(L"ms-settings:powersleep");
-        DestroyWindow(st->hwnd);
         break;
     default:
         break;
@@ -1054,18 +1137,25 @@ static LRESULT CALLBACK cc_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
     }
     case WM_CC_PROBE_DONE:
         if (st) {
-            st->brightness = (int)wparam;
+            st->brightness = (int)LOWORD(wparam) - 1;
+            st->focus_state = (AsRadioState)HIWORD(wparam);
             st->wifi_state = (AsRadioState)LOWORD(lparam);
             st->bt_state = (AsRadioState)HIWORD(lparam);
             lstrcpynW(st->wifi_sub,
                 st->wifi_state == AS_RADIO_ON ? L"\x5DF2\x5F00\x542F" :
                 st->wifi_state == AS_RADIO_OFF ? L"\x5DF2\x5173\x95ED" : L"\x6253\x5F00\x8BBE\x7F6E",
                 ARRAYSIZE(st->wifi_sub));
-            lstrcpynW(st->bt_sub,
-                st->bt_state == AS_RADIO_ON ? L"\x5DF2\x5F00\x542F" :
-                st->bt_state == AS_RADIO_OFF ? L"\x5DF2\x5173\x95ED" : L"\x6253\x5F00\x8BBE\x7F6E",
-                ARRAYSIZE(st->bt_sub));
+            if (!st->bt_busy) cc_set_radio_sub(st->bt_sub, ARRAYSIZE(st->bt_sub), st->bt_state);
             if (st->wifi_state == AS_RADIO_ON) cc_start_scan(st, FALSE);
+            cc_render_all(st);
+        }
+        return 0;
+    case WM_CC_BT_DONE:
+        if (st) {
+            st->bt_busy = FALSE;
+            st->bt_state = (AsRadioState)lparam;
+            if (wparam) cc_set_radio_sub(st->bt_sub, ARRAYSIZE(st->bt_sub), st->bt_state);
+            else lstrcpynW(st->bt_sub, L"\u5207\u6362\u5931\u8d25", ARRAYSIZE(st->bt_sub));
             cc_render_all(st);
         }
         return 0;
@@ -1316,9 +1406,7 @@ static BOOL cc_create_window(CcState *st, HINSTANCE instance)
     st->v_vol_mute = as_visual_create(st->win);
     st->v_vol_slider = as_visual_create(st->win);
     st->v_sep = as_visual_create(st->win);
-    st->v_link_disp = as_visual_create(st->win);
-    st->v_link_snd = as_visual_create(st->win);
-    st->v_link_pwr = as_visual_create(st->win);
+    st->v_settings = as_visual_create(st->win);
     st->v_tile_wifi_more = as_visual_create(st->win);
 
     st->v_w_back = as_visual_create(st->win);
@@ -1336,7 +1424,7 @@ static BOOL cc_create_window(CcState *st, HINSTANCE instance)
     st->v_w_sep = as_visual_create(st->win);
     st->v_w_settings = as_visual_create(st->win);
 
-    if (!st->v_bg || !st->v_link_pwr || !st->v_w_settings) {
+    if (!st->v_bg || !st->v_settings || !st->v_w_settings) {
         as_window_destroy(st->win);
         st->win = NULL;
         DestroyWindow(st->hwnd);
@@ -1422,6 +1510,7 @@ BOOL as_panel_control_center_selftest(HINSTANCE instance, UINT dpi, BOOL dark)
     AsRenderStats before = as_render_get_stats();
     CcState st;
     memset(&st, 0, sizeof(st));
+    as_config_init_defaults(&st.cfg);
     st.dpi = dpi ? dpi : USER_DEFAULT_SCREEN_DPI;
     st.dark = dark;
     st.anchor_phys = (POINT){ 600, 40 };
@@ -1474,6 +1563,23 @@ BOOL as_panel_control_center_selftest(HINSTANCE instance, UINT dpi, BOOL dark)
         cc_handle_click(&st, CC_HIT_W_ROW + 0);
         cc_handle_click(&st, CC_HIT_W_BACK);
         ok = ok && st.page == CC_PAGE_MAIN;
+
+        /* Quick toggles act in place */
+        st.focus_state = AS_RADIO_OFF;
+        cc_handle_click(&st, CC_HIT_FOCUS);
+        ok = ok && st.focus_state == AS_RADIO_ON && IsWindow(st.hwnd);
+        cc_handle_click(&st, CC_HIT_BT);
+        ok = ok && st.bt_state == AS_RADIO_ON;
+
+        /* User order: volume on top, Wi-Fi below it, brightness and the rest hidden */
+        int full_h = st.win_h;
+        st.brightness = 72;
+        st.cfg.menu_bar.cc_module_count = 2;
+        lstrcpynA(st.cfg.menu_bar.cc_modules[0], "volume", sizeof(st.cfg.menu_bar.cc_modules[0]));
+        lstrcpynA(st.cfg.menu_bar.cc_modules[1], "wifi", sizeof(st.cfg.menu_bar.cc_modules[1]));
+        cc_render_all(&st);
+        ok = ok && st.rc_vol_slider.top > 0 && st.rc_vol_slider.top < cc_px(&st, 60);
+        ok = ok && st.rc_bright_slider.bottom == 0 && st.win_h < full_h;
     }
     cc_destroy_state(&st);
     g_cc = NULL;

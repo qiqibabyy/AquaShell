@@ -18,6 +18,61 @@ static void fmt_height(double value, wchar_t *out, size_t cap)
     swprintf(out, cap, L"%.0f", value);
 }
 
+enum { k_list_tray = 2, k_list_bar_items = 3, k_list_cc_modules = 4 };
+
+typedef struct {
+    const char *id;
+    wchar_t glyph;
+    const wchar_t *title;
+    const wchar_t *sub;
+} ArrangeItem;
+
+/* Drag-to-order list with visibility switches over a stored id list; TRUE when the list changed. */
+static BOOL arrange_list(SpState *st, int key, char (*items)[24], int *count, int cap,
+    const char *const *catalog, int catalog_count, const ArrangeItem *info, int info_count)
+{
+    const char *ids[16];
+    BOOL visible[16];
+    if (catalog_count > (int)ARRAYSIZE(ids)) catalog_count = (int)ARRAYSIZE(ids);
+    int n = as_settings_item_layout(items, *count, catalog, catalog_count, ids, visible);
+    int shown = 0;
+    for (int i = 0; i < n; i++) shown += visible[i] ? 1 : 0;
+
+    SpList list;
+    ui_list_begin(st, &list, key, n, n, NULL);
+    list.hide_footer = TRUE;
+    for (int i = 0; i < n; i++) {
+        const ArrangeItem *it = NULL;
+        for (int k = 0; k < info_count && !it; k++) {
+            if (strcmp(info[k].id, ids[i]) == 0) it = &info[k];
+        }
+        SpListRowSpec row = {0};
+        row.glyph = it ? it->glyph : 0xE712;
+        row.title = it ? it->title : L"";
+        row.sub = it ? it->sub : NULL;
+        row.locked = TRUE;
+        row.visibility_switch = TRUE;
+        row.visible = visible[i];
+        row.switch_enabled = TRUE;
+        ui_list_row_ex(st, &list, i, &row);
+    }
+    ui_list_end(st, &list, NULL, FALSE);
+
+    BOOL changed = FALSE;
+    if (list.move_from >= 0 && list.move_to >= 0) {
+        /* Dropping a hidden row among the shown ones shows it there */
+        if (!visible[list.move_from] && list.move_to < shown) visible[list.move_from] = TRUE;
+        as_settings_item_move(ids, visible, n, list.move_from, list.move_to);
+        changed = TRUE;
+    }
+    if (list.switched >= 0 && list.switched < n) {
+        visible[list.switched] = !visible[list.switched];
+        changed = TRUE;
+    }
+    if (changed) as_settings_item_apply(items, count, cap, ids, visible, n);
+    return changed;
+}
+
 void page_menubar(SpState *st)
 {
     AsConfig *c = &st->cfg;
@@ -54,19 +109,44 @@ void page_menubar(SpState *st)
     }
     ui_group_end(st);
 
-    ui_caption(st, L"\x72B6\x6001\x9879");
-    ui_group_begin(st);
-    static const char *const k_ids[5] = { "focus", "volume", "network", "battery", "clock" };
-    static const wchar_t *const k_names[5] = {
-        L"\x4E13\x6CE8 / \x52FF\x6270", L"\x97F3\x91CF", L"\x7F51\x7EDC",
-        L"\x7535\x6C60\xFF08\x4EC5\x5728\x6709\x7535\x6C60\x65F6\x663E\x793A\xFF09", L"\x65F6\x949F"
+    static const ArrangeItem k_bar_items[] = {
+        { "input", 0xE765, L"\u8f93\u5165\u6cd5", L"\u663e\u793a\u5f53\u524d\u8f93\u5165\u6cd5\uff0c\u70b9\u6309\u5207\u6362" },
+        { "focus", 0xE708, L"\u52ff\u6270\u6a21\u5f0f", L"\u70b9\u6309\u76f4\u63a5\u5f00\u5173" },
+        { "bluetooth", 0xE702, L"\u84dd\u7259", L"\u70b9\u6309\u76f4\u63a5\u5f00\u5173" },
+        { "volume", 0xE767, L"\u97f3\u91cf", L"\u70b9\u6309\u6253\u5f00\u63a7\u5236\u4e2d\u5fc3" },
+        { "network", 0xE701, L"\u7f51\u7edc", L"\u70b9\u6309\u6253\u5f00\u63a7\u5236\u4e2d\u5fc3" },
+        { "battery", 0xE83F, L"\u7535\u6c60", L"\u70b9\u6309\u67e5\u770b\u7535\u91cf\u548c\u7535\u6e90\u6a21\u5f0f\uff1b\u4ec5\u5728\u6709\u7535\u6c60\u65f6\u663e\u793a" },
+        { "control", 0xE9E9, L"\u63a7\u5236\u4e2d\u5fc3", L"\u70b9\u6309\u6253\u5f00\u63a7\u5236\u4e2d\u5fc3" },
+        { "settings", 0xE713, L"\u8bbe\u7f6e", L"AquaShell \u4e0e Windows \u8bbe\u7f6e\u7684\u7edf\u4e00\u5165\u53e3" },
+        { "clock", 0xE823, L"\u65f6\u949f", L"\u70b9\u6309\u6253\u5f00\u65e5\u5386" },
     };
-    for (int i = 0; i < 5; i++) {
-        BOOL on = as_settings_menubar_has_item(&c->menu_bar, k_ids[i]);
-        if (ui_toggle(st, k_names[i], NULL, &on)) {
-            as_settings_toggle_menubar_item(&c->menu_bar, k_ids[i], on);
-            sp_commit(st);
-        }
+    static const ArrangeItem k_cc_items[] = {
+        { "wifi", 0xE701, L"Wi-Fi", L"\u6309\u94ae" },
+        { "bluetooth", 0xE702, L"\u84dd\u7259", L"\u6309\u94ae" },
+        { "focus", 0xE708, L"\u52ff\u6270\u6a21\u5f0f", L"\u6309\u94ae" },
+        { "dark", 0xE793, L"\u6df1\u8272\u6a21\u5f0f", L"\u6309\u94ae" },
+        { "brightness", 0xE706, L"\u663e\u793a\u5668\u4eae\u5ea6", L"\u6ed1\u5757\uff1b\u4ec5\u5728\u652f\u6301\u8c03\u4eae\u5ea6\u7684\u5c4f\u5e55\u4e0a\u663e\u793a" },
+        { "volume", 0xE767, L"\u58f0\u97f3", L"\u6ed1\u5757" },
+    };
+    int n_bar = 0, n_cc = 0;
+    const char *const *bar_catalog = as_settings_menubar_catalog(&n_bar);
+    const char *const *cc_catalog = as_settings_cc_catalog(&n_cc);
+
+    ui_caption(st, L"\u72b6\u6001\u9879");
+    ui_group_begin(st);
+    ui_info(st, L"\u5217\u8868\u987a\u5e8f\u5bf9\u5e94\u83dc\u5355\u680f\u4ece\u5de6\u5230\u53f3\u3002\u62d6\u52a8\u8c03\u6574\u4f4d\u7f6e\uff0c\u5f00\u5173\u63a7\u5236\u662f\u5426\u663e\u793a\u3002", st->pal.sub);
+    if (arrange_list(st, k_list_bar_items, c->menu_bar.items, &c->menu_bar.item_count, AS_MAX_MENUBAR_ITEMS,
+            bar_catalog, n_bar, k_bar_items, ARRAYSIZE(k_bar_items))) {
+        sp_commit(st);
+    }
+    ui_group_end(st);
+
+    ui_caption(st, L"\u63a7\u5236\u4e2d\u5fc3");
+    ui_group_begin(st);
+    ui_info(st, L"\u5217\u8868\u987a\u5e8f\u5bf9\u5e94\u63a7\u5236\u4e2d\u5fc3\u4ece\u4e0a\u5230\u4e0b\uff0c\u76f8\u90bb\u7684\u6309\u94ae\u4e24\u4e2a\u4e00\u884c\u3002", st->pal.sub);
+    if (arrange_list(st, k_list_cc_modules, c->menu_bar.cc_modules, &c->menu_bar.cc_module_count, AS_MAX_CC_MODULES,
+            cc_catalog, n_cc, k_cc_items, ARRAYSIZE(k_cc_items))) {
+        sp_commit(st);
     }
     ui_group_end(st);
 
@@ -91,7 +171,7 @@ void page_menubar(SpState *st)
     } else {
         SpList list;
         int count = c->menu_bar.tray_layout_count;
-        ui_list_begin(st, &list, 2, count, count, NULL);
+        ui_list_begin(st, &list, k_list_tray, count, count, NULL);
         list.hide_footer = TRUE;
         for (int i = 0; i < count; i++) {
             const AsTrayLayoutItem *it = &c->menu_bar.tray_layout[i];

@@ -30,6 +30,7 @@ const c = @cImport({
     @cInclude("panels/sp_anim.h");
     @cInclude("status/menu_status.h");
     @cInclude("status/wifi_networks.h");
+    @cInclude("status/input_method.h");
     @cInclude("ui/dock_drop.h");
     @cInclude("ui/dock_metrics.h");
     @cInclude("ui/surface_style.h");
@@ -1550,6 +1551,92 @@ test "milestone 8 settings page routing covers all six pages and aliases" {
     }
 }
 
+test "menu bar and control center layouts reorder, hide and keep hidden items placeable" {
+    var cfg: c.AsConfig = undefined;
+    c.as_config_init_defaults(&cfg);
+    var n_catalog: c_int = 0;
+    const catalog = c.as_settings_menubar_catalog(&n_catalog);
+    var ids: [16][*c]const u8 = undefined;
+    var visible: [16]c.BOOL = undefined;
+
+    const n = c.as_settings_item_layout(&cfg.menu_bar.items, cfg.menu_bar.item_count, catalog, n_catalog, &ids, &visible);
+    try testing.expectEqual(n_catalog, n);
+    try testing.expectEqualStrings("input", std.mem.sliceTo(ids[0], 0));
+    try testing.expectEqualStrings("clock", std.mem.sliceTo(ids[6], 0));
+    try testing.expect(visible[6] != 0 and visible[7] == 0);
+
+    // Clock to the far left, then show the hidden Bluetooth item right after it.
+    c.as_settings_item_move(&ids, &visible, n, 6, 0);
+    try testing.expectEqualStrings("bluetooth", std.mem.sliceTo(ids[7], 0));
+    visible[7] = 1;
+    c.as_settings_item_move(&ids, &visible, n, 7, 1);
+    c.as_settings_item_apply(&cfg.menu_bar.items, &cfg.menu_bar.item_count, c.AS_MAX_MENUBAR_ITEMS, &ids, &visible, n);
+    try testing.expectEqual(@as(c_int, 8), cfg.menu_bar.item_count);
+    try testing.expectEqualStrings("clock", std.mem.sliceTo(&cfg.menu_bar.items[0], 0));
+    try testing.expectEqualStrings("bluetooth", std.mem.sliceTo(&cfg.menu_bar.items[1], 0));
+    try testing.expectEqualStrings("input", std.mem.sliceTo(&cfg.menu_bar.items[2], 0));
+
+    var n_cc: c_int = 0;
+    const cc = c.as_settings_cc_catalog(&n_cc);
+    const m = c.as_settings_item_layout(&cfg.menu_bar.cc_modules, cfg.menu_bar.cc_module_count, cc, n_cc, &ids, &visible);
+    visible[3] = 0;
+    c.as_settings_item_move(&ids, &visible, m, 5, 0);
+    c.as_settings_item_apply(&cfg.menu_bar.cc_modules, &cfg.menu_bar.cc_module_count, c.AS_MAX_CC_MODULES, &ids, &visible, m);
+    try testing.expectEqual(@as(c_int, 5), cfg.menu_bar.cc_module_count);
+    try testing.expectEqualStrings("volume", std.mem.sliceTo(&cfg.menu_bar.cc_modules[0], 0));
+    try testing.expectEqualStrings("focus", std.mem.sliceTo(&cfg.menu_bar.cc_modules[3], 0));
+    try testing.expectEqualStrings("brightness", std.mem.sliceTo(&cfg.menu_bar.cc_modules[4], 0));
+}
+
+test "old menu bar configs gain input and settings items once and control center order round-trips" {
+    const alloc = testing.allocator;
+    const cfg = try alloc.create(c.AsConfig);
+    defer alloc.destroy(cfg);
+    const reparsed = try alloc.create(c.AsConfig);
+    defer alloc.destroy(reparsed);
+
+    const old =
+        \\{ "schemaVersion": 1, "menuBar": { "items": ["focus", "volume", "network", "battery", "clock"] } }
+    ;
+    try testing.expect(c.as_config_parse_json(old.ptr, old.len, cfg) != 0);
+    try testing.expectEqual(@as(c_int, 7), cfg.menu_bar.item_count);
+    try testing.expectEqualStrings("input", std.mem.sliceTo(&cfg.menu_bar.items[0], 0));
+    try testing.expectEqualStrings("settings", std.mem.sliceTo(&cfg.menu_bar.items[5], 0));
+    try testing.expectEqualStrings("clock", std.mem.sliceTo(&cfg.menu_bar.items[6], 0));
+
+    _ = c.as_settings_toggle_menubar_item(&cfg.menu_bar, "input", 0);
+    cfg.menu_bar.cc_module_count = 2;
+    @memcpy(cfg.menu_bar.cc_modules[0][0..7], "volume\x00");
+    @memcpy(cfg.menu_bar.cc_modules[1][0..5], "wifi\x00");
+
+    const needed = c.as_config_serialize_json(cfg, null, 0);
+    const out = try alloc.alloc(u8, needed + 16);
+    defer alloc.free(out);
+    const written = c.as_config_serialize_json(cfg, out.ptr, out.len);
+    try testing.expect(c.as_config_parse_json(out.ptr, written, reparsed) != 0);
+    try testing.expectEqual(@as(c_int, 6), reparsed.menu_bar.item_count);
+    try testing.expect(c.as_settings_menubar_has_item(&reparsed.menu_bar, "input") == 0);
+    try testing.expectEqual(@as(c_int, 2), reparsed.menu_bar.cc_module_count);
+    try testing.expectEqualStrings("volume", std.mem.sliceTo(&reparsed.menu_bar.cc_modules[0], 0));
+    try testing.expectEqualStrings("wifi", std.mem.sliceTo(&reparsed.menu_bar.cc_modules[1], 0));
+}
+
+test "input method label follows language and IME conversion mode" {
+    var buf: [8]u16 = undefined;
+    c.as_input_label(0x0804, 1, 1, &buf, buf.len);
+    try testing.expectEqualSlices(u16, L("中"), std.mem.sliceTo(&buf, 0));
+    c.as_input_label(0x0804, 1, 0, &buf, buf.len);
+    try testing.expectEqualSlices(u16, L("英"), std.mem.sliceTo(&buf, 0));
+    c.as_input_label(0x0804, 0, 0, &buf, buf.len);
+    try testing.expectEqualSlices(u16, L("中"), std.mem.sliceTo(&buf, 0));
+    c.as_input_label(0x0409, 0, 0, &buf, buf.len);
+    try testing.expectEqualSlices(u16, L("EN"), std.mem.sliceTo(&buf, 0));
+    c.as_input_label(0x0411, 1, 1, &buf, buf.len);
+    try testing.expectEqualSlices(u16, L("あ"), std.mem.sliceTo(&buf, 0));
+    c.as_input_label(0x0407, 0, 0, &buf, buf.len);
+    try testing.expectEqualSlices(u16, L("DE"), std.mem.sliceTo(&buf, 0));
+}
+
 test "milestone 8 about page carries the verbatim Apple non-affiliation notice" {
     const notice = c.as_settings_about_notice_text();
     const expected = L("AquaShell 是一个独立的开源项目，用于在 Windows 上提供接近 macOS 的桌面交互。它与 Apple Inc. 没有任何从属或合作关系。macOS、Mac 和 Apple 是 Apple Inc. 的商标。本应用不包含 Apple 的专有字体、图标或系统组件。");
@@ -1564,11 +1651,12 @@ test "milestone 8 settings helpers: menubar items keep canonical order, pins reo
     try testing.expect(c.as_settings_menubar_has_item(&cfg.menu_bar, "battery") != 0);
     try testing.expect(c.as_settings_toggle_menubar_item(&cfg.menu_bar, "battery", 0) != 0);
     try testing.expect(c.as_settings_menubar_has_item(&cfg.menu_bar, "battery") == 0);
-    try testing.expectEqual(@as(c_int, 4), cfg.menu_bar.item_count);
+    try testing.expectEqual(@as(c_int, 6), cfg.menu_bar.item_count);
+    try testing.expectEqualStrings("network", std.mem.sliceTo(&cfg.menu_bar.items[3], 0));
     _ = c.as_settings_toggle_menubar_item(&cfg.menu_bar, "battery", 1);
-    try testing.expectEqual(@as(c_int, 5), cfg.menu_bar.item_count);
-    try testing.expectEqualStrings("battery", std.mem.sliceTo(&cfg.menu_bar.items[3], 0));
-    try testing.expectEqualStrings("clock", std.mem.sliceTo(&cfg.menu_bar.items[4], 0));
+    try testing.expectEqual(@as(c_int, 7), cfg.menu_bar.item_count);
+    try testing.expectEqualStrings("battery", std.mem.sliceTo(&cfg.menu_bar.items[5], 0));
+    try testing.expectEqualStrings("clock", std.mem.sliceTo(&cfg.menu_bar.items[6], 0));
 
     const first_id = std.mem.sliceTo(&cfg.dock.pinned[0].id, 0);
     var saved: [64]u16 = undefined;

@@ -14,6 +14,9 @@ typedef enum {
     AS_BAR_BATTERY,
     AS_BAR_CONTROL,
     AS_BAR_CLOCK,
+    AS_BAR_INPUT,
+    AS_BAR_BLUETOOTH,
+    AS_BAR_SETTINGS,
     AS_BAR_COUNT
 } AsMenuBarSlot;
 
@@ -37,6 +40,13 @@ const wchar_t *as_menubar_active_app(void);
 void as_menubar_set_hovered(int slot_id);
 BOOL as_menubar_refresh_clock_and_battery(void);
 BOOL as_menubar_refresh_status(BOOL include_network);
+/* Quick-toggle state shown by the bar (AsRadioState values); each returns TRUE when the item must redraw. */
+BOOL as_menubar_set_focus_state(int radio_state);
+BOOL as_menubar_set_bluetooth_state(int radio_state);
+BOOL as_menubar_set_input_label(const wchar_t *label);
+BOOL as_menubar_shows(AsMenuBarSlot slot);
+/* Client rect of a laid-out slot; FALSE when the slot is not on the bar. */
+BOOL as_menubar_slot_rect(AsMenuBarSlot slot, RECT *out_rc);
 void as_menubar_commit_updates(void);
 int as_menubar_hit(POINT client_pt, RECT *out_slot_rect);
 typedef struct {
