@@ -41,6 +41,9 @@ int  as_pins_zone_insert_index(const AsConfig *cfg, BOOL files_zone, int zone_in
 BOOL as_pin_build_url_candidate(const wchar_t *url, const wchar_t *title, AsPinCandidate *out);
 BOOL as_pin_candidate_can_open_with(const AsPinCandidate *c);
 
+/* Snapshot only shortcut files. Other targets and existing snapshots are left as-is. */
+BOOL as_pin_prepare_shortcut(AsPinnedApp *pin, BOOL *copied);
+
 /* Shell-backed resolution; call on an STA thread */
 BOOL as_pin_resolve_parsing_name(const wchar_t *parsing_name, AsPinCandidate *out);
 BOOL as_pin_resolve_url(const wchar_t *url, const wchar_t *title, AsPinCandidate *out);

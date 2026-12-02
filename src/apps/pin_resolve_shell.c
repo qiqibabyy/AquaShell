@@ -2,6 +2,7 @@
 #include "app_catalog.h"
 #include "shortcut_reader.h"
 #include "window_scan.h"
+#include "../core/paths.h"
 #include <objbase.h>
 #include <shlobj.h>
 #include <shlwapi.h>
@@ -133,6 +134,45 @@ static void fill_file_pin(AsPinCandidate *out, const wchar_t *path, const wchar_
     lstrcpynW(out->pin.name, name, ARRAYSIZE(out->pin.name));
     lstrcpynW(out->pin.icon_cache_key, path, ARRAYSIZE(out->pin.icon_cache_key));
     out->pin.show_in_launchpad = TRUE;
+}
+
+BOOL as_pin_prepare_shortcut(AsPinnedApp *pin, BOOL *copied)
+{
+    if (copied) *copied = FALSE;
+    const wchar_t *ext = PathFindExtensionW(pin->target);
+    wchar_t url[AS_PATH_CAP];
+    if (!((_wcsicmp(pin->kind, L"lnk") == 0 && _wcsicmp(ext, L".lnk") == 0) ||
+          (_wcsicmp(pin->kind, L"url") == 0 && !as_pin_normalize_url(pin->target, url, ARRAYSIZE(url)) &&
+           (_wcsicmp(ext, L".url") == 0 || _wcsicmp(ext, L".website") == 0)) ||
+          (_wcsicmp(pin->kind, L"appref-ms") == 0 && _wcsicmp(ext, L".appref-ms") == 0))) {
+        return TRUE;
+    }
+
+    wchar_t source[AS_PATH_CAP], dir[AS_PATH_CAP], dest[AS_PATH_CAP];
+    DWORD len = ExpandEnvironmentStringsW(pin->target, source, ARRAYSIZE(source));
+    if (!len || len > ARRAYSIZE(source) || !as_paths_pin_shortcuts_dir(dir, ARRAYSIZE(dir), FALSE)) return FALSE;
+
+    size_t dir_len = wcslen(dir);
+    if (_wcsnicmp(source, dir, dir_len) == 0 && source[dir_len] == L'\\' &&
+        !wcspbrk(source + dir_len + 1, L"\\/")) return TRUE;
+
+    DWORD attrs = GetFileAttributesW(source);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return FALSE;
+    if (!as_paths_pin_shortcuts_dir(dir, ARRAYSIZE(dir), TRUE)) return FALSE;
+
+    GUID guid;
+    wchar_t name[40];
+    if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(&guid, name, ARRAYSIZE(name))) return FALSE;
+    int n = swprintf(dest, ARRAYSIZE(dest), L"%ls\\%ls%ls", dir, name, ext);
+    if (n <= 0 || n >= (int)ARRAYSIZE(dest) || !CopyFileW(source, dest, TRUE)) return FALSE;
+
+    if (!pin->icon_cache_key[0] || _wcsicmp(pin->icon_cache_key, pin->target) == 0 ||
+        _wcsicmp(pin->icon_cache_key, source) == 0) {
+        lstrcpynW(pin->icon_cache_key, dest, ARRAYSIZE(pin->icon_cache_key));
+    }
+    lstrcpynW(pin->target, dest, ARRAYSIZE(pin->target));
+    if (copied) *copied = TRUE;
+    return TRUE;
 }
 
 static BOOL resolve_shortcut(const wchar_t *lnk, AsPinCandidate *out)

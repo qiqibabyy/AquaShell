@@ -35,6 +35,9 @@ const c = @cImport({
     @cInclude("ui/tray_drag.h");
     @cInclude("objbase.h");
     @cInclude("oleidl.h");
+    @cInclude("shobjidl.h");
+    @cInclude("shlguid.h");
+    @cInclude("shellapi.h");
 });
 
 fn L(comptime s: []const u8) [:0]const u16 {
@@ -644,6 +647,114 @@ test "Dock drop collects Shell items, file paths and web addresses without touch
 
     // Dropping never moves or deletes the user's files
     for (names) |name| try dir.access(name, .{});
+}
+
+test "pinned URL and program shortcuts survive deletion of their sources" {
+    const alloc = testing.allocator;
+    const temp = try std.process.getEnvVarOwned(alloc, "TEMP");
+    defer alloc.free(temp);
+    const root = try std.fmt.allocPrint(alloc, "{s}\\aquashell-pin-copy-{d}", .{ temp, std.time.milliTimestamp() });
+    defer alloc.free(root);
+    try std.fs.cwd().makePath(root);
+    defer std.fs.cwd().deleteTree(root) catch {};
+    const root_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, root);
+    defer alloc.free(root_w);
+    var old_data_dir: [c.AS_PATH_CAP]u16 = undefined;
+    const old_len = c.GetEnvironmentVariableW(L("AQUASHELL_DATA_DIR"), &old_data_dir, old_data_dir.len);
+    try testing.expect(old_len < old_data_dir.len);
+    try testing.expect(c.SetEnvironmentVariableW(L("AQUASHELL_DATA_DIR"), root_w) != 0);
+    defer _ = c.SetEnvironmentVariableW(L("AQUASHELL_DATA_DIR"), if (old_len > 0) &old_data_dir else null);
+
+    const hr = c.CoInitializeEx(null, c.COINIT_APARTMENTTHREADED);
+    defer if (hr >= 0) c.CoUninitialize();
+    const source = try std.fmt.allocPrint(alloc, "{s}\\Example.url", .{root});
+    defer alloc.free(source);
+    const wide_source = try std.unicode.utf8ToUtf16LeAllocZ(alloc, source);
+    defer alloc.free(wide_source);
+    const contents = "[InternetShortcut]\r\nURL=https://www.example.com/\r\n";
+    try std.fs.cwd().writeFile(.{ .sub_path = source, .data = contents });
+
+    var candidate: c.AsPinCandidate = undefined;
+    try testing.expect(c.as_pin_resolve_parsing_name(wide_source, &candidate) != 0);
+    const cfg = try alloc.create(c.AsConfig);
+    defer alloc.destroy(cfg);
+    c.as_config_init_defaults(cfg);
+    cfg.dock.pinned_count = 0;
+    try testing.expect(c.as_pins_insert(cfg, &candidate.pin, -1) != 0);
+    try std.fs.cwd().deleteFile(source);
+    const pin = &cfg.dock.pinned[0];
+    try testing.expect(c.as_apps_target_exists(pin) != 0);
+    try testing.expectEqualSlices(u16, std.mem.sliceTo(&candidate.pin.id, 0), std.mem.sliceTo(&pin.id, 0));
+    const own_path = try std.unicode.utf16LeToUtf8Alloc(alloc, std.mem.sliceTo(&pin.target, 0));
+    defer alloc.free(own_path);
+    const copied = try std.fs.cwd().readFileAlloc(alloc, own_path, 1024);
+    defer alloc.free(copied);
+    try testing.expectEqualStrings(contents, copied);
+
+    const shortcut_path = try std.fmt.allocPrint(alloc, "{s}\\Program.lnk", .{root});
+    defer alloc.free(shortcut_path);
+    const shortcut_path_wide = try std.unicode.utf8ToUtf16LeAllocZ(alloc, shortcut_path);
+    defer alloc.free(shortcut_path_wide);
+    var exe: [c.AS_PATH_CAP]u16 = undefined;
+    const sys_len = c.GetSystemDirectoryW(&exe, exe.len);
+    const exe_leaf = L("\\cmd.exe");
+    try testing.expect(sys_len > 0 and sys_len + exe_leaf.len < exe.len);
+    @memcpy(exe[sys_len..][0..exe_leaf.len], exe_leaf);
+    exe[sys_len + exe_leaf.len] = 0;
+
+    const arguments = L("/d /c echo shortcut>dock-launch.txt");
+    {
+        var link: [*c]c.IShellLinkW = null;
+        try testing.expect(c.CoCreateInstance(&c.CLSID_ShellLink, null, c.CLSCTX_INPROC_SERVER, &c.IID_IShellLinkW, @ptrCast(&link)) >= 0);
+        const vtable = link.*.lpVtbl.*;
+        defer _ = vtable.Release.?(link);
+        try testing.expect(vtable.SetPath.?(link, &exe) >= 0);
+        try testing.expect(vtable.SetArguments.?(link, arguments) >= 0);
+        try testing.expect(vtable.SetWorkingDirectory.?(link, root_w) >= 0);
+        try testing.expect(vtable.SetShowCmd.?(link, c.SW_HIDE) >= 0);
+        var file: [*c]c.IPersistFile = null;
+        try testing.expect(vtable.QueryInterface.?(link, &c.IID_IPersistFile, @ptrCast(&file)) >= 0);
+        defer _ = file.*.lpVtbl.*.Release.?(file);
+        try testing.expect(file.*.lpVtbl.*.Save.?(file, shortcut_path_wide, c.TRUE) >= 0);
+    }
+
+    try testing.expect(c.as_pin_resolve_parsing_name(shortcut_path_wide, &candidate) != 0);
+    try testing.expect(c.as_pins_insert(cfg, &candidate.pin, -1) != 0);
+    try std.fs.cwd().deleteFile(shortcut_path);
+    const app_pin = &cfg.dock.pinned[1];
+    try testing.expect(c.as_apps_target_exists(app_pin) != 0);
+    var link_info: c.AsShortcutInfo = undefined;
+    try testing.expect(c.as_shortcut_read_lnk(&app_pin.target, &link_info) != 0);
+    try testing.expectEqual(@as(c_int, 0), c.lstrcmpiW(&exe, &link_info.target));
+    try testing.expectEqualSlices(u16, arguments, std.mem.sliceTo(&link_info.args, 0));
+    try testing.expectEqual(@as(c_int, 0), c.lstrcmpiW(root_w, &link_info.working_dir));
+
+    var launch = std.mem.zeroes(c.SHELLEXECUTEINFOW);
+    launch.cbSize = @sizeOf(c.SHELLEXECUTEINFOW);
+    launch.fMask = c.SEE_MASK_NOCLOSEPROCESS | c.SEE_MASK_NOASYNC | c.SEE_MASK_FLAG_NO_UI;
+    launch.lpVerb = L("open");
+    launch.lpFile = &app_pin.target;
+    launch.nShow = c.SW_HIDE;
+    try testing.expect(c.ShellExecuteExW(&launch) != 0 and launch.hProcess != null);
+    defer _ = c.CloseHandle(launch.hProcess);
+    try testing.expectEqual(@as(c.DWORD, c.WAIT_OBJECT_0), c.WaitForSingleObject(launch.hProcess, 5000));
+    var test_dir = try std.fs.cwd().openDir(root, .{});
+    defer test_dir.close();
+    const launched = try test_dir.readFileAlloc(alloc, "dock-launch.txt", 64);
+    defer alloc.free(launched);
+    try testing.expectEqualStrings("shortcut\r\n", launched);
+}
+
+test "Dock groups Chrome's window under the plain executable pin and prefers the exact profile pin" {
+    const chrome = L("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe");
+    const profile = L("Chrome.Profile.123");
+    const fallback = c.as_apps_pin_window_match_rank(chrome, L("Chrome"), 0, chrome, profile);
+    const exact = c.as_apps_pin_window_match_rank(chrome, profile, 1, chrome, profile);
+    try testing.expect(fallback > 0 and exact > fallback);
+    try testing.expectEqual(@as(c_int, 0), c.as_apps_pin_window_match_rank(chrome, L("Chrome.Profile.456"), 1, chrome, profile));
+    try testing.expectEqual(@as(c_int, 0), c.as_apps_pin_window_match_rank(chrome, L("Chrome"), 0, L("C:\\Other\\chrome.exe"), profile));
+    try testing.expectEqual(@as(c_int, 0), c.as_apps_pin_window_match_rank(chrome, L("Chrome"), 0, chrome, L("IndependentWebApp")));
+    try testing.expectEqual(@as(c_int, 0), c.as_apps_pin_window_match_rank(chrome, L("Package!One"), 0, chrome, L("Package!Other")));
 }
 
 test "Dock pin identities match a legacy AUMID but keep separate profiles" {

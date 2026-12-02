@@ -111,6 +111,15 @@ BOOL as_paths_icon_cache_dir(wchar_t *buf, size_t cap, BOOL ensure_dir)
     return ensure_dir ? ensure_directory_tree(buf) : TRUE;
 }
 
+BOOL as_paths_pin_shortcuts_dir(wchar_t *buf, size_t cap, BOOL ensure_dir)
+{
+    wchar_t roaming[AS_PATH_CAP];
+    if (!as_paths_roaming_dir(roaming, ARRAYSIZE(roaming), FALSE)) return FALSE;
+    int written = swprintf(buf, cap, L"%ls\\pin-shortcuts", roaming);
+    if (written <= 0 || (size_t)written >= cap) return FALSE;
+    return ensure_dir ? ensure_directory_tree(buf) : TRUE;
+}
+
 BOOL as_paths_app_catalog_cache(wchar_t *buf, size_t cap, BOOL ensure_dir)
 {
     wchar_t local[AS_PATH_CAP];

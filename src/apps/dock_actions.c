@@ -1,4 +1,5 @@
 #include "dock_actions.h"
+#include "pin_resolve.h"
 #include "../core/log.h"
 #include "../shell/virtual_desktop.h"
 #include <objbase.h>
@@ -430,10 +431,15 @@ BOOL as_pins_insert(AsConfig *cfg, const AsPinnedApp *pin, int insert_index)
         pos = cfg->dock.pinned_count;
     }
 
+    AsPinnedApp prepared = *pin;
+    if (!as_pin_prepare_shortcut(&prepared, NULL)) {
+        as_log_warn("Could not save a copy of the pinned shortcut");
+        return FALSE;
+    }
     for (int i = cfg->dock.pinned_count; i > pos; i--) {
         cfg->dock.pinned[i] = cfg->dock.pinned[i - 1];
     }
-    cfg->dock.pinned[pos] = *pin;
+    cfg->dock.pinned[pos] = prepared;
     cfg->dock.pinned_count++;
     return TRUE;
 }

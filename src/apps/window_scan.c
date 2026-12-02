@@ -92,6 +92,7 @@ typedef struct {
     wchar_t pin_aumid[160];
     wchar_t resolved_exe[AS_PATH_CAP];
     wchar_t resolved_aumid[160];
+    BOOL shortcut_has_args;
 } PinMatchCacheEntry;
 
 static TrackedWindow g_windows[AS_MAX_TRACKED_WINDOWS];
@@ -269,6 +270,14 @@ static BOOL CALLBACK find_core_window_cb(HWND child, LPARAM lparam)
     return TRUE;
 }
 
+static void expand_short_exe_path(wchar_t *exe, size_t cap)
+{
+    if (exe[0] == 0 || exe[1] != L':' || !wcschr(exe, L'~')) return;
+    wchar_t expanded[AS_PATH_CAP];
+    DWORD n = GetLongPathNameW(exe, expanded, ARRAYSIZE(expanded));
+    if (n > 0 && n < ARRAYSIZE(expanded)) lstrcpynW(exe, expanded, (int)cap);
+}
+
 static const ProcCacheEntry *lookup_or_add_proc_info(DWORD pid)
 {
     ensure_proc_aumid_fn();
@@ -292,6 +301,7 @@ static const ProcCacheEntry *lookup_or_add_proc_info(DWORD pid)
     if (hproc) {
         DWORD sz = ARRAYSIZE(entry->exe_path);
         if (QueryFullProcessImageNameW(hproc, 0, entry->exe_path, &sz)) {
+            expand_short_exe_path(entry->exe_path, ARRAYSIZE(entry->exe_path));
             const wchar_t *base = wcsrchr(entry->exe_path, L'\\');
             base = base ? base + 1 : entry->exe_path;
             if (_wcsicmp(base, L"explorer.exe") == 0) {
@@ -481,10 +491,13 @@ static BOOL is_aumid_pin(const AsPinnedApp *pin)
 }
 
 static void resolve_pin_match(const AsPinnedApp *pin, wchar_t *out_exe, size_t exe_cap,
-    wchar_t *out_aumid, size_t aumid_cap)
+    wchar_t *out_aumid, size_t aumid_cap, BOOL *requires_aumid)
 {
     out_exe[0] = 0;
     out_aumid[0] = 0;
+    BOOL explicit_launch = is_aumid_pin(pin) || pin->args[0];
+    if (requires_aumid) *requires_aumid = explicit_launch;
+    BOOL shortcut_has_args = FALSE;
 
     for (int i = 0; i < g_pin_match_cache_count; i++) {
         const PinMatchCacheEntry *ce = &g_pin_match_cache[i];
@@ -493,6 +506,7 @@ static void resolve_pin_match(const AsPinnedApp *pin, wchar_t *out_exe, size_t e
             wcscmp(ce->pin_aumid, pin->app_user_model_id) == 0) {
             lstrcpynW(out_exe, ce->resolved_exe, (int)exe_cap);
             lstrcpynW(out_aumid, ce->resolved_aumid, (int)aumid_cap);
+            if (requires_aumid && ce->shortcut_has_args) *requires_aumid = TRUE;
             return;
         }
     }
@@ -534,6 +548,7 @@ static void resolve_pin_match(const AsPinnedApp *pin, wchar_t *out_exe, size_t e
     } else if (_wcsicmp(pin->kind, L"lnk") == 0) {
         AsShortcutInfo sc;
         if (as_shortcut_read_lnk(target, &sc)) {
+            shortcut_has_args = sc.args[0] != 0;
             if (sc.target[0]) lstrcpynW(out_exe, sc.target, (int)exe_cap);
             if (!out_aumid[0] && sc.aumid[0]) lstrcpynW(out_aumid, sc.aumid, (int)aumid_cap);
         }
@@ -553,6 +568,9 @@ static void resolve_pin_match(const AsPinnedApp *pin, wchar_t *out_exe, size_t e
         }
     }
 
+    expand_short_exe_path(out_exe, exe_cap);
+    if (requires_aumid && shortcut_has_args) *requires_aumid = TRUE;
+
     if (!is_aumid_pin(pin) || as_catalog_count() > 0) {
         if (g_pin_match_cache_count >= (int)ARRAYSIZE(g_pin_match_cache)) {
             g_pin_match_cache_count = 0;
@@ -564,6 +582,7 @@ static void resolve_pin_match(const AsPinnedApp *pin, wchar_t *out_exe, size_t e
         lstrcpynW(slot->pin_aumid, pin->app_user_model_id, ARRAYSIZE(slot->pin_aumid));
         lstrcpynW(slot->resolved_exe, out_exe, ARRAYSIZE(slot->resolved_exe));
         lstrcpynW(slot->resolved_aumid, out_aumid, ARRAYSIZE(slot->resolved_aumid));
+        slot->shortcut_has_args = shortcut_has_args;
     }
 }
 
@@ -571,13 +590,13 @@ int as_apps_find_existing_pin(const AsConfig *cfg, const AsPinnedApp *pin)
 {
     if (!cfg || !pin || !pin->id[0]) return -1;
     wchar_t exe[AS_PATH_CAP], aumid[160];
-    resolve_pin_match(pin, exe, ARRAYSIZE(exe), aumid, ARRAYSIZE(aumid));
+    resolve_pin_match(pin, exe, ARRAYSIZE(exe), aumid, ARRAYSIZE(aumid), NULL);
     for (int i = 0; i < cfg->dock.pinned_count; i++) {
         const AsPinnedApp *current = &cfg->dock.pinned[i];
         if (!_wcsicmp(current->id, pin->id)) return i;
         if (wcscmp(current->args, pin->args)) continue;
         wchar_t other_exe[AS_PATH_CAP], other_aumid[160];
-        resolve_pin_match(current, other_exe, ARRAYSIZE(other_exe), other_aumid, ARRAYSIZE(other_aumid));
+        resolve_pin_match(current, other_exe, ARRAYSIZE(other_exe), other_aumid, ARRAYSIZE(other_aumid), NULL);
         if (aumid[0] && other_aumid[0]) {
             if (!_wcsicmp(aumid, other_aumid)) return i;
         } else if (!_wcsicmp(current->target, pin->target) ||
@@ -588,15 +607,40 @@ int as_apps_find_existing_pin(const AsConfig *cfg, const AsPinnedApp *pin)
     return -1;
 }
 
-static BOOL pin_matches_window(const wchar_t *pin_exe, const wchar_t *pin_aumid, const TrackedWindow *w)
+int as_apps_pin_window_match_rank(const wchar_t *pin_exe, const wchar_t *pin_aumid,
+    BOOL requires_aumid, const wchar_t *window_exe, const wchar_t *window_aumid)
 {
-    if (pin_aumid[0] && w->aumid[0]) {
-        return _wcsicmp(pin_aumid, w->aumid) == 0;
+    if (pin_aumid[0] && window_aumid[0]) {
+        if (_wcsicmp(pin_aumid, window_aumid) == 0) return 2;
+        if (requires_aumid || wcschr(pin_aumid, L'!') || wcschr(window_aumid, L'!')) return 0;
+        /* A plain desktop launcher may have an installation-wide ID, such as
+         * Chrome, while its windows append a profile suffix to that ID. */
+        size_t prefix_len = wcslen(pin_aumid);
+        if (_wcsnicmp(pin_aumid, window_aumid, prefix_len) != 0 ||
+            window_aumid[prefix_len] != L'.') return 0;
     }
-    if (pin_exe[0] && w->exe_path[0]) {
-        return _wcsicmp(pin_exe, w->exe_path) == 0;
+    return pin_exe[0] && window_exe[0] && _wcsicmp(pin_exe, window_exe) == 0 ? 1 : 0;
+}
+
+static void assign_pin_windows(const AsConfig *cfg, int *owners)
+{
+    int ranks[AS_MAX_TRACKED_WINDOWS] = {0};
+    for (int w = 0; w < g_window_count; w++) owners[w] = -1;
+    for (int p = 0; p < cfg->dock.pinned_count; p++) {
+        const AsPinnedApp *pin = &cfg->dock.pinned[p];
+        if (as_pin_is_files_zone(pin) || _wcsicmp(pin->kind, L"internal") == 0) continue;
+        wchar_t exe[AS_PATH_CAP], aumid[160];
+        BOOL requires_aumid;
+        resolve_pin_match(pin, exe, ARRAYSIZE(exe), aumid, ARRAYSIZE(aumid), &requires_aumid);
+        for (int w = 0; w < g_window_count; w++) {
+            const TrackedWindow *window = &g_windows[w];
+            int rank = as_apps_pin_window_match_rank(exe, aumid, requires_aumid, window->exe_path, window->aumid);
+            if (rank > ranks[w]) {
+                ranks[w] = rank;
+                owners[w] = p;
+            }
+        }
     }
-    return FALSE;
 }
 
 typedef struct {
@@ -694,7 +738,7 @@ BOOL as_apps_target_exists(const AsPinnedApp *pin)
     if (_wcsicmp(pin->kind, L"lnk") == 0) {
         /* A shortcut whose target was deleted stays pinned but is shown as unavailable */
         wchar_t exe[AS_PATH_CAP], aumid[160];
-        resolve_pin_match(pin, exe, ARRAYSIZE(exe), aumid, ARRAYSIZE(aumid));
+        resolve_pin_match(pin, exe, ARRAYSIZE(exe), aumid, ARRAYSIZE(aumid), NULL);
         if (!aumid[0] && exe[0] && path_is_rooted_w(exe) && !(exe[0] == L'\\' && exe[1] == L'\\')) {
             return GetFileAttributesW(exe) != INVALID_FILE_ATTRIBUTES;
         }
@@ -876,7 +920,8 @@ AsDockChange as_apps_refresh_badges(const AsDockItem **out_items, int *out_count
     return changed ? AS_DOCK_INDICATORS_CHANGED : AS_DOCK_UNCHANGED;
 }
 
-static void fill_pinned_item(const AsPinnedApp *pin, int slot, BOOL *claimed, wchar_t *key_out)
+static void fill_pinned_item(const AsPinnedApp *pin, int slot, BOOL *claimed,
+    const int *owners, int pin_index, wchar_t *key_out)
 {
     DockItemBacking *bk = &g_backing[slot];
     AsDockItem *it = &g_items[slot];
@@ -925,9 +970,9 @@ static void fill_pinned_item(const AsPinnedApp *pin, int slot, BOOL *claimed, wc
     it->is_broken = !as_apps_target_exists(pin);
     wchar_t m_exe[AS_PATH_CAP] = {0}, m_aumid[160] = {0};
     if (!it->is_file_zone) {
-        resolve_pin_match(pin, m_exe, ARRAYSIZE(m_exe), m_aumid, ARRAYSIZE(m_aumid));
+        resolve_pin_match(pin, m_exe, ARRAYSIZE(m_exe), m_aumid, ARRAYSIZE(m_aumid), NULL);
         for (int w = 0; w < g_window_count; w++) {
-            if (!claimed[w] && pin_matches_window(m_exe, m_aumid, &g_windows[w])) {
+            if (!claimed[w] && owners[w] == pin_index) {
                 claimed[w] = TRUE;
                 if (it->window_count < AS_MAX_ITEM_WINDOWS) {
                     it->window_other_desktop[it->window_count] = g_windows[w].other_desktop;
@@ -984,6 +1029,8 @@ AsDockChange as_apps_refresh_dock_items(const AsDockItem **out_items, int *out_c
 
     const AsConfig *cfg = as_config_store_get();
     BOOL claimed[AS_MAX_TRACKED_WINDOWS] = {0};
+    int owners[AS_MAX_TRACKED_WINDOWS];
+    assign_pin_windows(cfg, owners);
 
     wchar_t new_keys[AS_MAX_DOCK_ITEMS][AS_PATH_CAP];
     int next_count = 0;
@@ -991,7 +1038,7 @@ AsDockChange as_apps_refresh_dock_items(const AsDockItem **out_items, int *out_c
     /* 1. Pinned apps (left zone) from config.json */
     for (int p = 0; p < cfg->dock.pinned_count && next_count < AS_MAX_DOCK_ITEMS - 1; p++) {
         if (as_pin_is_files_zone(&cfg->dock.pinned[p])) continue;
-        fill_pinned_item(&cfg->dock.pinned[p], next_count, claimed, new_keys[next_count]);
+        fill_pinned_item(&cfg->dock.pinned[p], next_count, claimed, owners, p, new_keys[next_count]);
         next_count++;
     }
 
@@ -1168,7 +1215,7 @@ AsDockChange as_apps_refresh_dock_items(const AsDockItem **out_items, int *out_c
     int reserve_trash_slot = cfg->dock.show_recycle_bin ? 1 : 0;
     for (int p = 0; p < cfg->dock.pinned_count && next_count < AS_MAX_DOCK_ITEMS - reserve_trash_slot; p++) {
         if (!as_pin_is_files_zone(&cfg->dock.pinned[p])) continue;
-        fill_pinned_item(&cfg->dock.pinned[p], next_count, claimed, new_keys[next_count]);
+        fill_pinned_item(&cfg->dock.pinned[p], next_count, claimed, owners, p, new_keys[next_count]);
         g_items[next_count].separator_before = !any_files && next_count > 0;
         any_files = TRUE;
         next_count++;

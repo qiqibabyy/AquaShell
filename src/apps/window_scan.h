@@ -66,6 +66,9 @@ int as_apps_find_existing_pin(const AsConfig *cfg, const AsPinnedApp *pin);
 BOOL as_apps_build_pin_from_dock_item(const AsDockItem *item, AsPinnedApp *out_pin);
 BOOL as_apps_find_reveal_path(const AsDockItem *item, wchar_t *out_path, size_t cap);
 void as_apps_invalidate_pin_cache(void);
+/* Exact AUMIDs outrank executable fallback for a classic desktop program. */
+int as_apps_pin_window_match_rank(const wchar_t *pin_exe, const wchar_t *pin_aumid,
+    BOOL requires_aumid, const wchar_t *window_exe, const wchar_t *window_aumid);
 
 /* Event-driven window tracker lifecycle (SetWinEventHook + 80 ms debounce) */
 BOOL as_apps_tracker_init(HWND notify_hwnd, UINT msg_windows_dirty, UINT msg_foreground_dirty);

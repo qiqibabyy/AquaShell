@@ -2296,9 +2296,23 @@ static LRESULT handle_appearance_preview(HWND sender, const COPYDATASTRUCT *copy
     return 1;
 }
 
+static BOOL snapshot_existing_shortcuts(void)
+{
+    if (g_self_test_mode) return FALSE;
+    AsConfig *cfg = as_config_store_begin_edit();
+    BOOL changed = FALSE;
+    for (int i = 0; i < cfg->dock.pinned_count; i++) {
+        BOOL copied;
+        if (as_pin_prepare_shortcut(&cfg->dock.pinned[i], &copied) && copied) changed = TRUE;
+    }
+    if (changed) as_config_store_commit_edit(TRUE);
+    return changed;
+}
+
 static void apply_reloaded_config(void)
 {
     clear_appearance_preview();
+    BOOL shortcuts_changed = snapshot_existing_shortcuts();
     const AsConfig *cfg = as_config_store_get();
     as_autostart_sync(cfg->general.start_on_boot, g_self_test_mode);
     as_apps_invalidate_pin_cache();
@@ -2342,7 +2356,7 @@ static void apply_reloaded_config(void)
 
     if (!is_all_bars_fullscreen()) {
         AsDockChange change = as_apps_refresh_dock_items(&g_items, &g_item_count);
-        if (change == AS_DOCK_LAYOUT_CHANGED) {
+        if (shortcuts_changed || change == AS_DOCK_LAYOUT_CHANGED) {
             as_dock_view_set_items(g_items, g_item_count);
         } else if (change == AS_DOCK_INDICATORS_CHANGED) {
             as_dock_view_refresh_indicators(g_items, g_item_count);
@@ -4276,6 +4290,7 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
         }
     }
 
+    snapshot_existing_shortcuts();
     g_menu = create_shell_bar(instance, k_menu_class, L"AquaShell Menu Bar");
     g_dock = create_shell_bar(instance, k_dock_class, L"AquaShell Dock");
     as_apps_refresh_dock_items(&g_items, &g_item_count);

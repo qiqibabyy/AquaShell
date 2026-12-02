@@ -34,7 +34,7 @@ void as_launcher_reveal_in_explorer(const wchar_t *path);
 void as_recycle_bin_open(void);
 BOOL as_recycle_bin_empty_async(HWND notify_hwnd, UINT msg_done);
 
-/* Pure unit-testable Dock pin config mutations (PRD A1, A8, A-AC2, A-AC6) */
+/* Dock pin config mutations. Insert snapshots shortcut files before publishing the pin. */
 BOOL as_pins_reorder(AsConfig *cfg, const wchar_t *const *ordered_ids, int id_count);
 BOOL as_pins_remove_by_id(AsConfig *cfg, const wchar_t *pin_id);
 BOOL as_pins_insert(AsConfig *cfg, const AsPinnedApp *pin, int insert_index);
