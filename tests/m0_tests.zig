@@ -1089,6 +1089,101 @@ test "milestone 7 calculator evaluates arithmetic, powers, postfix, functions, f
     try testing.expect(c.as_calc_try_evaluate(L("notepad"), &v) == 0);
 }
 
+test "Launchpad moves desktop shortcuts both ways, persists the move and preserves name conflicts" {
+    const alloc = testing.allocator;
+    const hr = c.CoInitializeEx(null, c.COINIT_APARTMENTTHREADED);
+    defer if (hr >= 0) c.CoUninitialize();
+
+    const temp = try std.process.getEnvVarOwned(alloc, "TEMP");
+    defer alloc.free(temp);
+    const root = try std.fmt.allocPrint(alloc, "{s}\\aquashell-lp-transfer-{d}", .{ temp, std.time.milliTimestamp() });
+    defer alloc.free(root);
+    try std.fs.cwd().makePath(root);
+    defer std.fs.cwd().deleteTree(root) catch {};
+    var sandbox = try std.fs.cwd().openDir(root, .{});
+    defer sandbox.close();
+    try sandbox.makeDir("Desktop");
+    try sandbox.makeDir("Desktop\\Folder");
+    try sandbox.makeDir("blocked.json");
+
+    const locations = [_][]const u8{ "Desktop", "Desktop\\Website.url", "launchpad.json", "Desktop\\Folder\\Website.url", "blocked.json" };
+    var wide: [locations.len][:0]u16 = undefined;
+    var wide_count: usize = 0;
+    defer for (wide[0..wide_count]) |w| alloc.free(w);
+    for (locations, 0..) |sub, i| {
+        const path = try std.fmt.allocPrint(alloc, "{s}\\{s}", .{ root, sub });
+        defer alloc.free(path);
+        wide[i] = try std.unicode.utf8ToUtf16LeAllocZ(alloc, path);
+        wide_count += 1;
+    }
+    const desktop, const source, const store, const nested, const bad_store = wide;
+    const original = "[InternetShortcut]\r\nURL=https://example.com/original\r\n";
+    const other = "[InternetShortcut]\r\nURL=https://example.com/other\r\n";
+    try sandbox.writeFile(.{ .sub_path = locations[1], .data = original });
+    try sandbox.writeFile(.{ .sub_path = locations[3], .data = other });
+
+    var items: ?[*]c.AsLaunchpadItem = null;
+    defer if (items) |list| std.c.free(list);
+    var count: c_int = 0;
+    try testing.expect(c.as_launchpad_store_import_desktop_shortcut(bad_store, desktop, source, @ptrCast(&items), &count) == 0);
+    try sandbox.access(locations[1], .{});
+    try testing.expect(c.as_launchpad_store_import_desktop_shortcut(store, desktop, nested, @ptrCast(&items), &count) == 0);
+    try sandbox.access(locations[3], .{});
+    try testing.expect(c.as_launchpad_store_import_desktop_shortcut(store, desktop, source, @ptrCast(&items), &count) != 0);
+    try testing.expectError(error.FileNotFound, sandbox.access(locations[1], .{}));
+    try testing.expectEqual(@as(c_int, 1), count);
+    const private = try std.unicode.utf16LeToUtf8Alloc(alloc, std.mem.sliceTo(&items.?[0].desktop_shortcut, 0));
+    defer alloc.free(private);
+    const saved = try std.fs.cwd().readFileAlloc(alloc, private, 1024);
+    defer alloc.free(saved);
+    try testing.expectEqualStrings(original, saved);
+
+    std.c.free(items.?);
+    items = null;
+    try testing.expect(c.as_launchpad_store_load(store, @ptrCast(&items), &count) != 0);
+    try testing.expectEqual(@as(c_int, 1), count);
+    try testing.expectEqualSlices(u16, std.mem.sliceTo(&items.?[0].target, 0), std.mem.sliceTo(&items.?[0].desktop_shortcut, 0));
+    try sandbox.writeFile(.{ .sub_path = locations[1], .data = other });
+    try testing.expect(c.as_launchpad_store_export_to_desktop(store, desktop, items, &count, 0) != 0);
+    try testing.expectEqual(@as(c_int, 0), count);
+    try testing.expectError(error.FileNotFound, std.fs.cwd().access(private, .{}));
+    const existing = try sandbox.readFileAlloc(alloc, locations[1], 1024);
+    defer alloc.free(existing);
+    try testing.expectEqualStrings(other, existing);
+    const returned = try sandbox.readFileAlloc(alloc, "Desktop\\Website (2).url", 1024);
+    defer alloc.free(returned);
+    try testing.expectEqualStrings(original, returned);
+
+    var legacy = std.mem.zeroes(c.AsLaunchpadItem);
+    setWide(&legacy.name, "Legacy cmd");
+    setWide(&legacy.args, "/d /c echo hello");
+    const sys_len = c.GetSystemDirectoryW(&legacy.target, legacy.target.len);
+    const cmd = L("\\cmd.exe");
+    try testing.expect(sys_len > 0 and sys_len + cmd.len < legacy.target.len);
+    @memcpy(legacy.target[sys_len..][0..cmd.len], cmd);
+    try testing.expect(c.as_launchpad_store_add_unique(@ptrCast(&items), &count, &legacy) != 0);
+    try testing.expect(c.as_launchpad_store_export_to_desktop(store, desktop, items, &count, 0) != 0);
+    const exported = try std.fmt.allocPrint(alloc, "{s}\\Desktop\\Legacy cmd.lnk", .{root});
+    defer alloc.free(exported);
+    const exported_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, exported);
+    defer alloc.free(exported_w);
+    var info: c.AsShortcutInfo = undefined;
+    try testing.expect(c.as_shortcut_read_lnk(exported_w, &info) != 0);
+    try testing.expectEqual(@as(c_int, 0), c.lstrcmpiW(&legacy.target, &info.target));
+    try testing.expectEqualSlices(u16, L("/d /c echo hello"), std.mem.sliceTo(&info.args, 0));
+
+    try testing.expect(c.as_launchpad_store_import_desktop_shortcut(store, desktop, exported_w, @ptrCast(&items), &count) != 0);
+    try testing.expectError(error.FileNotFound, sandbox.access("Desktop\\Legacy cmd.lnk", .{}));
+    try testing.expect(c.as_shortcut_read_lnk(&items.?[0].desktop_shortcut, &info) != 0);
+    try testing.expectEqualSlices(u16, L("/d /c echo hello"), std.mem.sliceTo(&info.args, 0));
+    try testing.expect(c.as_launchpad_store_export_to_desktop(store, desktop, items, &count, 0) != 0);
+    try sandbox.access("Desktop\\Legacy cmd.lnk", .{});
+    var reopened: ?[*]c.AsLaunchpadItem = null;
+    defer if (reopened) |list| std.c.free(list);
+    try testing.expect(c.as_launchpad_store_load(store, @ptrCast(&reopened), &count) != 0);
+    try testing.expectEqual(@as(c_int, 0), count);
+}
+
 test "milestone 7 file index excludes build dirs, walks temp tree, roundtrips binary cache, and queries by name + pinyin" {
     const pinyin_bin = @embedFile("pinyin_bin");
     try testing.expect(c.as_pinyin_init_from_memory(pinyin_bin.ptr, pinyin_bin.len) != 0);

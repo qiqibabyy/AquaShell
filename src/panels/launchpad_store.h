@@ -13,9 +13,10 @@ typedef struct {
     wchar_t args[256];
     wchar_t working_dir[AS_PATH_CAP];
     wchar_t icon_source[AS_PATH_CAP];
+    wchar_t desktop_shortcut[AS_PATH_CAP]; /* Owned copy of a shortcut moved from the desktop. */
 } AsLaunchpadItem;
 
-/* Default persistence file: %LOCALAPPDATA%\AquaShell\launchpad.json */
+/* Default persistence file: %APPDATA%\AquaShell\launchpad.json */
 BOOL as_launchpad_store_default_path(wchar_t *out_path, size_t cap);
 
 /* Loads items from JSON. Missing file yields count=0 and returns TRUE. Caller frees *out_items. */
@@ -35,5 +36,12 @@ BOOL as_launchpad_store_remove_at(AsLaunchpadItem *items, int *count, int index)
 
 /* Moves item from from_idx to to_idx in-place. */
 BOOL as_launchpad_store_move(AsLaunchpadItem *items, int count, int from_idx, int to_idx);
+
+/* Desktop moves use the personal Desktop path. Mutate the list only after a safe transfer. */
+BOOL as_launchpad_is_desktop_shortcut(const wchar_t *desktop, const wchar_t *file);
+BOOL as_launchpad_store_import_desktop_shortcut(const wchar_t *store, const wchar_t *desktop,
+    const wchar_t *source, AsLaunchpadItem **items, int *count);
+BOOL as_launchpad_store_export_to_desktop(const wchar_t *store, const wchar_t *desktop,
+    AsLaunchpadItem *items, int *count, int index);
 
 #endif

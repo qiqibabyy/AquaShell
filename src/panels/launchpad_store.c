@@ -12,7 +12,8 @@ BOOL as_launchpad_store_default_path(wchar_t *out_path, size_t cap)
     if (!out_path || cap < 32) return FALSE;
     wchar_t dir[AS_PATH_CAP] = {0};
     if (!as_paths_roaming_dir(dir, ARRAYSIZE(dir), TRUE)) return FALSE;
-    return swprintf(out_path, cap, L"%ls\\launchpad.json", dir) > 0;
+    int written = swprintf(out_path, cap, L"%ls\\launchpad.json", dir);
+    return written > 0 && (size_t)written < cap;
 }
 
 static BOOL lp_ensure_parent_dir(const wchar_t *file_path)
@@ -108,7 +109,7 @@ static size_t lp_serialize_items(const AsLaunchpadItem *items, int count, char *
     LpJsonWriter w = { out_buf, out_cap, 0 };
     if (out_buf && out_cap > 0) out_buf[0] = 0;
 
-    ljw_cstr(&w, "{\r\n  \"version\": 1,\r\n  \"items\": [");
+    ljw_cstr(&w, "{\r\n  \"version\": 2,\r\n  \"items\": [");
     for (int i = 0; i < count; i++) {
         const AsLaunchpadItem *it = &items[i];
         ljw_cstr(&w, i == 0 ? "\r\n    {\r\n" : ",\r\n    {\r\n");
@@ -116,7 +117,11 @@ static size_t lp_serialize_items(const AsLaunchpadItem *items, int count, char *
         ljw_cstr(&w, "      \"target\": "); ljw_escaped_wide(&w, it->target); ljw_cstr(&w, ",\r\n");
         ljw_cstr(&w, "      \"args\": "); ljw_escaped_wide(&w, it->args); ljw_cstr(&w, ",\r\n");
         ljw_cstr(&w, "      \"workingDir\": "); ljw_escaped_wide(&w, it->working_dir); ljw_cstr(&w, ",\r\n");
-        ljw_cstr(&w, "      \"iconSource\": "); ljw_escaped_wide(&w, it->icon_source); ljw_cstr(&w, "\r\n");
+        ljw_cstr(&w, "      \"iconSource\": "); ljw_escaped_wide(&w, it->icon_source);
+        if (it->desktop_shortcut[0]) {
+            ljw_cstr(&w, ",\r\n      \"desktopShortcut\": "); ljw_escaped_wide(&w, it->desktop_shortcut);
+        }
+        ljw_cstr(&w, "\r\n");
         ljw_cstr(&w, "    }");
     }
     ljw_cstr(&w, count > 0 ? "\r\n  ]\r\n}\r\n" : "]\r\n}\r\n");
@@ -375,6 +380,8 @@ static BOOL ljr_parse_item(LpJsonReader *r, AsLaunchpadItem *out)
             if (!ljr_parse_wide(r, out->working_dir, ARRAYSIZE(out->working_dir))) return FALSE;
         } else if (_stricmp(key, "iconSource") == 0) {
             if (!ljr_parse_wide(r, out->icon_source, ARRAYSIZE(out->icon_source))) return FALSE;
+        } else if (_stricmp(key, "desktopShortcut") == 0) {
+            if (!ljr_parse_wide(r, out->desktop_shortcut, ARRAYSIZE(out->desktop_shortcut))) return FALSE;
         } else {
             if (!ljr_skip_value(r, 1)) return FALSE;
         }

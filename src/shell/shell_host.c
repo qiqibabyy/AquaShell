@@ -958,7 +958,14 @@ static BOOL build_launchpad_pin(const AsLaunchpadItem *item, AsPinnedApp *pin)
         !wmemchr(item->name, 0, ARRAYSIZE(item->name)) ||
         !wmemchr(item->args, 0, ARRAYSIZE(item->args)) ||
         !wmemchr(item->working_dir, 0, ARRAYSIZE(item->working_dir)) ||
-        !wmemchr(item->icon_source, 0, ARRAYSIZE(item->icon_source))) return FALSE;
+        !wmemchr(item->icon_source, 0, ARRAYSIZE(item->icon_source)) ||
+        !wmemchr(item->desktop_shortcut, 0, ARRAYSIZE(item->desktop_shortcut))) return FALSE;
+
+    if (item->desktop_shortcut[0]) {
+        if (!as_apps_build_pin_from_file(item->desktop_shortcut, pin)) return FALSE;
+        if (item->name[0]) lstrcpynW(pin->name, item->name, ARRAYSIZE(pin->name));
+        return TRUE;
+    }
 
     const wchar_t prefix[] = L"shell:AppsFolder\\";
     const AsAppEntry *entry = NULL;

@@ -43,7 +43,8 @@ enum {
     LP_CMD_REMOVE = 4,
     LP_CMD_ADD = 5,
     LP_CMD_DOCK_ADD,
-    LP_CMD_DOCK_REMOVE
+    LP_CMD_DOCK_REMOVE,
+    LP_CMD_TO_DESKTOP
 };
 
 static const KNOWNFOLDERID k_lp_folder_desktop = {
@@ -93,6 +94,7 @@ typedef struct {
 
     AsConfig cfg;
     wchar_t store_path[AS_PATH_CAP];
+    wchar_t desktop_dir[AS_PATH_CAP];
     BOOL selftest_mode;
     BOOL modal_open;
     BOOL dirty_commit;
@@ -150,7 +152,8 @@ typedef struct {
     /* Swipe tracking */
     BOOL pointer_down;
     int pointer_down_hit;
-    BOOL dragging_to_dock;
+    BOOL dragging_app;
+    BOOL dock_drag_preview;
     POINT pointer_down_pt;
     BOOL swiped;
 
@@ -375,7 +378,8 @@ static void lp_persist_items(const LpState *st)
     as_launchpad_store_save(st->store_path, st->items, st->app_count);
 }
 
-static BOOL lp_add_paths_and_refresh(LpState *st, const wchar_t *const *paths, int path_count)
+static BOOL lp_add_paths_and_refresh(LpState *st, const wchar_t *const *paths, int path_count,
+    BOOL desktop_drop)
 {
     if (!st || !paths || path_count <= 0) return FALSE;
 
@@ -387,8 +391,19 @@ static BOOL lp_add_paths_and_refresh(LpState *st, const wchar_t *const *paths, i
     }
     int n = st->app_count;
     int added = 0;
+    BOOL moved = FALSE;
+    BOOL move_failed = FALSE;
 
     for (int i = 0; i < path_count; i++) {
+        if (desktop_drop && as_launchpad_is_desktop_shortcut(st->desktop_dir, paths[i])) {
+            if (as_launchpad_store_import_desktop_shortcut(st->store_path, st->desktop_dir, paths[i], &copy, &n)) {
+                added++;
+                moved = TRUE;
+            } else {
+                move_failed = TRUE;
+            }
+            continue;
+        }
         AsLaunchpadItem resolved;
         if (as_launchpad_store_resolve_path(paths[i], &resolved)) {
             if (as_launchpad_store_add_unique(&copy, &n, &resolved)) {
@@ -397,13 +412,13 @@ static BOOL lp_add_paths_and_refresh(LpState *st, const wchar_t *const *paths, i
         }
     }
 
-    if (added == 0) {
+    if (move_failed) MessageBeep(MB_ICONWARNING);
+    if (added == 0 || (!moved && !st->selftest_mode && !as_launchpad_store_save(st->store_path, copy, n))) {
         free(copy);
         return FALSE;
     }
-
+    if (moved) as_launchpad_store_save(st->store_path, copy, n);
     lp_install_items(st, copy, n);
-    lp_persist_items(st);
 
     if (!lp_is_searching(st)) {
         st->page = st->page_count - 1;
@@ -413,6 +428,25 @@ static BOOL lp_add_paths_and_refresh(LpState *st, const wchar_t *const *paths, i
     }
     lp_rebuild_visible_tiles(st);
     return TRUE;
+}
+
+static void lp_move_item_to_desktop(LpState *st, int index)
+{
+    if (!st || index < 0 || index >= st->app_count) return;
+
+    int n = st->app_count;
+    AsLaunchpadItem *copy = (AsLaunchpadItem *)malloc((size_t)n * sizeof(*copy));
+    if (!copy) return;
+    memcpy(copy, st->items, (size_t)n * sizeof(*copy));
+    if (!as_launchpad_store_export_to_desktop(st->store_path, st->desktop_dir, copy, &n, index)) {
+        free(copy);
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+
+    lp_install_items(st, copy, n);
+    if (lp_is_searching(st)) lp_apply_search(st);
+    else lp_rebuild_visible_tiles(st);
 }
 
 static void lp_remove_item_at(LpState *st, int app_index)
@@ -1035,13 +1069,6 @@ static void lp_open_add_dialog(LpState *st)
 
     SetWindowPos(st->hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
-    wchar_t init_dir[AS_PATH_CAP] = {0};
-    PWSTR desktop = NULL;
-    if (SUCCEEDED(SHGetKnownFolderPath(&k_lp_folder_desktop, KF_FLAG_DEFAULT, NULL, &desktop)) && desktop) {
-        lstrcpynW(init_dir, desktop, ARRAYSIZE(init_dir));
-        CoTaskMemFree(desktop);
-    }
-
     const size_t buf_chars = 32768;
     wchar_t *file_buf = (wchar_t *)calloc(buf_chars, sizeof(wchar_t));
     if (file_buf) {
@@ -1054,7 +1081,7 @@ static void lp_open_add_dialog(LpState *st)
             L"\x6240\x6709\x6587\x4EF6 (*.*)\0*.*\0\0";
         ofn.lpstrFile = file_buf;
         ofn.nMaxFile = (DWORD)buf_chars;
-        ofn.lpstrInitialDir = init_dir[0] ? init_dir : NULL;
+        ofn.lpstrInitialDir = st->desktop_dir[0] ? st->desktop_dir : NULL;
         ofn.lpstrTitle = L"\x9009\x62E9\x8981\x6DFB\x52A0\x5230\x542F\x52A8\x53F0\x7684\x5E94\x7528\xFF08\x53EF\x591A\x9009\xFF09";
         ofn.Flags = OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST |
                     OFN_PATHMUSTEXIST | OFN_NODEREFERENCELINKS | OFN_NOCHANGEDIR;
@@ -1065,7 +1092,7 @@ static void lp_open_add_dialog(LpState *st)
             const wchar_t *next = p + first_len + 1;
             if (*next == 0) {
                 const wchar_t *single[1] = { p };
-                lp_add_paths_and_refresh(st, single, 1);
+                lp_add_paths_and_refresh(st, single, 1, FALSE);
             } else {
                 wchar_t **joined = NULL;
                 int count = 0;
@@ -1087,7 +1114,7 @@ static void lp_open_add_dialog(LpState *st)
                     next += wcslen(next) + 1;
                 }
                 if (count > 0) {
-                    lp_add_paths_and_refresh(st, (const wchar_t *const *)joined, count);
+                    lp_add_paths_and_refresh(st, (const wchar_t *const *)joined, count, FALSE);
                 }
                 for (int i = 0; i < count; i++) free(joined[i]);
                 free(joined);
@@ -1135,6 +1162,32 @@ static int lp_pressed_app(const LpState *st)
     return st->slots[i].app_index;
 }
 
+static BOOL lp_point_on_desktop(POINT pt)
+{
+    HWND shell = GetShellWindow();
+    HWND root = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+    if (!shell || !root) return FALSE;
+    if (root == shell) return TRUE;
+
+    wchar_t cls[32];
+    if (!GetClassNameW(root, cls, ARRAYSIZE(cls)) || wcscmp(cls, L"WorkerW") != 0) return FALSE;
+    DWORD shell_pid = 0, hit_pid = 0;
+    GetWindowThreadProcessId(shell, &shell_pid);
+    GetWindowThreadProcessId(root, &hit_pid);
+    return shell_pid != 0 && shell_pid == hit_pid;
+}
+
+static void lp_cancel_app_drag(LpState *st)
+{
+    st->pointer_down = FALSE;
+    st->dragging_app = FALSE;
+    if (st->dock_drag_preview) {
+        st->dock_drag_preview = FALSE;
+        lp_send_dock_request(st, AS_LP_DOCK_CANCEL, -1, (POINT){0});
+    }
+    if (GetCapture() == st->hwnd) ReleaseCapture();
+}
+
 static void lp_on_menu_select(int cmd_id, void *ctx)
 {
     LpState *st = (LpState *)ctx;
@@ -1158,6 +1211,9 @@ static void lp_on_menu_select(int cmd_id, void *ctx)
         if (st->ctx_app_index >= 0 && st->ctx_app_index < st->app_count) {
             lp_remove_item_at(st, st->ctx_app_index);
         }
+        break;
+    case LP_CMD_TO_DESKTOP:
+        lp_move_item_to_desktop(st, st->ctx_app_index);
         break;
     case LP_CMD_ADD:
         lp_open_add_dialog(st);
@@ -1226,6 +1282,11 @@ static void lp_show_context_menu(LpState *st, POINT client_pt)
             n++;
         }
 
+        lstrcpynW(entries[n].text, L"\u79FB\u5230\u684C\u9762", ARRAYSIZE(entries[n].text));
+        entries[n].command_id = LP_CMD_TO_DESKTOP;
+        entries[n].enabled = st->desktop_dir[0] != 0;
+        n++;
+
         entries[n].separator = TRUE;
         n++;
 
@@ -1273,9 +1334,10 @@ static void lp_execute_pending_launch(const AsLaunchpadItem *it)
     sei.cbSize = sizeof(sei);
     sei.fMask = SEE_MASK_NOASYNC;
     sei.lpVerb = L"open";
-    sei.lpFile = it->target;
-    sei.lpParameters = it->args[0] ? it->args : NULL;
-    sei.lpDirectory = it->working_dir[0] ? it->working_dir : NULL;
+    BOOL owned = it->desktop_shortcut[0] != 0;
+    sei.lpFile = owned ? it->desktop_shortcut : it->target;
+    sei.lpParameters = !owned && it->args[0] ? it->args : NULL;
+    sei.lpDirectory = !owned && it->working_dir[0] ? it->working_dir : NULL;
     sei.nShow = SW_SHOWNORMAL;
     ShellExecuteExW(&sei);
 }
@@ -1283,10 +1345,7 @@ static void lp_execute_pending_launch(const AsLaunchpadItem *it)
 static void lp_close_now(LpState *st, BOOL restore_focus)
 {
     if (!st || st->closing) return;
-    if (st->dragging_to_dock) {
-        st->dragging_to_dock = FALSE;
-        lp_send_dock_request(st, AS_LP_DOCK_CANCEL, -1, (POINT){0});
-    }
+    lp_cancel_app_drag(st);
     st->closing = TRUE;
     st->close_restore_focus = restore_focus;
     if (st->hwnd) {
@@ -1533,14 +1592,15 @@ static LRESULT CALLBACK lp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
             if (paths) {
                 for (UINT i = 0; i < count; i++) {
                     wchar_t *p = (wchar_t *)calloc(AS_PATH_CAP, sizeof(wchar_t));
-                    if (p && DragQueryFileW(drop, i, p, AS_PATH_CAP) > 0) {
+                    UINT len = DragQueryFileW(drop, i, NULL, 0);
+                    if (p && len > 0 && len < AS_PATH_CAP && DragQueryFileW(drop, i, p, AS_PATH_CAP) == len) {
                         paths[valid++] = p;
                     } else {
                         free(p);
                     }
                 }
                 if (valid > 0) {
-                    lp_add_paths_and_refresh(st, (const wchar_t *const *)paths, valid);
+                    lp_add_paths_and_refresh(st, (const wchar_t *const *)paths, valid, TRUE);
                 }
                 for (int i = 0; i < valid; i++) free(paths[i]);
                 free(paths);
@@ -1558,6 +1618,10 @@ static LRESULT CALLBACK lp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         return 0;
 
     case WM_SETCURSOR:
+        if (st->dragging_app) {
+            SetCursor(LoadCursorW(NULL, IDC_SIZEALL));
+            return TRUE;
+        }
         if (LOWORD(lparam) == HTCLIENT) {
             POINT pt;
             GetCursorPos(&pt);
@@ -1584,13 +1648,18 @@ static LRESULT CALLBACK lp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         if (st->pointer_down && !st->swiped) {
             int dy = pt.y - st->pointer_down_pt.y;
             int dx = pt.x - st->pointer_down_pt.x;
-            if (!st->dragging_to_dock && lp_pressed_app(st) >= 0 &&
-                dy >= lp_px(st, 8) && dy >= abs(dx)) {
-                st->dragging_to_dock = TRUE;
+            int threshold = lp_px(st, 8);
+            if (!st->dragging_app && lp_pressed_app(st) >= 0 &&
+                (abs(dy) >= threshold || abs(dx) >= threshold)) {
+                st->dragging_app = TRUE;
+                SetCursor(LoadCursorW(NULL, IDC_SIZEALL));
             }
-            if (st->dragging_to_dock) {
-                ClientToScreen(hwnd, &pt);
-                lp_send_dock_request(st, AS_LP_DOCK_PREVIEW, -1, pt);
+            if (st->dragging_app) {
+                if (pt.y >= st->win_h || (dy >= threshold && dy >= abs(dx))) {
+                    ClientToScreen(hwnd, &pt);
+                    st->dock_drag_preview = TRUE;
+                    lp_send_dock_request(st, AS_LP_DOCK_PREVIEW, -1, pt);
+                }
                 return 0;
             }
         }
@@ -1641,7 +1710,8 @@ static LRESULT CALLBACK lp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         st->pointer_down_hit = hit;
         st->pointer_down_pt = pt;
         st->swiped = FALSE;
-        st->dragging_to_dock = FALSE;
+        st->dragging_app = FALSE;
+        st->dock_drag_preview = FALSE;
         SetCapture(hwnd);
         return 0;
     }
@@ -1650,15 +1720,24 @@ static LRESULT CALLBACK lp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         POINT pt = { (short)LOWORD(lparam), (short)HIWORD(lparam) };
         BOOL was_down = st->pointer_down;
         BOOL was_swiped = st->swiped;
-        BOOL was_dock_drag = st->dragging_to_dock;
-        int dock_app = was_dock_drag ? lp_pressed_app(st) : -1;
-        st->pointer_down = FALSE;
+        int dragged_app = st->dragging_app ? lp_pressed_app(st) : -1;
+        lp_cancel_app_drag(st);
         st->swiped = FALSE;
-        st->dragging_to_dock = FALSE;
-        if (GetCapture() == hwnd) ReleaseCapture();
-        if (was_dock_drag) {
-            ClientToScreen(hwnd, &pt);
-            lp_send_dock_request(st, AS_LP_DOCK_DROP, dock_app, pt);
+        if (dragged_app >= 0) {
+            RECT client = { 0, 0, st->win_w, st->win_h };
+            if (!PtInRect(&client, pt)) {
+                ClientToScreen(hwnd, &pt);
+                LRESULT dock = lp_send_dock_request(st, AS_LP_DOCK_DROP, dragged_app, pt);
+                if (dock == AS_LP_DOCK_FAILED && lp_point_on_desktop(pt)) {
+                    lp_move_item_to_desktop(st, dragged_app);
+                }
+            } else if (!lp_is_searching(st)) {
+                int dx = pt.x - st->pointer_down_pt.x;
+                int dy = pt.y - st->pointer_down_pt.y;
+                if (abs(dx) > lp_px(st, 80) && abs(dx) > abs(dy)) {
+                    lp_go_to_page(st, st->page + (dx < 0 ? 1 : -1));
+                }
+            }
             return 0;
         }
         if (!was_down || was_swiped) return 0;
@@ -1712,14 +1791,11 @@ static LRESULT CALLBACK lp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         return 0;
     }
 
+    case WM_CANCELMODE:
+        lp_cancel_app_drag(st);
+        return 0;
     case WM_CAPTURECHANGED:
-        if ((HWND)lparam != hwnd && st->pointer_down) {
-            st->pointer_down = FALSE;
-            if (st->dragging_to_dock) {
-                st->dragging_to_dock = FALSE;
-                lp_send_dock_request(st, AS_LP_DOCK_CANCEL, -1, (POINT){0});
-            }
-        }
+        if ((HWND)lparam != hwnd && st->pointer_down) lp_cancel_app_drag(st);
         return 0;
 
     case WM_MOUSEWHEEL: {
@@ -1784,7 +1860,8 @@ static LRESULT CALLBACK lp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         BOOL ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         switch (wparam) {
         case VK_ESCAPE:
-            if (lp_is_searching(st)) lp_search_clear(st);
+            if (st->pointer_down) lp_cancel_app_drag(st);
+            else if (lp_is_searching(st)) lp_search_clear(st);
             else lp_close_now(st, TRUE);
             return 0;
         case VK_RETURN:
@@ -1902,11 +1979,7 @@ static BOOL lp_create_window(LpState *st, HINSTANCE instance)
         NULL, NULL, instance, NULL);
     if (!st->hwnd) return FALSE;
 
-    if (!st->selftest_mode) {
-        DragAcceptFiles(st->hwnd, TRUE);
-        ChangeWindowMessageFilterEx(st->hwnd, WM_DROPFILES, MSGFLT_ALLOW, NULL);
-        ChangeWindowMessageFilterEx(st->hwnd, 0x0049 /* WM_COPYGLOBALDATA */, MSGFLT_ALLOW, NULL);
-    }
+    if (!st->selftest_mode) DragAcceptFiles(st->hwnd, TRUE);
 
     st->win = as_window_attach(st->hwnd);
     if (!st->win) {
@@ -2004,6 +2077,13 @@ int as_panel_launchpad_run(HINSTANCE instance, POINT cursor_phys, HWND prev_fore
     st->instance = instance;
     as_config_load(NULL, &st->cfg);
     as_launchpad_store_default_path(st->store_path, ARRAYSIZE(st->store_path));
+    PWSTR desktop = NULL;
+    if (SUCCEEDED(SHGetKnownFolderPath(&k_lp_folder_desktop, KF_FLAG_DEFAULT, NULL, &desktop)) && desktop) {
+        if (wcslen(desktop) < ARRAYSIZE(st->desktop_dir)) {
+            lstrcpynW(st->desktop_dir, desktop, ARRAYSIZE(st->desktop_dir));
+        }
+        CoTaskMemFree(desktop);
+    }
 
     st->prev_foreground = (prev_foreground && IsWindow(prev_foreground))
         ? prev_foreground : GetForegroundWindow();
