@@ -129,6 +129,7 @@ pub fn build(b: *std.Build) void {
     app_mod.addCSourceFiles(.{
         .files = &.{
             "src/render/render_backend.cpp",
+            "src/render/host_backdrop.cpp",
             "src/render/tsf_input.cpp",
             "src/shell/virtual_desktop.cpp",
             "src/apps/jumplist.cpp",

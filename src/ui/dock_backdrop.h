@@ -3,9 +3,11 @@
 
 #include "../native/win32_common.h"
 #include "../render/render.h"
+#include "../render/host_backdrop.h"
 
 typedef struct {
     HWND hwnd;
+    AsHostBackdrop *host;       /* NULL: legacy accent blur clipped by region */
     RECT rect;
     int radius;
     BOOL shown;
