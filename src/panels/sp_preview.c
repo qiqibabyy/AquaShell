@@ -57,17 +57,22 @@ void sp_preview_wallpaper_request(SpState *st, BOOL refresh)
     st->wallpaper_monitor = monitor;
 }
 
+void sp_preview_wallpaper_set(SpState *st, AsBitmap *wallpaper)
+{
+    as_bitmap_destroy(st->wallpaper);
+    as_bitmap_destroy(st->wallpaper_blur);
+    as_bitmap_destroy(st->wallpaper_acrylic);
+    st->wallpaper = wallpaper;
+    st->wallpaper_blur = as_bitmap_blur(wallpaper, 2.5f);
+    st->wallpaper_acrylic = as_bitmap_blur(wallpaper, 7.0f);
+}
+
 void sp_preview_wallpaper_ready(SpState *st)
 {
     SpWallpaperJob *job = st->wallpaper_job;
     if (!job || !InterlockedCompareExchange(&job->ready, 0, 0)) return;
-    AsBitmap *blur = as_bitmap_blur(job->bitmap, 4.0f);
-    as_bitmap_destroy(st->wallpaper);
-    if (!blur) {
-        blur = job->bitmap;
-        job->bitmap = NULL;
-    }
-    st->wallpaper = blur;
+    sp_preview_wallpaper_set(st, job->bitmap);
+    job->bitmap = NULL;
     st->wallpaper_job = NULL;
     wallpaper_release(job);
     sp_invalidate(st);
@@ -76,32 +81,71 @@ void sp_preview_wallpaper_ready(SpState *st)
 void sp_preview_wallpaper_close(SpState *st)
 {
     wallpaper_release(st->wallpaper_job);
-    as_bitmap_destroy(st->wallpaper);
+    sp_preview_wallpaper_set(st, NULL);
 }
 
-void sp_paint_surface_sample(SpState *st, const AsSurfaceStyle *style, BOOL dock,
-    float x, float y, float w, float h, float scale)
+typedef struct {
+    float x, y, w, h;
+} PreviewRect;
+
+static void draw_wallpaper(SpState *st, const AsBitmap *bmp, PreviewRect rc)
+{
+    SIZE bitmap = as_bitmap_size(bmp);
+    if (bitmap.cx <= 0 || bitmap.cy <= 0) return;
+    float fit = fmaxf(rc.w / bitmap.cx, rc.h / bitmap.cy);
+    float bw = fit * bitmap.cx, bh = fit * bitmap.cy;
+    as_canvas_draw_bitmap(st->canvas, bmp, rc.x + (rc.w - bw) * 0.5f, rc.y + (rc.h - bh) * 0.5f, bw, bh);
+}
+
+static AsSurfaceResolved resolve_preview(const SpState *st, const AsSurfaceStyle *style, BOOL dock)
 {
     AsSurfaceEnv env = st->preview_env;
     env.dark_theme = st->dark;
     AsSurfaceResolved res;
     as_surface_resolve(style, &env, dock, 96, &res);
+    return res;
+}
+
+static void paint_surface(SpState *st, const AsSurfaceResolved *res, BOOL rounded,
+    PreviewRect rc, PreviewRect wallpaper, float scale)
+{
     AsPlateSpec plate = {0};
-    BOOL rounded = dock || st->cfg.menu_bar.floating;
-    plate.radius = rounded ? fminf(res.corner_px * scale, h * 0.48f) : 0;
-    plate.fill = res.effective == AS_MAT_ACRYLIC ? res.accent_gradient : res.fill;
-    plate.border = res.border;
+    plate.radius = rounded ? fminf(res->corner_px * scale, rc.h * 0.48f) : 0;
+    const AsBitmap *blur = res->accent_state == 4 ? st->wallpaper_acrylic :
+        (res->accent_state == 3 ? st->wallpaper_blur : NULL);
+    if (blur && as_canvas_push_rounded_clip(st->canvas, rc.x, rc.y, rc.w, rc.h, plate.radius)) {
+        draw_wallpaper(st, blur, wallpaper);
+        as_canvas_pop_opacity(st->canvas);
+    }
+
+    plate.fill = res->effective == AS_MAT_ACRYLIC ? res->accent_gradient : res->fill;
+    plate.border = res->border;
     plate.border_px = fmaxf(0.6f, scale);
-    plate.shadow_alpha = rounded ? res.shadow_alpha : 0;
+    plate.shadow_alpha = rounded ? res->shadow_alpha : 0;
     plate.shadow_blur_px = 16 * scale;
     plate.shadow_offset_y = 4 * scale;
-    plate.highlight = res.highlight;
-    plate.edge = res.edge;
-    plate.noise = res.noise;
+    plate.highlight = res->highlight;
+    plate.edge = res->edge;
+    plate.noise = res->noise;
     plate.dp = scale;
     plate.dark = st->dark;
     plate.bar = !rounded;
-    as_canvas_draw_plate(st->canvas, x, y, w, h, &plate);
+    as_canvas_draw_plate(st->canvas, rc.x, rc.y, rc.w, rc.h, &plate);
+}
+
+void sp_draw_material_preview(SpState *st, const AsSurfaceStyle *style, BOOL dock,
+    float x, float y, float w, float h)
+{
+    PreviewRect wallpaper = {x, y, w, h};
+    float r = S(st, 10);
+    as_canvas_round_rect(st->canvas, x, y, w, h, r, rgb(st->dark ? 0x314B67 : 0x7DB2BD), SP_NONE, 0);
+    if (!as_canvas_push_rounded_clip(st->canvas, x, y, w, h, r)) return;
+    if (st->wallpaper) draw_wallpaper(st, st->wallpaper, wallpaper);
+    float g = S(st, 13);
+    PreviewRect rc = {x + g, y + g, w - 2 * g, h - 2 * g};
+    AsSurfaceResolved res = resolve_preview(st, style, dock);
+    paint_surface(st, &res, TRUE, rc, wallpaper, S(st, 0.66f));
+    as_canvas_pop_opacity(st->canvas);
 }
 
 void sp_draw_desktop_preview(SpState *st, float x, float y, float w, float h,
@@ -111,12 +155,10 @@ void sp_draw_desktop_preview(SpState *st, float x, float y, float w, float h,
     float scale = w / 880;
     float radius = fminf(S(st, 12), h * 0.12f);
     as_canvas_round_rect(st->canvas, x, y, w, h, radius, rgb(st->dark ? 0x183849 : 0x5DA9B4), SP_NONE, 0);
+    PreviewRect wallpaper = {x, y, w, h};
     if (as_canvas_push_rounded_clip(st->canvas, x, y, w, h, radius)) {
         if (st->wallpaper) {
-            SIZE bitmap = as_bitmap_size(st->wallpaper);
-            float fit = fmaxf(w / bitmap.cx, h / bitmap.cy);
-            float bw = fit * bitmap.cx, bh = fit * bitmap.cy;
-            as_canvas_draw_bitmap(st->canvas, st->wallpaper, x + (w - bw) * 0.5f, y + (h - bh) * 0.5f, bw, bh);
+            draw_wallpaper(st, st->wallpaper, wallpaper);
         } else {
             as_canvas_fill_ellipse(st->canvas, x + w * 0.64f, y + h * 0.76f, w * 0.60f, h * 0.44f,
                 rgb(st->dark ? 0x276A73 : 0x4F8ABF));
@@ -125,12 +167,10 @@ void sp_draw_desktop_preview(SpState *st, float x, float y, float w, float h,
         }
         float bar_h = fmaxf(3, (float)menu_height * scale);
         float bar_gap = st->cfg.menu_bar.floating ? 8 * scale : 0;
-        sp_paint_surface_sample(st, menu, FALSE, x + bar_gap, y + bar_gap, w - bar_gap * 2, bar_h, scale);
+        AsSurfaceResolved res = resolve_preview(st, menu, FALSE);
+        paint_surface(st, &res, st->cfg.menu_bar.floating,
+            (PreviewRect){x + bar_gap, y + bar_gap, w - bar_gap * 2, bar_h}, wallpaper, scale);
         if (w >= S(st, 220)) {
-            AsSurfaceEnv env = st->preview_env;
-            env.dark_theme = st->dark;
-            AsSurfaceResolved res;
-            as_surface_resolve(menu, &env, FALSE, 96, &res);
             AsTextStyle small = {SP_FONT, bar_h * 0.54f, 600, res.text, AS_TEXT_ALIGN_LEFT, FALSE};
             as_canvas_draw_text(st->canvas, x + bar_gap + bar_h * 0.60f, y + bar_gap, w * 0.3f, bar_h, L"\u684c\u9762", small, FALSE);
             SYSTEMTIME local;
@@ -144,7 +184,8 @@ void sp_draw_desktop_preview(SpState *st, float x, float y, float w, float h,
         float gutter = fmaxf(1, 7 * scale);
         float plate_w = icon * 7 + gutter * 9, plate_h = icon + gutter * 2;
         float left = x + (w - plate_w) / 2, top = y + h - plate_h - gutter;
-        sp_paint_surface_sample(st, dock, TRUE, left, top, plate_w, plate_h, scale);
+        res = resolve_preview(st, dock, TRUE);
+        paint_surface(st, &res, TRUE, (PreviewRect){left, top, plate_w, plate_h}, wallpaper, scale);
         static const uint32_t colors[] = {0x53A8FF, 0x75B889, 0x7658DF, 0xF59C56, 0xF66C81, 0x4AA3AA, 0xA3A7B7};
         float ix = left + gutter;
         for (size_t i = 0; i < ARRAYSIZE(colors); i++) {

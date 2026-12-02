@@ -43,17 +43,23 @@ static int style_swatch(SpState *st, const AsSurfaceStyle *s)
     return SP_SWATCH_CUSTOM;
 }
 
+static void select_material(AsSurfaceStyle *style, AsMaterial material)
+{
+    static const int opacity[AS_MAT_COUNT] = {100, 70, 60, 75, 18, 0};
+    style->material = material;
+    style->opacity = opacity[material];
+    if (material == AS_MAT_ACRYLIC && !style->noise) style->noise = 20;
+    if (material == AS_MAT_LIQUID_GLASS && !style->highlight && !style->edge_thickness) {
+        style->highlight = 70;
+        style->edge_thickness = 60;
+    }
+}
+
 static void paint_material(SpState *st, int index, float x, float y, float w, float h, void *ctx)
 {
     AsSurfaceStyle style = *(const AsSurfaceStyle *)ctx;
-    style.material = (AsMaterial)index;
-    if (style.material == AS_MAT_LIQUID_GLASS) {
-        if (!style.highlight) style.highlight = 70;
-        if (!style.edge_thickness) style.edge_thickness = 60;
-    }
-    as_canvas_round_rect(st->canvas, x, y, w, h, S(st, 10), rgb(st->dark ? 0x314B67 : 0x7DB2BD), SP_NONE, 0);
-    float g = S(st, 13);
-    sp_paint_surface_sample(st, &style, TRUE, x + g, y + g, w - g * 2, h - g * 2, S(st, 0.66f));
+    if ((AsMaterial)index != style.material) select_material(&style, (AsMaterial)index);
+    sp_draw_material_preview(st, &style, st->appearance_target != 0, x, y, w, h);
 }
 
 static void paint_preset(SpState *st, int index, float x, float y, float w, float h, void *ctx)
@@ -192,11 +198,7 @@ void page_appearance(SpState *st)
     static const wchar_t *const materials[] = {L"\u7eaf\u8272", L"\u534a\u900f\u660e", L"\u6bdb\u73bb\u7483", L"\u4e9a\u514b\u529b", L"\u6db2\u6001\u73bb\u7483", L"\u5168\u900f\u660e"};
     int material = ui_material_cards(st, materials, ARRAYSIZE(materials), style->material, paint_material, style);
     if (material >= 0 && material != (int)style->material) {
-        style->material = (AsMaterial)material;
-        if (material == AS_MAT_LIQUID_GLASS && !style->highlight && !style->edge_thickness) {
-            style->highlight = 70;
-            style->edge_thickness = 60;
-        }
+        select_material(style, (AsMaterial)material);
         update_style(st, style, TRUE);
     }
     ui_group_end(st);

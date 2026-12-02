@@ -160,6 +160,8 @@ typedef struct SpState {
     ULONGLONG start_tick;
     BOOL first_paint;
     AsBitmap *wallpaper;
+    AsBitmap *wallpaper_blur;
+    AsBitmap *wallpaper_acrylic;
     HMONITOR wallpaper_monitor;
     struct SpWallpaperJob *wallpaper_job;
     RECT pin_drop_rect;
@@ -206,6 +208,7 @@ void sp_preview_cancel(SpState *st);
 void sp_set_page(SpState *st, AsSettingsPage page);
 void sp_preview_wallpaper_request(SpState *st, BOOL refresh);
 void sp_preview_wallpaper_close(SpState *st);
+void sp_preview_wallpaper_set(SpState *st, AsBitmap *wallpaper);
 void sp_preview_wallpaper_ready(SpState *st);
 void sp_settings_search_init(SpState *st);
 void sp_settings_search_focus(SpState *st, BOOL focused);
@@ -222,8 +225,8 @@ void sp_register_pin_drop(SpState *st);
 void sp_revoke_pin_drop(SpState *st);
 void sp_add_pins_menu(SpState *st);
 void sp_relink_pin(SpState *st, int index);
-void sp_paint_surface_sample(SpState *st, const AsSurfaceStyle *style, BOOL dock,
-    float x, float y, float w, float h, float scale);
+void sp_draw_material_preview(SpState *st, const AsSurfaceStyle *style, BOOL dock,
+    float x, float y, float w, float h);
 void sp_draw_desktop_preview(SpState *st, float x, float y, float w, float h,
     const AsSurfaceStyle *menu, const AsSurfaceStyle *dock, int menu_height, int icon_size);
 void sp_apply_theme(SpState *st);

@@ -712,7 +712,7 @@ int ui_material_cards(SpState *st, const wchar_t *const *labels, int n, int sele
         BOOL hover = FALSE;
         if (ui_item(st, x, y, cw, ch + S(st, 6) + lh, &hover)) clicked = i;
         ui_focus_shape(st, x - S(st, 4), y - S(st, 4), cw + S(st, 8), ch + S(st, 8), S(st, 13));
-        if (i == 0) sp_mark(st, labels[0], st->last_id, x, y, cw, ch);
+        sp_mark(st, labels[i], st->last_id, x, y, cw, ch);
         if (painting(st)) {
             BOOL sel = i == selected;
             if (paint) paint(st, i, x, y, cw, ch, ctx);

@@ -1451,6 +1451,33 @@ static BOOL test_widgets_page(SpState *st)
     return TRUE;
 }
 
+static BOOL test_appearance_materials(SpState *st)
+{
+    const wchar_t *labels[] = {L"\u7eaf\u8272", L"\u534a\u900f\u660e", L"\u6bdb\u73bb\u7483", L"\u4e9a\u514b\u529b", L"\u6db2\u6001\u73bb\u7483", L"\u5168\u900f\u660e"};
+    const int opacity[] = {100, 70, 60, 75, 18, 0};
+    sp_set_page(st, AS_SETTINGS_PAGE_APPEARANCE);
+    st->cfg.appearance.linked = TRUE;
+    st->appearance_target = 0;
+    st->cfg.appearance.menu_bar.tint_mode = AS_TINT_CUSTOM;
+    st->cfg.appearance.menu_bar.tint_custom = rgb(0x123456);
+    for (int i = 0; i < AS_MAT_COUNT; i++) {
+        const SpMark *mark = test_find(st, labels[i]);
+        if (!mark) return FALSE;
+        test_click(st, mark->x + mark->w / 2, mark->y + mark->h / 2);
+        const AsSurfaceStyle *menu = &st->cfg.appearance.menu_bar;
+        const AsSurfaceStyle *dock = &st->cfg.appearance.dock;
+        if ((int)menu->material != i || menu->opacity != opacity[i] || menu->tint_mode != AS_TINT_CUSTOM ||
+            menu->tint_custom.r != 0x12 || !as_surface_style_equal(menu, dock)) return FALSE;
+    }
+    st->cfg.appearance.linked = FALSE;
+    st->appearance_target = 1;
+    const SpMark *mark = test_find(st, labels[AS_MAT_LIQUID_GLASS]);
+    if (!mark) return FALSE;
+    test_click(st, mark->x + mark->w / 2, mark->y + mark->h / 2);
+    return st->cfg.appearance.menu_bar.material == AS_MAT_CLEAR &&
+        st->cfg.appearance.dock.material == AS_MAT_LIQUID_GLASS && st->cfg.appearance.dock.opacity == 18;
+}
+
 static BOOL test_capture_settings(SpState *st)
 {
     wchar_t folder[AS_PATH_CAP];
@@ -1471,9 +1498,7 @@ static BOOL test_capture_settings(SpState *st)
     sp_load_logo(st);
     HBITMAP thumbnail = as_surface_wallpaper_thumbnail(MonitorFromWindow(st->hwnd, MONITOR_DEFAULTTOPRIMARY));
     if (thumbnail) {
-        AsBitmap *bmp = as_bitmap_from_opaque_hbitmap_sta(thumbnail);
-        st->wallpaper = as_bitmap_blur(bmp, 4);
-        as_bitmap_destroy(bmp);
+        sp_preview_wallpaper_set(st, as_bitmap_from_opaque_hbitmap_sta(thumbnail));
         DeleteObject(thumbnail);
     }
     st->client_w = w;
@@ -1605,6 +1630,7 @@ BOOL as_panel_settings_selftest(HINSTANCE instance, UINT dpi, BOOL dark)
         as_settings_move_pin(&st->cfg, 0, 1);
         if (st->cfg.dock.pinned_count != count) { ok = FALSE; fail = 10; }
     }
+    if (ok && !test_appearance_materials(st)) { ok = FALSE; fail = 13; }
     if (ok && !test_capture_settings(st)) { ok = FALSE; fail = 12; }
     if (!ok) as_log_error("settings selftest failed at step %d (dpi %u, dark %d)", fail, st->dpi, (int)dark);
     sp_destroy(st);
