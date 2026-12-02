@@ -33,7 +33,7 @@ static AsRoundedBackdrop g_backdrop;
 static RECT g_bar_rect;
 static BOOL g_floating;
 static BOOL g_backdrop_visible;
-static int g_region_w, g_region_h, g_region_radius;
+static int g_region_radius;
 static AsWindow *g_shadow;
 static AsVisual *g_shadow_visual;
 static RECT g_shadow_rect;
@@ -148,23 +148,9 @@ static BOOL colors_equal(AsColor a, AsColor b)
 
 static void sync_floating_region(int radius)
 {
-    HWND hwnd = as_window_hwnd(g_win);
-    if (!g_floating) {
-        if (g_region_w > 0 && SetWindowRgn(hwnd, NULL, FALSE)) g_region_w = g_region_h = 0;
-        g_region_radius = 0;
-        return;
-    }
-    if (g_region_radius == radius && g_region_w == g_bar_w && g_region_h == g_bar_h) return;
-    HRGN region = radius > 0 ? CreateRoundRectRgn(0, 0, g_bar_w + 1, g_bar_h + 1, radius * 2, radius * 2) :
-        CreateRectRgn(0, 0, g_bar_w, g_bar_h);
-    if (!region) return;
-    if (!SetWindowRgn(hwnd, region, FALSE)) {
-        DeleteObject(region);
-        return;
-    }
-    g_region_w = g_bar_w;
-    g_region_h = g_bar_h;
-    g_region_radius = radius;
+    /* No window region: GDI regions are aliased and would cut the floating plate's anti-aliased
+       corners, which the plate already draws as transparent. */
+    g_region_radius = g_floating ? radius : 0;
 }
 
 static LRESULT CALLBACK shadow_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp)
@@ -1329,7 +1315,7 @@ void as_menubar_shutdown(void)
 {
     as_menubar_hide_backdrop();
     g_floating = FALSE;
-    g_region_w = g_region_h = g_region_radius = 0;
+    g_region_radius = 0;
     if (g_logo_bmp) { as_bitmap_destroy(g_logo_bmp); g_logo_bmp = NULL; }
     if (g_control_bmp) { as_bitmap_destroy(g_control_bmp); g_control_bmp = NULL; }
     if (g_win) {

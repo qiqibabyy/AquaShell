@@ -466,7 +466,13 @@ static void sync_input_region(const RECT *tray_rc, int hide_shift_px)
         };
         rgn_or_rect(rgn, hot, 0);
     } else {
-        if (tray_rc) rgn_or_round_rect(rgn, *tray_rc, plate_radius_px());
+        if (tray_rc) {
+            /* GDI regions are aliased: keep the plate's anti-aliased edge inside the region. */
+            RECT plate = *tray_rc;
+            int aa = px(2);
+            InflateRect(&plate, aa, aa);
+            rgn_or_round_rect(rgn, plate, plate_radius_px() + aa);
+        }
         for (int i = 0; i < g_item_count; i++) {
             rgn_or_rect(rgn, g_item_icon_rc[i], 2);
         }
