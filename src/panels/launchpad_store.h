@@ -48,7 +48,11 @@ BOOL as_launchpad_store_export_to_desktop(const wchar_t *store, const wchar_t *d
 BOOL as_launchpad_storage_root(const wchar_t *store, const wchar_t *custom, wchar_t *out);
 /* A root on or under the Desktop would put moved items straight back on the Desktop. */
 BOOL as_launchpad_storage_root_allowed(const wchar_t *desktop, const wchar_t *root);
-/* Moves every owned item into new_root and saves the store after each one; items that fail stay put. */
-BOOL as_launchpad_store_relocate(const wchar_t *store, const wchar_t *new_root, int *out_moved, int *out_failed);
+/* Moves owned items straight into new_root under their own names and saves the store after each one;
+   items that fail stay put. legacy_only limits it to items still inside an old {GUID} holder folder. */
+BOOL as_launchpad_store_relocate(const wchar_t *store, const wchar_t *new_root, BOOL legacy_only,
+    int *out_moved, int *out_failed);
+/* Sends an owned shortcut to the Recycle Bin; folders are never deleted. */
+BOOL as_launchpad_store_discard_owned(const AsLaunchpadItem *item);
 
 #endif

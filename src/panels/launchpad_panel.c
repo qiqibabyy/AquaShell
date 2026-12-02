@@ -453,11 +453,19 @@ static void lp_move_item_to_desktop(LpState *st, int index)
 static void lp_remove_item_at(LpState *st, int app_index)
 {
     if (!st || app_index < 0 || app_index >= st->app_count) return;
+    const wchar_t *owned = st->items[app_index].desktop_shortcut;
+    DWORD attrs = owned[0] ? GetFileAttributesW(owned) : INVALID_FILE_ATTRIBUTES;
+    /* A moved-in folder holds user data, so removing it hands it back to the desktop. */
+    if (!st->selftest_mode && attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        lp_move_item_to_desktop(st, app_index);
+        return;
+    }
 
     int n = st->app_count;
     AsLaunchpadItem *copy = (AsLaunchpadItem *)malloc((size_t)n * sizeof(AsLaunchpadItem));
     if (!copy) return;
     memcpy(copy, st->items, (size_t)n * sizeof(AsLaunchpadItem));
+    const AsLaunchpadItem removed = st->items[app_index];
     if (!as_launchpad_store_remove_at(copy, &n, app_index)) {
         free(copy);
         return;
@@ -469,6 +477,7 @@ static void lp_remove_item_at(LpState *st, int app_index)
 
     lp_install_items(st, copy, n);
     lp_persist_items(st);
+    if (!st->selftest_mode) as_launchpad_store_discard_owned(&removed);
     if (lp_is_searching(st)) {
         lp_apply_search(st);
     }
@@ -1210,14 +1219,7 @@ static void lp_on_menu_select(int cmd_id, void *ctx)
         break;
     case LP_CMD_REMOVE:
         if (st->ctx_app_index >= 0 && st->ctx_app_index < st->app_count) {
-            const wchar_t *owned = st->items[st->ctx_app_index].desktop_shortcut;
-            DWORD attrs = owned[0] ? GetFileAttributesW(owned) : INVALID_FILE_ATTRIBUTES;
-            /* A moved-in folder holds user data, so removing it hands it back to the desktop. */
-            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
-                lp_move_item_to_desktop(st, st->ctx_app_index);
-            } else {
-                lp_remove_item_at(st, st->ctx_app_index);
-            }
+            lp_remove_item_at(st, st->ctx_app_index);
         }
         break;
     case LP_CMD_TO_DESKTOP:
@@ -2120,6 +2122,10 @@ int as_panel_launchpad_run(HINSTANCE instance, POINT cursor_phys, HWND prev_fore
 
     AsLaunchpadItem *loaded_items = NULL;
     int loaded_count = 0;
+    wchar_t storage_root[AS_PATH_CAP];
+    if (as_launchpad_storage_root(st->store_path, st->cfg.launchpad.storage_dir, storage_root)) {
+        as_launchpad_store_relocate(st->store_path, storage_root, TRUE, NULL, NULL);
+    }
     as_launchpad_store_load(st->store_path, &loaded_items, &loaded_count);
     lp_install_items(st, loaded_items, loaded_count);
 

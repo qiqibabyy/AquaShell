@@ -1240,11 +1240,11 @@ test "Launchpad moves desktop shortcuts both ways, persists the move and preserv
     defer alloc.free(moved_root_w);
     var moved: c_int = -1;
     var failed: c_int = -1;
-    try testing.expect(c.as_launchpad_store_relocate(store, moved_root_w, &moved, &failed) != 0);
+    try testing.expect(c.as_launchpad_store_relocate(store, moved_root_w, 0, &moved, &failed) != 0);
     try testing.expectEqual(@as(c_int, 1), moved);
     try testing.expectEqual(@as(c_int, 0), failed);
     try testing.expectError(error.FileNotFound, std.fs.cwd().access(in_custom, .{}));
-    try testing.expect(c.as_launchpad_store_relocate(store, moved_root_w, &moved, &failed) != 0);
+    try testing.expect(c.as_launchpad_store_relocate(store, moved_root_w, 0, &moved, &failed) != 0);
     try testing.expectEqual(@as(c_int, 0), moved);
 
     std.c.free(reopened.?);
@@ -1265,6 +1265,85 @@ test "Launchpad moves desktop shortcuts both ways, persists the move and preserv
     const home = try sandbox.readFileAlloc(alloc, "Desktop\\Second\\a.txt", 64);
     defer alloc.free(home);
     try testing.expectEqualStrings("payload", home);
+}
+
+test "Launchpad keeps moved items under their own names and flattens old holder folders" {
+    const alloc = testing.allocator;
+    const hr = c.CoInitializeEx(null, c.COINIT_APARTMENTTHREADED);
+    defer if (hr >= 0) c.CoUninitialize();
+    const temp = try std.process.getEnvVarOwned(alloc, "TEMP");
+    defer alloc.free(temp);
+    const root = try std.fmt.allocPrint(alloc, "{s}\\aquashell-lp-names-{d}", .{ temp, std.time.milliTimestamp() });
+    defer alloc.free(root);
+    try std.fs.cwd().makePath(root);
+    defer std.fs.cwd().deleteTree(root) catch {};
+    var sandbox = try std.fs.cwd().openDir(root, .{});
+    defer sandbox.close();
+    const url = "[InternetShortcut]\r\nURL=https://example.com/\r\n";
+    try sandbox.makePath("Desktop\\Docs");
+    try sandbox.makePath("Store\\{0E4436A1-2DCE-4032-8ACB-6637D581E6DB}");
+    try sandbox.writeFile(.{ .sub_path = "Desktop\\Site.url", .data = url });
+    try sandbox.writeFile(.{ .sub_path = "Store\\Site.url", .data = url });
+    try sandbox.writeFile(.{ .sub_path = "Store\\{0E4436A1-2DCE-4032-8ACB-6637D581E6DB}\\Old.url", .data = url });
+
+    const p = struct {
+        fn w(a: std.mem.Allocator, comptime fmt: []const u8, args: anytype) ![:0]u16 {
+            const s = try std.fmt.allocPrint(a, fmt, args);
+            defer a.free(s);
+            return std.unicode.utf8ToUtf16LeAllocZ(a, s);
+        }
+        fn path(a: std.mem.Allocator, field: []const u16) ![]u8 {
+            return std.unicode.utf16LeToUtf8Alloc(a, std.mem.sliceTo(field, 0));
+        }
+    };
+    const desktop = try p.w(alloc, "{s}\\Desktop", .{root});
+    defer alloc.free(desktop);
+    const store = try p.w(alloc, "{s}\\launchpad.json", .{root});
+    defer alloc.free(store);
+    const storage = try p.w(alloc, "{s}\\Store", .{root});
+    defer alloc.free(storage);
+    const site = try p.w(alloc, "{s}\\Desktop\\Site.url", .{root});
+    defer alloc.free(site);
+    const docs = try p.w(alloc, "{s}\\Desktop\\Docs", .{root});
+    defer alloc.free(docs);
+
+    var legacy = std.mem.zeroes(c.AsLaunchpadItem);
+    setWide(&legacy.name, "Old");
+    const old_file = try p.w(alloc, "{s}\\Store\\{{0E4436A1-2DCE-4032-8ACB-6637D581E6DB}}\\Old.url", .{root});
+    defer alloc.free(old_file);
+    @memcpy(legacy.target[0..old_file.len], old_file);
+    @memcpy(legacy.icon_source[0..old_file.len], old_file);
+    @memcpy(legacy.desktop_shortcut[0..old_file.len], old_file);
+    try testing.expect(c.as_launchpad_store_save(store, &legacy, 1) != 0);
+
+    var moved: c_int = -1;
+    var failed: c_int = -1;
+    try testing.expect(c.as_launchpad_store_relocate(store, storage, 1, &moved, &failed) != 0);
+    try testing.expectEqual(@as(c_int, 1), moved);
+    try sandbox.access("Store\\Old.url", .{});
+    try testing.expectError(error.FileNotFound, sandbox.access("Store\\{0E4436A1-2DCE-4032-8ACB-6637D581E6DB}", .{}));
+    try testing.expect(c.as_launchpad_store_relocate(store, storage, 1, &moved, &failed) != 0);
+    try testing.expectEqual(@as(c_int, 0), moved);
+
+    var items: ?[*]c.AsLaunchpadItem = null;
+    defer if (items) |list| std.c.free(list);
+    var count: c_int = 0;
+    try testing.expect(c.as_launchpad_store_load(store, @ptrCast(&items), &count) != 0);
+    try testing.expect(c.as_launchpad_store_import_desktop_shortcut(store, storage, desktop, site, @ptrCast(&items), &count) != 0);
+    try testing.expect(c.as_launchpad_store_import_desktop_shortcut(store, storage, desktop, docs, @ptrCast(&items), &count) != 0);
+    try testing.expectEqual(@as(c_int, 3), count);
+    const old_now = try p.path(alloc, &items.?[0].desktop_shortcut);
+    defer alloc.free(old_now);
+    const site_now = try p.path(alloc, &items.?[1].desktop_shortcut);
+    defer alloc.free(site_now);
+    const docs_now = try p.path(alloc, &items.?[2].desktop_shortcut);
+    defer alloc.free(docs_now);
+    try testing.expect(std.mem.endsWith(u8, old_now, "\\Store\\Old.url"));
+    try testing.expect(std.mem.endsWith(u8, site_now, "\\Store\\Site (2).url"));
+    try testing.expect(std.mem.endsWith(u8, docs_now, "\\Store\\Docs"));
+
+    try testing.expect(c.as_launchpad_store_discard_owned(&items.?[2]) == 0);
+    try sandbox.access("Store\\Docs", .{});
 }
 
 test "milestone 7 file index excludes build dirs, walks temp tree, roundtrips binary cache, and queries by name + pinyin" {

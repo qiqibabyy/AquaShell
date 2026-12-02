@@ -26,7 +26,7 @@ static void change_storage(SpState *st, const wchar_t *chosen)
     as_panel_close_launchpad(FALSE);
     HCURSOR prev = SetCursor(LoadCursorW(NULL, IDC_WAIT));
     int moved = 0, failed = 0;
-    BOOL ok = as_launchpad_store_relocate(store, root, &moved, &failed);
+    BOOL ok = as_launchpad_store_relocate(store, root, FALSE, &moved, &failed);
     SetCursor(prev);
     if (!ok) {
         sp_notice(st, L"\u6CA1\u80FD\u4F7F\u7528\u8FD9\u4E2A\u4F4D\u7F6E\uFF0C\u8BF7\u6362\u4E00\u4E2A\u6587\u4EF6\u5939");
