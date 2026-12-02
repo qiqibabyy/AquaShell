@@ -527,6 +527,15 @@ BOOL as_launchpad_store_resolve_path(const wchar_t *file_path, AsLaunchpadItem *
     if (!file_path || !file_path[0] || !out_item) return FALSE;
     memset(out_item, 0, sizeof(*out_item));
 
+    DWORD attrs = GetFileAttributesW(file_path);
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        const wchar_t *slash = wcsrchr(file_path, L'\\');
+        lstrcpynW(out_item->name, slash && slash[1] ? slash + 1 : file_path, ARRAYSIZE(out_item->name));
+        lstrcpynW(out_item->target, file_path, ARRAYSIZE(out_item->target));
+        lstrcpynW(out_item->icon_source, file_path, ARRAYSIZE(out_item->icon_source));
+        return TRUE;
+    }
+
     const wchar_t *ext = wcsrchr(file_path, L'.');
     if (ext && _wcsicmp(ext, L".lnk") == 0) {
         AsShortcutInfo sc = {0};

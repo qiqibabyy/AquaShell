@@ -23,10 +23,18 @@ static BOOL full_path(const wchar_t *path, wchar_t *out)
     return n > 0 && n < AS_PATH_CAP;
 }
 
+static BOOL plain_directory(const wchar_t *path)
+{
+    DWORD attrs = GetFileAttributesW(path);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) &&
+        !(attrs & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
 BOOL as_launchpad_is_desktop_shortcut(const wchar_t *desktop, const wchar_t *file)
 {
     wchar_t dir[AS_PATH_CAP], path[AS_PATH_CAP];
-    if (!full_path(desktop, dir) || !full_path(file, path) || !shortcut_extension(path)) return FALSE;
+    if (!full_path(desktop, dir) || !full_path(file, path) ||
+        !(plain_directory(path) || shortcut_extension(path))) return FALSE;
     wchar_t *last = wcsrchr(path, L'\\');
     if (!last || !last[1]) return FALSE;
     *last = 0;
@@ -85,6 +93,56 @@ static BOOL same_file(const BY_HANDLE_FILE_INFORMATION *a, const BY_HANDLE_FILE_
         a->nFileIndexHigh == b->nFileIndexHigh && a->nFileIndexLow == b->nFileIndexLow;
 }
 
+static int import_slot(const AsLaunchpadItem *items, int count, const wchar_t *path)
+{
+    for (int i = 0; i < count; i++) {
+        if (!items[i].desktop_shortcut[0] && _wcsicmp(items[i].icon_source, path) == 0) return i;
+    }
+    return count;
+}
+
+/* The catalog row is published before the rename so a failed save never hides the folder. */
+static BOOL import_desktop_folder(const wchar_t *store, const wchar_t *path,
+    AsLaunchpadItem **items, int *count)
+{
+    int index = import_slot(*items, *count, path);
+    int new_count = *count + (index == *count);
+    if (new_count > AS_LAUNCHPAD_STORE_MAX_ITEMS) return FALSE;
+
+    AsLaunchpadItem item;
+    wchar_t private_dir[AS_PATH_CAP], stored[AS_PATH_CAP];
+    if (!as_launchpad_store_resolve_path(path, &item) ||
+        !make_private_path(store, PathFindFileNameW(path), private_dir, stored)) return FALSE;
+    AsLaunchpadItem *next = (AsLaunchpadItem *)malloc((size_t)new_count * sizeof(*next));
+    if (!next) {
+        RemoveDirectoryW(private_dir);
+        return FALSE;
+    }
+    if (*count > 0) memcpy(next, *items, (size_t)*count * sizeof(*next));
+    lstrcpynW(item.target, stored, ARRAYSIZE(item.target));
+    lstrcpynW(item.icon_source, stored, ARRAYSIZE(item.icon_source));
+    lstrcpynW(item.desktop_shortcut, stored, ARRAYSIZE(item.desktop_shortcut));
+    next[index] = item;
+
+    BOOL moved = FALSE;
+    if (as_launchpad_store_save(store, next, new_count)) {
+        moved = MoveFileExW(path, stored, 0);
+        if (!moved && !as_launchpad_store_save(store, *items, *count)) {
+            as_log_warn("Launchpad folder move failed and the store could not be rolled back");
+        }
+    }
+    if (!moved) {
+        RemoveDirectoryW(private_dir);
+        free(next);
+        return FALSE;
+    }
+    free(*items);
+    *items = next;
+    *count = new_count;
+    SHChangeNotify(SHCNE_RMDIR, SHCNF_PATHW, path, NULL);
+    return TRUE;
+}
+
 BOOL as_launchpad_store_import_desktop_shortcut(const wchar_t *store, const wchar_t *desktop,
     const wchar_t *source, AsLaunchpadItem **items, int *count)
 {
@@ -94,14 +152,9 @@ BOOL as_launchpad_store_import_desktop_shortcut(const wchar_t *store, const wcha
     AsLaunchpadItem item;
     wchar_t path[AS_PATH_CAP];
     if (!full_path(source, path)) return FALSE;
+    if (plain_directory(path)) return import_desktop_folder(store, path, items, count);
 
-    int index = *count;
-    for (int i = 0; i < *count; i++) {
-        if (!(*items)[i].desktop_shortcut[0] && _wcsicmp((*items)[i].icon_source, path) == 0) {
-            index = i;
-            break;
-        }
-    }
+    int index = import_slot(*items, *count, path);
     int new_count = *count + (index == *count);
     if (new_count > AS_LAUNCHPAD_STORE_MAX_ITEMS) return FALSE;
     AsLaunchpadItem *next = (AsLaunchpadItem *)malloc((size_t)new_count * sizeof(*next));
@@ -206,6 +259,20 @@ static BOOL write_to_desktop(const wchar_t *desktop, const wchar_t *source,
     return FALSE;
 }
 
+static BOOL move_folder_to_desktop(const wchar_t *desktop, const wchar_t *source, wchar_t *dest)
+{
+    const wchar_t *name = PathFindFileNameW(source);
+    for (int suffix = 1; suffix <= 999; suffix++) {
+        int n = suffix == 1 ? swprintf(dest, AS_PATH_CAP, L"%ls\\%ls", desktop, name) :
+            swprintf(dest, AS_PATH_CAP, L"%ls\\%ls (%d)", desktop, name, suffix);
+        if (n <= 0 || n >= AS_PATH_CAP) return FALSE;
+        if (MoveFileExW(source, dest, 0)) return TRUE;
+        DWORD err = GetLastError();
+        if (err != ERROR_FILE_EXISTS && err != ERROR_ALREADY_EXISTS) return FALSE;
+    }
+    return FALSE;
+}
+
 static void cleanup_exported_original(const wchar_t *store, const wchar_t *file)
 {
     wchar_t root[AS_PATH_CAP], dir[AS_PATH_CAP];
@@ -226,8 +293,11 @@ BOOL as_launchpad_store_export_to_desktop(const wchar_t *store, const wchar_t *d
     const wchar_t *source = item.desktop_shortcut;
     wchar_t stem[256], dest[AS_PATH_CAP], stage[AS_PATH_CAP], stage_dir[AS_PATH_CAP];
     BOOL generated = FALSE;
+    const BOOL folder = source[0] && plain_directory(source);
 
-    if (source[0]) {
+    if (folder) {
+        stem[0] = 0;
+    } else if (source[0]) {
         lstrcpynW(stem, PathFindFileNameW(source), ARRAYSIZE(stem));
         *PathFindExtensionW(stem) = 0;
     } else {
@@ -247,12 +317,16 @@ BOOL as_launchpad_store_export_to_desktop(const wchar_t *store, const wchar_t *d
         }
     }
 
-    BOOL written = write_to_desktop(desktop, source, stem, PathFindExtensionW(source), dest);
+    BOOL written = folder ? move_folder_to_desktop(desktop, source, dest) :
+        write_to_desktop(desktop, source, stem, PathFindExtensionW(source), dest);
     if (generated) discard_private_file(stage, stage_dir);
     if (!written) return FALSE;
 
     as_launchpad_store_remove_at(items, count, index);
     if (!as_launchpad_store_save(store, items, *count)) {
+        if (folder && !MoveFileExW(dest, source, 0)) {
+            as_log_warn("Launchpad folder export could not publish the removal or move the folder back");
+        }
         memmove(items + index + 1, items + index, (size_t)(*count - index) * sizeof(*items));
         items[index] = item;
         (*count)++;
@@ -261,6 +335,6 @@ BOOL as_launchpad_store_export_to_desktop(const wchar_t *store, const wchar_t *d
     }
 
     cleanup_exported_original(store, item.desktop_shortcut);
-    SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW, dest, NULL);
+    SHChangeNotify(folder ? SHCNE_MKDIR : SHCNE_CREATE, SHCNF_PATHW, dest, NULL);
     return TRUE;
 }

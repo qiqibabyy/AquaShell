@@ -887,7 +887,7 @@ static void lp_rebuild_visible_tiles(LpState *st)
             lp_render_single_slot(st, si);
         }
         lp_show_hint_message(st,
-            L"\x76F4\x63A5\x628A\x684C\x9762\x7684 .exe / .lnk \x5FEB\x6377\x65B9\x5F0F\x62D6\x8FDB\x6765\xFF0C\x6216\x70B9\x51FB\x300C+ \x6DFB\x52A0\x5E94\x7528\x300D",
+            L"\x76F4\x63A5\x628A\x684C\x9762\x7684\x5FEB\x6377\x65B9\x5F0F\x6216\x6587\x4EF6\x5939\x62D6\x8FDB\x6765\xFF0C\x6216\x70B9\x51FB\x300C+ \x6DFB\x52A0\x5E94\x7528\x300D",
             st->vp_y + (st->vp_h + tile_h) / 2 + lp_px(st, 2));
     } else {
         lp_show_hint_message(st, NULL, 0);
@@ -1209,7 +1209,14 @@ static void lp_on_menu_select(int cmd_id, void *ctx)
         break;
     case LP_CMD_REMOVE:
         if (st->ctx_app_index >= 0 && st->ctx_app_index < st->app_count) {
-            lp_remove_item_at(st, st->ctx_app_index);
+            const wchar_t *owned = st->items[st->ctx_app_index].desktop_shortcut;
+            DWORD attrs = owned[0] ? GetFileAttributesW(owned) : INVALID_FILE_ATTRIBUTES;
+            /* A moved-in folder holds user data, so removing it hands it back to the desktop. */
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                lp_move_item_to_desktop(st, st->ctx_app_index);
+            } else {
+                lp_remove_item_at(st, st->ctx_app_index);
+            }
         }
         break;
     case LP_CMD_TO_DESKTOP:

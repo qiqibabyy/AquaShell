@@ -25,7 +25,7 @@ BOOL as_launchpad_store_load(const wchar_t *path, AsLaunchpadItem **out_items, i
 /* Atomic write to JSON (.tmp + MoveFileExW). */
 BOOL as_launchpad_store_save(const wchar_t *path, const AsLaunchpadItem *items, int count);
 
-/* Resolves a .lnk / .exe / .url / .bat / .cmd path into an AsLaunchpadItem (STA COM recommended for .lnk). */
+/* Resolves a folder or .lnk / .exe / .url / .bat / .cmd path into an AsLaunchpadItem (STA COM recommended for .lnk). */
 BOOL as_launchpad_store_resolve_path(const wchar_t *file_path, AsLaunchpadItem *out_item);
 
 /* Appends item if target+args is not already present (case-insensitive). Returns TRUE if added. */
@@ -37,7 +37,7 @@ BOOL as_launchpad_store_remove_at(AsLaunchpadItem *items, int *count, int index)
 /* Moves item from from_idx to to_idx in-place. */
 BOOL as_launchpad_store_move(AsLaunchpadItem *items, int count, int from_idx, int to_idx);
 
-/* Desktop moves use the personal Desktop path. Mutate the list only after a safe transfer. */
+/* Desktop moves cover shortcuts and folders on the personal Desktop path. Mutate the list only after a safe transfer. */
 BOOL as_launchpad_is_desktop_shortcut(const wchar_t *desktop, const wchar_t *file);
 BOOL as_launchpad_store_import_desktop_shortcut(const wchar_t *store, const wchar_t *desktop,
     const wchar_t *source, AsLaunchpadItem **items, int *count);

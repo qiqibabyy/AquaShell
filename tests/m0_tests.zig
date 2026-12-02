@@ -1182,6 +1182,31 @@ test "Launchpad moves desktop shortcuts both ways, persists the move and preserv
     defer if (reopened) |list| std.c.free(list);
     try testing.expect(c.as_launchpad_store_load(store, @ptrCast(&reopened), &count) != 0);
     try testing.expectEqual(@as(c_int, 0), count);
+
+    const folder = try std.fmt.allocPrint(alloc, "{s}\\Desktop\\Folder", .{root});
+    defer alloc.free(folder);
+    const folder_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, folder);
+    defer alloc.free(folder_w);
+    try testing.expect(c.as_launchpad_is_desktop_shortcut(desktop, folder_w) != 0);
+    try testing.expect(c.as_launchpad_store_import_desktop_shortcut(store, desktop, folder_w, @ptrCast(&reopened), &count) != 0);
+    try testing.expectEqual(@as(c_int, 1), count);
+    try testing.expectError(error.FileNotFound, sandbox.access("Desktop\\Folder", .{}));
+    try testing.expectEqualSlices(u16, L("Folder"), std.mem.sliceTo(&reopened.?[0].name, 0));
+    const held = try std.unicode.utf16LeToUtf8Alloc(alloc, std.mem.sliceTo(&reopened.?[0].desktop_shortcut, 0));
+    defer alloc.free(held);
+    const held_file = try std.fmt.allocPrint(alloc, "{s}\\Website.url", .{held});
+    defer alloc.free(held_file);
+    const held_data = try std.fs.cwd().readFileAlloc(alloc, held_file, 1024);
+    defer alloc.free(held_data);
+    try testing.expectEqualStrings(other, held_data);
+
+    try sandbox.makeDir("Desktop\\Folder");
+    try testing.expect(c.as_launchpad_store_export_to_desktop(store, desktop, reopened, &count, 0) != 0);
+    try testing.expectEqual(@as(c_int, 0), count);
+    try testing.expectError(error.FileNotFound, std.fs.cwd().access(held, .{}));
+    const back = try sandbox.readFileAlloc(alloc, "Desktop\\Folder (2)\\Website.url", 1024);
+    defer alloc.free(back);
+    try testing.expectEqualStrings(other, back);
 }
 
 test "milestone 7 file index excludes build dirs, walks temp tree, roundtrips binary cache, and queries by name + pinyin" {
