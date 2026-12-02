@@ -91,7 +91,6 @@ BOOL as_bitmap_save_png_file_sta(const AsBitmap *bmp, const wchar_t *path);
 AsBitmap *as_bitmap_from_hicon(HICON icon, int target_px);
 AsBitmap *as_bitmap_from_hicon_sta(HICON icon, int target_px);
 AsBitmap *as_bitmap_from_hbitmap_sta(HBITMAP bitmap, int target_px);
-AsBitmap *as_bitmap_from_opaque_hbitmap_sta(HBITMAP bitmap);
 void as_bitmap_destroy(AsBitmap *bmp);
 SIZE as_bitmap_size(const AsBitmap *bmp);
 /* Alpha-blend a bitmap at its own size onto a GDI DC */

@@ -612,29 +612,19 @@ extern "C" BOOL as_bitmap_save_png_file(const AsBitmap *bmp, const wchar_t *path
     return bitmap_save_png_with_wic(g_rc.wic_factory, bmp, path);
 }
 
-static AsBitmap *bitmap_from_hbitmap_sta(HBITMAP bitmap, int target_px, WICBitmapAlphaChannelOption alpha)
+extern "C" AsBitmap *as_bitmap_from_hbitmap_sta(HBITMAP bitmap, int target_px)
 {
     IWICImagingFactory *wic = nullptr;
     if (!bitmap || FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
             __uuidof(IWICImagingFactory), (void **)&wic))) return nullptr;
     IWICBitmap *source = nullptr;
     AsBitmap *result = nullptr;
-    if (SUCCEEDED(wic->CreateBitmapFromHBITMAP(bitmap, nullptr, alpha, &source))) {
+    if (SUCCEEDED(wic->CreateBitmapFromHBITMAP(bitmap, nullptr, WICBitmapUsePremultipliedAlpha, &source))) {
         result = bitmap_from_wic_source_ex(wic, source, target_px);
         source->Release();
     }
     wic->Release();
     return result;
-}
-
-extern "C" AsBitmap *as_bitmap_from_hbitmap_sta(HBITMAP bitmap, int target_px)
-{
-    return bitmap_from_hbitmap_sta(bitmap, target_px, WICBitmapUsePremultipliedAlpha);
-}
-
-extern "C" AsBitmap *as_bitmap_from_opaque_hbitmap_sta(HBITMAP bitmap)
-{
-    return bitmap_from_hbitmap_sta(bitmap, 0, WICBitmapIgnoreAlpha);
 }
 
 extern "C" AsBitmap *as_bitmap_load_file_sta(const wchar_t *path)

@@ -143,35 +143,6 @@ static HBITMAP wallpaper_thumbnail(const wchar_t *path)
     return bitmap;
 }
 
-HBITMAP as_surface_wallpaper_thumbnail(HMONITOR monitor)
-{
-    IDesktopWallpaper *wallpaper = NULL;
-    if (FAILED(CoCreateInstance(&k_clsid_desktop_wallpaper, NULL, CLSCTX_ALL,
-            &k_iid_desktop_wallpaper, (void **)&wallpaper)) || !wallpaper) return NULL;
-
-    MONITORINFO info = {0};
-    info.cbSize = sizeof(info);
-    UINT count = 0;
-    LPWSTR path = NULL;
-    if (GetMonitorInfoW(monitor, &info) && SUCCEEDED(IDesktopWallpaper_GetMonitorDevicePathCount(wallpaper, &count))) {
-        for (UINT i = 0; i < count; i++) {
-            LPWSTR id = NULL;
-            RECT rect;
-            if (FAILED(IDesktopWallpaper_GetMonitorDevicePathAt(wallpaper, i, &id)) || !id) continue;
-            BOOL same = SUCCEEDED(IDesktopWallpaper_GetMonitorRECT(wallpaper, id, &rect)) &&
-                EqualRect(&rect, &info.rcMonitor);
-            if (same) IDesktopWallpaper_GetWallpaper(wallpaper, id, &path);
-            CoTaskMemFree(id);
-            if (same) break;
-        }
-    }
-    if (!path) IDesktopWallpaper_GetWallpaper(wallpaper, NULL, &path);
-    HBITMAP bitmap = wallpaper_thumbnail(path);
-    CoTaskMemFree(path);
-    IDesktopWallpaper_Release(wallpaper);
-    return bitmap;
-}
-
 static float sample_wallpaper_luma(RECT region)
 {
     IDesktopWallpaper *dw = NULL;

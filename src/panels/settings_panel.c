@@ -487,7 +487,7 @@ void sp_set_page(SpState *st, AsSettingsPage page)
     st->scroll = 0;
     SetRectEmpty(&st->pin_drop_rect);
     st->focus_id = 0;
-    if (page == AS_SETTINGS_PAGE_APPEARANCE) sp_preview_wallpaper_request(st, FALSE);
+    if (page == AS_SETTINGS_PAGE_APPEARANCE) sp_preview_wallpaper_load(st);
     sp_icons_request(st);
     if (st->capture) sp_capture_end(st);
     memset(&st->drag, 0, sizeof(st->drag));
@@ -987,14 +987,10 @@ static LRESULT CALLBACK sp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         const RECT *r = (const RECT *)lparam;
         SetWindowPos(hwnd, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
         sp_icons_request(st);
-        if (st->page == AS_SETTINGS_PAGE_APPEARANCE) sp_preview_wallpaper_request(st, FALSE);
         sp_invalidate(st);
         return 0;
     }
     case WM_SETTINGCHANGE:
-        if (wparam == SPI_SETDESKWALLPAPER && st->page == AS_SETTINGS_PAGE_APPEARANCE)
-            sp_preview_wallpaper_request(st, TRUE);
-        /* fall through */
     case WM_POWERBROADCAST:
     case WM_DWMCOLORIZATIONCOLORCHANGED:
         sp_apply_theme(st);
@@ -1147,9 +1143,6 @@ static LRESULT CALLBACK sp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
     case k_sp_msg_icons_ready:
         sp_invalidate(st);
         return 0;
-    case k_sp_msg_wallpaper_ready:
-        sp_preview_wallpaper_ready(st);
-        return 0;
     case AS_MSG_SETTINGS_SHOW_PAGE:
         sp_show_page(st, (int)(INT_PTR)wparam);
         return 0;
@@ -1285,6 +1278,7 @@ int as_panel_settings_run(HINSTANCE instance, const char *initial_page)
     sp_reload_runtime(st);
     as_taskbar_third_party_detected(st->third_party, ARRAYSIZE(st->third_party));
     sp_load_logo(st);
+    if (st->page == AS_SETTINGS_PAGE_APPEARANCE) sp_preview_wallpaper_load(st);
     g_sp = st;
 
     if (!sp_create_window(st, TRUE)) {
@@ -1297,7 +1291,6 @@ int as_panel_settings_run(HINSTANCE instance, const char *initial_page)
     SetTimer(st->hwnd, k_sp_timer_poll, 1000, NULL);
     sp_register_pin_drop(st);
     sp_icons_request(st);
-    if (st->page == AS_SETTINGS_PAGE_APPEARANCE) sp_preview_wallpaper_request(st, FALSE);
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
@@ -1528,11 +1521,6 @@ static BOOL test_capture_settings(SpState *st)
     as_config_init_defaults(&st->cfg);
     sp_refresh_pin_validity(st);
     sp_load_logo(st);
-    HBITMAP thumbnail = as_surface_wallpaper_thumbnail(MonitorFromWindow(st->hwnd, MONITOR_DEFAULTTOPRIMARY));
-    if (thumbnail) {
-        sp_preview_wallpaper_set(st, as_bitmap_from_opaque_hbitmap_sta(thumbnail));
-        DeleteObject(thumbnail);
-    }
     st->client_w = w;
     st->client_h = h;
     const AsSettingsPage pages[] = {AS_SETTINGS_PAGE_APPEARANCE, AS_SETTINGS_PAGE_DOCK, AS_SETTINGS_PAGE_GENERAL};
@@ -1664,6 +1652,7 @@ BOOL as_panel_settings_selftest(HINSTANCE instance, UINT dpi, BOOL dark)
     }
     if (ok && !test_appearance_materials(st)) { ok = FALSE; fail = 13; }
     if (ok && !test_preset_carousel(st)) { ok = FALSE; fail = 14; }
+    if (ok && !sp_preview_wallpaper_load(st)) { ok = FALSE; fail = 15; }
     if (ok && !test_capture_settings(st)) { ok = FALSE; fail = 12; }
     if (!ok) as_log_error("settings selftest failed at step %d (dpi %u, dark %d)", fail, st->dpi, (int)dark);
     sp_destroy(st);

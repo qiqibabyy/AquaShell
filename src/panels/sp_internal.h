@@ -36,7 +36,6 @@ enum {
     k_sp_timer_preview_send = 5,
     k_sp_timer_preview_commit = 6,
     k_sp_timer_search_flash = 7,
-    k_sp_msg_wallpaper_ready = WM_APP + 81,
     k_sp_msg_icons_ready = WM_APP + 82,
     k_sp_test_hotkey_id = 0x7F31
 };
@@ -162,8 +161,7 @@ typedef struct SpState {
     AsBitmap *wallpaper;
     AsBitmap *wallpaper_blur;
     AsBitmap *wallpaper_acrylic;
-    HMONITOR wallpaper_monitor;
-    struct SpWallpaperJob *wallpaper_job;
+    BOOL wallpaper_load_attempted;
     RECT pin_drop_rect;
     BOOL pin_drag_hover;
     AsTsfInput *settings_search_tsf;
@@ -206,10 +204,8 @@ void sp_commit(SpState *st);
 void sp_preview_change(SpState *st, unsigned flags, BOOL final);
 void sp_preview_cancel(SpState *st);
 void sp_set_page(SpState *st, AsSettingsPage page);
-void sp_preview_wallpaper_request(SpState *st, BOOL refresh);
+BOOL sp_preview_wallpaper_load(SpState *st);
 void sp_preview_wallpaper_close(SpState *st);
-void sp_preview_wallpaper_set(SpState *st, AsBitmap *wallpaper);
-void sp_preview_wallpaper_ready(SpState *st);
 void sp_settings_search_init(SpState *st);
 void sp_settings_search_focus(SpState *st, BOOL focused);
 BOOL sp_settings_search_sidebar(SpState *st);

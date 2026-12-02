@@ -1,87 +1,28 @@
 #include "sp_widgets.h"
-#include "../ui/surface_env.h"
-#include <objbase.h>
+#include "../core/paths.h"
 #include <math.h>
-#include <stdlib.h>
 #include <stdio.h>
 #include <wchar.h>
 
-typedef struct SpWallpaperJob {
-    volatile LONG refs, ready;
-    HWND hwnd;
-    HMONITOR monitor;
-    AsBitmap *bitmap;
-} SpWallpaperJob;
-
-static void wallpaper_release(SpWallpaperJob *job)
+BOOL sp_preview_wallpaper_load(SpState *st)
 {
-    if (job && InterlockedDecrement(&job->refs) == 0) {
-        as_bitmap_destroy(job->bitmap);
-        free(job);
-    }
-}
-
-static DWORD WINAPI wallpaper_worker(void *arg)
-{
-    SpWallpaperJob *job = (SpWallpaperJob *)arg;
-    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-    if (SUCCEEDED(hr)) {
-        HBITMAP thumb = as_surface_wallpaper_thumbnail(job->monitor);
-        if (thumb) {
-            job->bitmap = as_bitmap_from_opaque_hbitmap_sta(thumb);
-            DeleteObject(thumb);
+    if (!st->wallpaper_load_attempted) {
+        st->wallpaper_load_attempted = TRUE;
+        wchar_t path[AS_PATH_CAP];
+        if (as_paths_asset_file(L"appearance-preview.jpg", path, ARRAYSIZE(path))) {
+            st->wallpaper = as_bitmap_load_file(path);
+            st->wallpaper_blur = as_bitmap_blur(st->wallpaper, 5.0f);
+            st->wallpaper_acrylic = as_bitmap_blur(st->wallpaper, 14.0f);
         }
-        CoUninitialize();
     }
-    InterlockedExchange(&job->ready, 1);
-    PostMessageW(job->hwnd, k_sp_msg_wallpaper_ready, 0, 0);
-    wallpaper_release(job);
-    return 0;
-}
-
-void sp_preview_wallpaper_request(SpState *st, BOOL refresh)
-{
-    if (st->selftest || !st->hwnd) return;
-    HMONITOR monitor = MonitorFromWindow(st->hwnd, MONITOR_DEFAULTTONEAREST);
-    if (!refresh && st->wallpaper_monitor == monitor) return;
-    SpWallpaperJob *job = (SpWallpaperJob *)calloc(1, sizeof(*job));
-    if (!job) return;
-    job->refs = 2;
-    job->hwnd = st->hwnd;
-    job->monitor = monitor;
-    HANDLE thread = CreateThread(NULL, 0, wallpaper_worker, job, 0, NULL);
-    if (!thread) { free(job); return; }
-    CloseHandle(thread);
-    wallpaper_release(st->wallpaper_job);
-    st->wallpaper_job = job;
-    st->wallpaper_monitor = monitor;
-}
-
-void sp_preview_wallpaper_set(SpState *st, AsBitmap *wallpaper)
-{
-    as_bitmap_destroy(st->wallpaper);
-    as_bitmap_destroy(st->wallpaper_blur);
-    as_bitmap_destroy(st->wallpaper_acrylic);
-    st->wallpaper = wallpaper;
-    st->wallpaper_blur = as_bitmap_blur(wallpaper, 2.5f);
-    st->wallpaper_acrylic = as_bitmap_blur(wallpaper, 7.0f);
-}
-
-void sp_preview_wallpaper_ready(SpState *st)
-{
-    SpWallpaperJob *job = st->wallpaper_job;
-    if (!job || !InterlockedCompareExchange(&job->ready, 0, 0)) return;
-    sp_preview_wallpaper_set(st, job->bitmap);
-    job->bitmap = NULL;
-    st->wallpaper_job = NULL;
-    wallpaper_release(job);
-    sp_invalidate(st);
+    return st->wallpaper && st->wallpaper_blur && st->wallpaper_acrylic;
 }
 
 void sp_preview_wallpaper_close(SpState *st)
 {
-    wallpaper_release(st->wallpaper_job);
-    sp_preview_wallpaper_set(st, NULL);
+    as_bitmap_destroy(st->wallpaper);
+    as_bitmap_destroy(st->wallpaper_blur);
+    as_bitmap_destroy(st->wallpaper_acrylic);
 }
 
 typedef struct {
