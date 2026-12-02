@@ -1478,6 +1478,38 @@ static BOOL test_appearance_materials(SpState *st)
         st->cfg.appearance.dock.material == AS_MAT_LIQUID_GLASS && st->cfg.appearance.dock.opacity == 18;
 }
 
+static BOOL test_preset_carousel(SpState *st)
+{
+    enum { row = 1 };
+    sp_set_page(st, AS_SETTINGS_PAGE_DOCK);
+    sp_set_page(st, AS_SETTINGS_PAGE_APPEARANCE);
+    st->scroll = S(st, 300);
+    ui_pass(st, UI_MEASURE);
+    const float *bounds = st->hscroll_rc[row];
+    float x_right = bounds[0] + bounds[2] - S(st, 9);
+    float x_left = bounds[0] + S(st, 9);
+    float y = bounds[1] + S(st, 54);
+    if (st->hscroll_max[row] <= 0) return FALSE;
+    char preset[sizeof(st->cfg.appearance.preset)];
+    memcpy(preset, st->cfg.appearance.preset, sizeof(preset));
+
+    test_click(st, x_left, y);
+    if (st->hscroll[row] != 0 || strcmp(preset, st->cfg.appearance.preset) != 0) return FALSE;
+    test_click(st, x_right, y);
+    if (st->hscroll[row] <= 0 || strcmp(preset, st->cfg.appearance.preset) != 0) return FALSE;
+    for (int i = 0; i < AS_BUILTIN_PRESET_COUNT; i++) {
+        if (st->hscroll[row] == st->hscroll_max[row]) break;
+        test_click(st, x_right, y);
+    }
+    if (st->hscroll[row] != st->hscroll_max[row] || strcmp(preset, st->cfg.appearance.preset) != 0) return FALSE;
+    ui_pass(st, UI_MEASURE);
+    const SpMark *add = sp_find_mark(st, L"\u5b58\u4e3a\u9884\u8bbe");
+    if (!add || add->x < bounds[0] - 0.5f || add->x + add->w > bounds[0] + bounds[2] + 0.5f) return FALSE;
+
+    test_click(st, x_left, y);
+    return st->hscroll[row] < st->hscroll_max[row] && strcmp(preset, st->cfg.appearance.preset) == 0;
+}
+
 static BOOL test_capture_settings(SpState *st)
 {
     wchar_t folder[AS_PATH_CAP];
@@ -1631,6 +1663,7 @@ BOOL as_panel_settings_selftest(HINSTANCE instance, UINT dpi, BOOL dark)
         if (st->cfg.dock.pinned_count != count) { ok = FALSE; fail = 10; }
     }
     if (ok && !test_appearance_materials(st)) { ok = FALSE; fail = 13; }
+    if (ok && !test_preset_carousel(st)) { ok = FALSE; fail = 14; }
     if (ok && !test_capture_settings(st)) { ok = FALSE; fail = 12; }
     if (!ok) as_log_error("settings selftest failed at step %d (dpi %u, dark %d)", fail, st->dpi, (int)dark);
     sp_destroy(st);

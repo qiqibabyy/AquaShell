@@ -746,6 +746,23 @@ int ui_preset_cards(SpState *st, int key, const wchar_t *const *names, int n, in
     st->hscroll_rc[key][0] = vx; st->hscroll_rc[key][1] = top; st->hscroll_rc[key][2] = vw; st->hscroll_rc[key][3] = h;
     float sx = sp_anim_track(&st->anim, list_akey(key, 999), st->hscroll[key], 0.16f, SP_EASE_OUT);
     float cy = top + S(st, 14);
+    /* The chevrons are drawn over the cards, so their hit targets need first
+       refusal in the click pass. Keep both IDs stable as the scroll changes. */
+    float r = S(st, 13);
+    float bx[2] = {vx - S(st, 4), vx + vw - r * 2 + S(st, 4)};
+    float by = cy + ch / 2 - r;
+    BOOL can_scroll[2] = {st->hscroll[key] > 0.5f, st->hscroll[key] < max_scroll - 0.5f};
+    BOOL arrow_hover[2] = {FALSE, FALSE};
+    if (max_scroll > 0) {
+        for (int side = 0; side < 2; side++) {
+            BOOL pressed = ui_item(st, bx[side], by, r * 2, r * 2, &arrow_hover[side]);
+            ui_focus_shape(st, bx[side], by, r * 2, r * 2, r);
+            if (pressed && can_scroll[side]) {
+                float delta = (side == 0 ? -1.0f : 1.0f) * (cw + gap) * 2;
+                st->hscroll[key] = fmaxf(0.0f, fminf(max_scroll, st->hscroll[key] + delta));
+            }
+        }
+    }
     int clicked = -1;
     if (painting(st)) as_canvas_push_clip(st->canvas, vx - S(st, 4), top, vw + S(st, 8), h);
     for (int i = 0; i < total_n; i++) {
@@ -764,8 +781,9 @@ int ui_preset_cards(SpState *st, int key, const wchar_t *const *names, int n, in
             if (x < vx) st->hscroll[key] -= vx - x;
             else if (x + cw > vx + vw) st->hscroll[key] += x + cw - (vx + vw);
         }
-        if (!painting(st) || x + cw < vx - S(st, 8) || x > vx + vw + S(st, 8)) continue;
         BOOL is_add = i == n;
+        if (is_add) sp_mark(st, add_label, st->last_id, x, cy, cw, ch);
+        if (!painting(st) || x + cw < vx - S(st, 8) || x > vx + vw + S(st, 8)) continue;
         if (is_add) {
             as_canvas_round_rect(st->canvas, x, cy, cw, ch, S(st, 10), hover ? st->pal.btn_hover : sp_alpha(st->pal.btn, 0.6f),
                 sp_alpha(st->pal.text, 0.18f), S(st, 1));
@@ -785,25 +803,14 @@ int ui_preset_cards(SpState *st, int key, const wchar_t *const *names, int n, in
             sp_style(st, 12, sel ? 600 : 400, sel ? st->pal.text : st->pal.sub, AS_TEXT_ALIGN_CENTER));
     }
     if (painting(st)) as_canvas_pop_clip(st->canvas);
-    /* Edge chevrons when the row overflows */
-    if (max_scroll > 0) {
-        float r = S(st, 13);
+    if (painting(st) && max_scroll > 0) {
         for (int side = 0; side < 2; side++) {
-            BOOL can = side == 0 ? st->hscroll[key] > 0.5f : st->hscroll[key] < max_scroll - 0.5f;
-            float bx = side == 0 ? vx - S(st, 4) : vx + vw - r * 2 + S(st, 4);
-            float by = cy + ch / 2 - r;
-            if (!can) continue;
-            BOOL hover = FALSE;
-            if (ui_item(st, bx, by, r * 2, r * 2, &hover)) {
-                st->hscroll[key] += (side == 0 ? -1.0f : 1.0f) * (cw + gap) * 2;
-                if (st->hscroll[key] < 0) st->hscroll[key] = 0;
-                if (st->hscroll[key] > max_scroll) st->hscroll[key] = max_scroll;
-            }
-            if (painting(st)) {
-                sp_draw_shadow(st, bx, by, r * 2, r * 2, r, S(st, 3));
-                as_canvas_round_rect(st->canvas, bx, by, r * 2, r * 2, r, hover ? st->pal.btn_hover : st->pal.popover, st->pal.border, S(st, 1));
-                draw_glyph(st, bx, by, r * 2, r * 2, side == 0 ? 0xE76B : 0xE76C, 10, st->pal.text);
-            }
+            BOOL enabled = can_scroll[side];
+            if (enabled) sp_draw_shadow(st, bx[side], by, r * 2, r * 2, r, S(st, 3));
+            AsColor bg = enabled && arrow_hover[side] ? st->pal.btn_hover : st->pal.popover;
+            AsColor fg = enabled ? st->pal.sub : sp_alpha(st->pal.sub, 0.45f);
+            as_canvas_round_rect(st->canvas, bx[side], by, r * 2, r * 2, r, bg, st->pal.border, S(st, 1));
+            draw_glyph(st, bx[side], by, r * 2, r * 2, side == 0 ? 0xE76B : 0xE76C, 10, fg);
         }
     }
     return clicked;
