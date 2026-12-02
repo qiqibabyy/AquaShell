@@ -29,6 +29,7 @@ const c = @cImport({
     @cInclude("panels/settings_panel.h");
     @cInclude("panels/sp_anim.h");
     @cInclude("status/menu_status.h");
+    @cInclude("status/wifi_networks.h");
     @cInclude("ui/dock_drop.h");
     @cInclude("ui/dock_metrics.h");
     @cInclude("ui/surface_style.h");
@@ -66,6 +67,46 @@ test "cli parser recognizes quit, recover, selftest, autostart, and unknown flag
     const argv_unknown = [_][*:0]const u16{ L("AquaShell.exe"), L("--bogus") };
     const parsed_unknown = c.as_cli_parse(@intCast(argv_unknown.len), @ptrCast(&argv_unknown));
     try testing.expect(parsed_unknown.unknown_arg != 0);
+}
+
+test "wifi profile xml escapes names and keys and rejects unsupported security" {
+    var net = std.mem.zeroes(c.AsWifiNetwork);
+    const ssid = L("Tom & Jerry's");
+    @memcpy(net.ssid[0..ssid.len], ssid);
+    const raw = "Tom & Jerry's";
+    @memcpy(net.ssid_bytes[0..raw.len], raw);
+    net.ssid_len = raw.len;
+    net.secured = 1;
+    net.auth = 7;
+    net.cipher = 4;
+
+    var xml: [4096]u16 = undefined;
+    try testing.expect(c.as_wifi_build_profile_xml(&net, L("pa<ss>word"), 1, &xml, xml.len) != 0);
+    const len = std.mem.indexOfScalar(u16, &xml, 0).?;
+    const out = try std.unicode.utf16LeToUtf8Alloc(testing.allocator, xml[0..len]);
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "<name>Tom &amp; Jerry&apos;s</name>") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "<hex>546F6D2026204A6572727927") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "<authentication>WPA2PSK</authentication><encryption>AES</encryption>") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "<keyMaterial>pa&lt;ss&gt;word</keyMaterial>") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "<connectionMode>auto</connectionMode>") != null);
+
+    try testing.expect(c.as_wifi_build_profile_xml(&net, L("short"), 1, &xml, xml.len) == 0);
+    net.auth = 6;
+    try testing.expect(c.as_wifi_build_profile_xml(&net, L("longenough"), 1, &xml, xml.len) == 0);
+
+    net.secured = 0;
+    try testing.expect(c.as_wifi_build_profile_xml(&net, null, 0, &xml, xml.len) != 0);
+    const len2 = std.mem.indexOfScalar(u16, &xml, 0).?;
+    const out2 = try std.unicode.utf16LeToUtf8Alloc(testing.allocator, xml[0..len2]);
+    defer testing.allocator.free(out2);
+    try testing.expect(std.mem.indexOf(u8, out2, "<authentication>open</authentication><encryption>none</encryption>") != null);
+    try testing.expect(std.mem.indexOf(u8, out2, "sharedKey") == null);
+    try testing.expect(std.mem.indexOf(u8, out2, "<connectionMode>manual</connectionMode>") != null);
+
+    try testing.expectEqual(@as(c_int, 4), c.as_wifi_signal_bars(90));
+    try testing.expectEqual(@as(c_int, 1), c.as_wifi_signal_bars(10));
+    try testing.expectEqual(@as(c_int, 0), c.as_wifi_signal_bars(0));
 }
 
 test "dpi scaling handles 100% and 150% DPI accurately" {

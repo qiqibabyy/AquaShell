@@ -3,7 +3,9 @@
 #include "../render/render.h"
 #include "../status/menu_status.h"
 #include "../status/system_controls.h"
+#include "../status/wifi_networks.h"
 #include <windowsx.h>
+#include <imm.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,7 +14,11 @@
 enum {
     WM_CC_PROBE_DONE = WM_APP + 10,
     WM_CC_WIFI_DONE  = WM_APP + 11,
+    WM_CC_SCAN_DONE  = WM_APP + 20,
+    WM_CC_JOIN_DONE  = WM_APP + 21,
+    WM_CC_LEAVE_DONE = WM_APP + 22,
     k_cc_timer_sync  = 1,
+    k_cc_timer_caret = 2,
     CC_HIT_WIFI      = 1,
     CC_HIT_BT        = 2,
     CC_HIT_FOCUS     = 3,
@@ -22,8 +28,23 @@ enum {
     CC_HIT_VOLUME    = 7,
     CC_HIT_LINK_DISP = 8,
     CC_HIT_LINK_SND  = 9,
-    CC_HIT_LINK_PWR  = 10
+    CC_HIT_LINK_PWR  = 10,
+    CC_HIT_WIFI_MORE = 11,
+    CC_HIT_W_BACK    = 12,
+    CC_HIT_W_SWITCH  = 13,
+    CC_HIT_W_SETTINGS = 14,
+    CC_HIT_W_CHECK   = 15,
+    CC_HIT_W_FIELD   = 16,
+    CC_HIT_W_EYE     = 17,
+    CC_HIT_W_PRIMARY = 18,
+    CC_HIT_W_SECONDARY = 19,
+    CC_HIT_W_ROW     = 100,
+    CC_ROW_SLOTS     = 8,
+    CC_PASSWORD_CAP  = 64
 };
+
+typedef enum { CC_PAGE_MAIN = 0, CC_PAGE_WIFI } CcPage;
+typedef enum { CC_EXP_ACTIONS = 0, CC_EXP_PASSWORD, CC_EXP_BUSY } CcExpandMode;
 
 typedef struct {
     HWND hwnd;
@@ -51,9 +72,40 @@ typedef struct {
     AsVisual *v_link_disp;
     AsVisual *v_link_snd;
     AsVisual *v_link_pwr;
+    AsVisual *v_tile_wifi_more;
+
+    AsVisual *v_w_back;
+    AsVisual *v_w_title;
+    AsVisual *v_w_scan;
+    AsVisual *v_w_switch;
+    AsVisual *v_w_empty;
+    AsVisual *v_w_rows[CC_ROW_SLOTS];
+    AsVisual *v_w_msg;
+    AsVisual *v_w_check;
+    AsVisual *v_w_field;
+    AsVisual *v_w_eye;
+    AsVisual *v_w_primary;
+    AsVisual *v_w_secondary;
+    AsVisual *v_w_sep;
+    AsVisual *v_w_settings;
 
     RECT rc_bright_slider;
     RECT rc_vol_slider;
+
+    CcPage page;
+    AsWifiNetwork nets[AS_WIFI_MAX_NETWORKS];
+    int net_count;        /* -1 = no wireless adapter */
+    BOOL scanning;
+    LONG scan_gen;
+    int scroll;
+    int slot_net[CC_ROW_SLOTS];
+    wchar_t sel_ssid[33]; /* expanded row, empty when none */
+    CcExpandMode exp_mode;
+    wchar_t exp_msg[64];
+    wchar_t password[CC_PASSWORD_CAP + 1];
+    BOOL show_password;
+    BOOL auto_connect;
+    BOOL caret_on;
 
     AsRadioState wifi_state;
     AsRadioState bt_state;
@@ -139,6 +191,84 @@ static DWORD WINAPI cc_wifi_toggle_thread(LPVOID param)
     return 0;
 }
 
+typedef struct {
+    HWND hwnd;
+    LONG gen;
+    BOOL full;
+} WifiScanJob;
+
+typedef struct {
+    LONG gen;
+    BOOL final;
+    int count;
+    AsWifiNetwork nets[AS_WIFI_MAX_NETWORKS];
+} WifiScanResult;
+
+static void cc_post_scan(HWND hwnd, LONG gen, BOOL final, DWORD wait_ms)
+{
+    WifiScanResult *res = (WifiScanResult *)calloc(1, sizeof(WifiScanResult));
+    if (!res) return;
+    res->gen = gen;
+    res->final = final;
+    res->count = as_wifi_list_networks(res->nets, AS_WIFI_MAX_NETWORKS, wait_ms);
+    if (!IsWindow(hwnd) || !PostMessageW(hwnd, WM_CC_SCAN_DONE, 0, (LPARAM)res)) free(res);
+}
+
+static DWORD WINAPI cc_wifi_scan_thread(LPVOID param)
+{
+    WifiScanJob *job = (WifiScanJob *)param;
+    cc_post_scan(job->hwnd, job->gen, !job->full, 0);
+    if (job->full) cc_post_scan(job->hwnd, job->gen, TRUE, 4000);
+    free(job);
+    return 0;
+}
+
+typedef struct {
+    HWND hwnd;
+    AsWifiNetwork net;
+    wchar_t password[CC_PASSWORD_CAP + 1];
+    BOOL auto_connect;
+} WifiJoinJob;
+
+static DWORD WINAPI cc_wifi_join_thread(LPVOID param)
+{
+    WifiJoinJob *job = (WifiJoinJob *)param;
+    BOOL had_key = job->password[0] != L'\0';
+    AsWifiConnectResult r = as_wifi_connect(&job->net, had_key ? job->password : NULL, job->auto_connect);
+    SecureZeroMemory(job->password, sizeof(job->password));
+    if (IsWindow(job->hwnd)) PostMessageW(job->hwnd, WM_CC_JOIN_DONE, (WPARAM)r, (LPARAM)had_key);
+    free(job);
+    return 0;
+}
+
+static DWORD WINAPI cc_wifi_leave_thread(LPVOID param)
+{
+    HWND hwnd = (HWND)param;
+    BOOL ok = as_wifi_disconnect();
+    if (ok) Sleep(600);
+    if (IsWindow(hwnd)) PostMessageW(hwnd, WM_CC_LEAVE_DONE, (WPARAM)ok, 0);
+    return 0;
+}
+
+static void cc_start_thread(LPTHREAD_START_ROUTINE fn, void *job)
+{
+    HANDLE th = CreateThread(NULL, 0, fn, job, 0, NULL);
+    if (th) CloseHandle(th);
+    else free(job);
+}
+
+static void cc_start_scan(CcState *st, BOOL full)
+{
+    if (st->selftest_mode) return;
+    WifiScanJob *job = (WifiScanJob *)calloc(1, sizeof(WifiScanJob));
+    if (!job) return;
+    job->hwnd = st->hwnd;
+    job->gen = ++st->scan_gen;
+    job->full = full;
+    if (full) st->scanning = TRUE;
+    cc_start_thread(cc_wifi_scan_thread, job);
+}
+
 static void cc_compute_position(CcState *st, int w, int h, int *out_x, int *out_y)
 {
     HMONITOR mon = MonitorFromPoint(st->anchor_phys, MONITOR_DEFAULTTONEAREST);
@@ -159,10 +289,76 @@ static void cc_compute_position(CcState *st, int w, int h, int *out_x, int *out_
     *out_y = top;
 }
 
-static void cc_render_all(CcState *st)
+static void cc_apply_frame(CcState *st, int win_w, int win_h)
 {
-    if (!st || !st->win) return;
+    if (win_w != st->win_w || win_h != st->win_h) {
+        st->win_w = win_w;
+        st->win_h = win_h;
+        int wx = 0, wy = 0;
+        cc_compute_position(st, win_w, win_h, &wx, &wy);
+        SetWindowPos(st->hwnd, HWND_TOPMOST, wx, wy, win_w, win_h, SWP_NOACTIVATE);
+    }
 
+    AsColor acrylic_tint = st->dark ? as_rgba(30, 30, 34, 208) : as_rgba(246, 246, 248, 214);
+    as_window_set_acrylic(st->win, acrylic_tint, st->dark, AS_CORNER_ROUND);
+
+    AsColor bg_fill = as_window_has_acrylic(st->win)
+        ? as_rgba(0, 0, 0, 0)
+        : (st->dark ? as_rgba(32, 32, 36, 248) : as_rgba(248, 248, 250, 248));
+    AsColor bg_bd = st->dark ? as_rgba(255, 255, 255, 44) : as_rgba(0, 0, 0, 28);
+    as_visual_render_round_rect_in_canvas(
+        st->v_bg, win_w, win_h, 0.0f, 0.0f, (float)win_w, (float)win_h,
+        (float)cc_px(st, 12), bg_fill, bg_bd, 1.0f);
+    as_visual_set_transform(st->v_bg, 0.0f, 0.0f, 1.0f, 1.0f);
+}
+
+static void cc_show(AsVisual *v, BOOL on)
+{
+    as_visual_set_visible(v, on);
+    if (!on) as_visual_set_hit_box(v, -1, (RECT){0});
+}
+
+static void cc_show_main(CcState *st, BOOL on)
+{
+    AsVisual *vs[] = {
+        st->v_tile_wifi, st->v_tile_wifi_more, st->v_tile_bt, st->v_tile_focus, st->v_tile_dark,
+        st->v_bright_hdr, st->v_bright_val, st->v_bright_slider, st->v_vol_hdr, st->v_vol_val,
+        st->v_vol_mute, st->v_vol_slider, st->v_sep, st->v_link_disp, st->v_link_snd, st->v_link_pwr
+    };
+    for (size_t i = 0; i < ARRAYSIZE(vs); i++) cc_show(vs[i], on);
+}
+
+static void cc_show_wifi(CcState *st, BOOL on)
+{
+    AsVisual *vs[] = {
+        st->v_w_back, st->v_w_title, st->v_w_scan, st->v_w_switch, st->v_w_empty, st->v_w_msg,
+        st->v_w_check, st->v_w_field, st->v_w_eye, st->v_w_primary, st->v_w_secondary,
+        st->v_w_sep, st->v_w_settings
+    };
+    for (size_t i = 0; i < ARRAYSIZE(vs); i++) cc_show(vs[i], on);
+    for (int i = 0; i < CC_ROW_SLOTS; i++) cc_show(st->v_w_rows[i], on);
+}
+
+static const AsWifiNetwork *cc_connected_network(const CcState *st)
+{
+    if (st->wifi_state != AS_RADIO_ON) return NULL;
+    for (int i = 0; i < st->net_count; i++) {
+        if (st->nets[i].connected) return &st->nets[i];
+    }
+    return NULL;
+}
+
+static int cc_selected_index(const CcState *st)
+{
+    if (!st->sel_ssid[0]) return -1;
+    for (int i = 0; i < st->net_count; i++) {
+        if (wcscmp(st->nets[i].ssid, st->sel_ssid) == 0) return i;
+    }
+    return -1;
+}
+
+static void cc_render_main(CcState *st)
+{
     BOOL show_bright = (st->brightness >= 0);
     int pad = cc_px(st, 14);
     int gap = cc_px(st, 10);
@@ -193,37 +389,26 @@ static void cc_render_all(CcState *st)
     int y_links = y;
     y += link_h + pad;
 
-    int win_h = y;
-    if (win_w != st->win_w || win_h != st->win_h) {
-        st->win_w = win_w;
-        st->win_h = win_h;
-        int wx = 0, wy = 0;
-        cc_compute_position(st, win_w, win_h, &wx, &wy);
-        SetWindowPos(st->hwnd, HWND_TOPMOST, wx, wy, win_w, win_h, SWP_NOACTIVATE);
-    }
-
-    AsColor acrylic_tint = st->dark ? as_rgba(30, 30, 34, 208) : as_rgba(246, 246, 248, 214);
-    as_window_set_acrylic(st->win, acrylic_tint, st->dark, AS_CORNER_ROUND);
-
-    AsColor bg_fill = as_window_has_acrylic(st->win)
-        ? as_rgba(0, 0, 0, 0)
-        : (st->dark ? as_rgba(32, 32, 36, 248) : as_rgba(248, 248, 250, 248));
-    AsColor bg_bd = st->dark ? as_rgba(255, 255, 255, 44) : as_rgba(0, 0, 0, 28);
-    as_visual_render_round_rect_in_canvas(
-        st->v_bg, win_w, win_h, 0.0f, 0.0f, (float)win_w, (float)win_h,
-        (float)cc_px(st, 12), bg_fill, bg_bd, 1.0f);
-    as_visual_set_transform(st->v_bg, 0.0f, 0.0f, 1.0f, 1.0f);
+    cc_apply_frame(st, win_w, y);
+    cc_show_wifi(st, FALSE);
+    cc_show_main(st, TRUE);
 
     /* 2x2 Toggle Tiles */
-    RECT r_wifi  = { pad, y_row1, pad + tile_w, y_row1 + tile_h };
+    int more_w = cc_px(st, 34);
+    RECT r_wifi  = { pad, y_row1, pad + tile_w - more_w, y_row1 + tile_h };
+    RECT r_wifi_more = { pad + tile_w - more_w, y_row1, pad + tile_w, y_row1 + tile_h };
     RECT r_bt    = { pad + tile_w + gap, y_row1, pad + inner_w, y_row1 + tile_h };
     RECT r_focus = { pad, y_row2, pad + tile_w, y_row2 + tile_h };
     RECT r_dark  = { pad + tile_w + gap, y_row2, pad + inner_w, y_row2 + tile_h };
 
-    as_visual_render_toggle_tile(st->v_tile_wifi, tile_w, tile_h, 0xE701, L"Wi-Fi", st->wifi_sub,
-        st->wifi_state == AS_RADIO_ON, st->hovered_hit == CC_HIT_WIFI, st->dark, st->dpi);
-    as_visual_set_transform(st->v_tile_wifi, (float)r_wifi.left, (float)r_wifi.top, 1.0f, 1.0f);
+    const AsWifiNetwork *joined = cc_connected_network(st);
+    as_visual_render_toggle_tile_split(st->v_tile_wifi, tile_w, tile_h, 0xE701, L"Wi-Fi",
+        joined ? joined->ssid : st->wifi_sub,
+        st->wifi_state == AS_RADIO_ON, st->hovered_hit == CC_HIT_WIFI,
+        more_w, st->hovered_hit == CC_HIT_WIFI_MORE, st->dark, st->dpi);
+    as_visual_set_transform(st->v_tile_wifi, (float)pad, (float)r_wifi.top, 1.0f, 1.0f);
     as_visual_set_hit_box(st->v_tile_wifi, CC_HIT_WIFI, r_wifi);
+    as_visual_set_hit_box(st->v_tile_wifi_more, CC_HIT_WIFI_MORE, r_wifi_more);
 
     as_visual_render_toggle_tile(st->v_tile_bt, r_bt.right - r_bt.left, tile_h, 0xE702,
         L"\x84DD\x7259", st->bt_sub, /* 蓝牙 */
@@ -327,7 +512,230 @@ static void cc_render_all(CcState *st)
         as_visual_set_transform(link_vis[i], (float)lx, (float)y_links, 1.0f, 1.0f);
         as_visual_set_hit_box(link_vis[i], link_ids[i], lr);
     }
+}
 
+static void cc_render_button(CcState *st, AsVisual *v, RECT r, const wchar_t *label, BOOL accent, int hit)
+{
+    BOOL hov = (st->hovered_hit == hit);
+    AsColor fg = accent ? as_rgba(255, 255, 255, 255)
+        : (st->dark ? as_rgba(255, 255, 255, 235) : as_rgba(22, 22, 26, 235));
+    AsColor bg = accent
+        ? (hov ? as_rgba(40, 148, 255, 255) : as_rgba(10, 132, 255, 255))
+        : (st->dark ? as_rgba(255, 255, 255, hov ? 42 : 24) : as_rgba(255, 255, 255, hov ? 255 : 210));
+    AsColor bd = accent ? as_rgba(0, 0, 0, 0) : (st->dark ? as_rgba(255, 255, 255, 30) : as_rgba(0, 0, 0, 30));
+    AsTextStyle ts = { L"Microsoft YaHei UI", (float)cc_px(st, 12), 400, fg, AS_TEXT_ALIGN_CENTER, TRUE };
+    as_visual_render_round_button(v, r.right - r.left, r.bottom - r.top, label, ts, (float)cc_px(st, 5), bg, bd);
+    as_visual_set_transform(v, (float)r.left, (float)r.top, 1.0f, 1.0f);
+    as_visual_set_hit_box(v, hit, r);
+    as_visual_set_visible(v, TRUE);
+}
+
+static void cc_render_label(CcState *st, AsVisual *v, RECT r, const wchar_t *text, BOOL secondary, AsTextAlign align)
+{
+    AsColor col = secondary
+        ? (st->dark ? as_rgba(255, 255, 255, 160) : as_rgba(22, 22, 26, 150))
+        : (st->dark ? as_rgba(255, 255, 255, 240) : as_rgba(22, 22, 26, 240));
+    AsTextStyle ts = { L"Microsoft YaHei UI", (float)cc_px(st, secondary ? 11 : 14), secondary ? 400 : 600,
+        col, align, TRUE };
+    as_visual_render_text(v, r.right - r.left, r.bottom - r.top, text, ts);
+    as_visual_set_transform(v, (float)r.left, (float)r.top, 1.0f, 1.0f);
+    as_visual_set_visible(v, TRUE);
+}
+
+static int cc_expanded_extra(const CcState *st, const AsWifiNetwork *n)
+{
+    (void)n;
+    if (st->exp_mode == CC_EXP_BUSY) return cc_px(st, 30);
+    int e = 0;
+    if (st->exp_msg[0] || st->exp_mode == CC_EXP_PASSWORD) e += cc_px(st, 22);
+    if (st->exp_mode == CC_EXP_PASSWORD) e += cc_px(st, 40);
+    return e + cc_px(st, 42);
+}
+
+static void cc_render_wifi(CcState *st)
+{
+    int pad = cc_px(st, 14);
+    int win_w = cc_px(st, 320);
+    int inner_w = win_w - 2 * pad;
+    int header_h = cc_px(st, 32);
+    int row_h = cc_px(st, 48);
+    int row_gap = cc_px(st, 2);
+    int list_max = cc_px(st, 48 * 6 + 2 * 5);
+    BOOL radio_on = (st->wifi_state == AS_RADIO_ON);
+    int count = (radio_on && st->net_count > 0) ? st->net_count : 0;
+    int sel = cc_selected_index(st);
+
+    struct { int net, y, h; } rows[CC_ROW_SLOTS];
+    int n_rows = 0, used = 0;
+    if (st->scroll > count - 1) st->scroll = count > 0 ? count - 1 : 0;
+    if (sel >= 0 && sel < st->scroll) st->scroll = sel;
+    for (;;) {
+        n_rows = 0;
+        used = 0;
+        for (int i = st->scroll; i < count && n_rows < CC_ROW_SLOTS; i++) {
+            int h = row_h + (i == sel ? cc_expanded_extra(st, &st->nets[i]) : 0);
+            if (n_rows > 0 && used + h > list_max) break;
+            rows[n_rows].net = i;
+            rows[n_rows].y = used;
+            rows[n_rows].h = h;
+            n_rows++;
+            used += h + row_gap;
+        }
+        if (sel > st->scroll && n_rows > 0 && rows[n_rows - 1].net < sel) {
+            st->scroll++;
+            continue;
+        }
+        break;
+    }
+    int list_h = n_rows > 0 ? used - row_gap : cc_px(st, 64);
+
+    int y_header = pad;
+    int y_list = y_header + header_h + cc_px(st, 10);
+    int y_sep = y_list + list_h + cc_px(st, 10);
+    int y_footer = y_sep + cc_px(st, 9);
+    int footer_h = cc_px(st, 30);
+    cc_apply_frame(st, win_w, y_footer + footer_h + pad);
+    cc_show_main(st, FALSE);
+    cc_show_wifi(st, FALSE);
+
+    /* Header: back, title, scan state, radio switch */
+    int back_w = cc_px(st, 32);
+    RECT r_back = { pad, y_header, pad + back_w, y_header + header_h };
+    AsColor ink = st->dark ? as_rgba(255, 255, 255, 235) : as_rgba(22, 22, 26, 235);
+    AsTextStyle gs = { L"Segoe Fluent Icons", (float)cc_px(st, 12), 400, ink, AS_TEXT_ALIGN_CENTER, FALSE };
+    AsColor back_bg = st->hovered_hit == CC_HIT_W_BACK
+        ? (st->dark ? as_rgba(255, 255, 255, 30) : as_rgba(0, 0, 0, 16))
+        : as_rgba(0, 0, 0, 0);
+    as_visual_render_round_button(st->v_w_back, back_w, header_h, L"\xE72B", gs, (float)cc_px(st, 6),
+        back_bg, as_rgba(0, 0, 0, 0));
+    as_visual_set_transform(st->v_w_back, (float)r_back.left, (float)r_back.top, 1.0f, 1.0f);
+    as_visual_set_hit_box(st->v_w_back, CC_HIT_W_BACK, r_back);
+    as_visual_set_visible(st->v_w_back, TRUE);
+
+    int switch_w = cc_px(st, 48);
+    RECT r_switch = { pad + inner_w - switch_w, y_header, pad + inner_w, y_header + header_h };
+    RECT r_title = { r_back.right + cc_px(st, 6), y_header, r_back.right + cc_px(st, 76), y_header + header_h };
+    cc_render_label(st, st->v_w_title, r_title, L"Wi-Fi", FALSE, AS_TEXT_ALIGN_LEFT);
+    if (st->scanning && radio_on) {
+        RECT r_scan = { r_title.right, y_header, r_switch.left - cc_px(st, 6), y_header + header_h };
+        cc_render_label(st, st->v_w_scan, r_scan, L"\u6B63\u5728\u641C\u7D22\u2026", TRUE, AS_TEXT_ALIGN_RIGHT);
+    }
+    if (st->wifi_state != AS_RADIO_UNKNOWN) {
+        as_visual_render_switch(st->v_w_switch, switch_w, header_h, radio_on,
+            st->hovered_hit == CC_HIT_W_SWITCH, st->dark, st->dpi);
+        as_visual_set_transform(st->v_w_switch, (float)r_switch.left, (float)r_switch.top, 1.0f, 1.0f);
+        as_visual_set_hit_box(st->v_w_switch, CC_HIT_W_SWITCH, r_switch);
+        as_visual_set_visible(st->v_w_switch, TRUE);
+    }
+
+    /* Network rows */
+    for (int i = 0; i < CC_ROW_SLOTS; i++) st->slot_net[i] = -1;
+    if (n_rows == 0) {
+        const wchar_t *empty =
+            st->net_count < 0 ? L"\u672A\u627E\u5230\u65E0\u7EBF\u7F51\u5361" :
+            !radio_on ? L"Wi-Fi \u5DF2\u5173\u95ED" :
+            st->scanning ? L"\u6B63\u5728\u641C\u7D22\u7F51\u7EDC\u2026" :
+            L"\u672A\u627E\u5230\u7F51\u7EDC";
+        RECT r_empty = { pad, y_list, pad + inner_w, y_list + list_h };
+        cc_render_label(st, st->v_w_empty, r_empty, empty, TRUE, AS_TEXT_ALIGN_CENTER);
+    }
+    for (int i = 0; i < n_rows; i++) {
+        const AsWifiNetwork *n = &st->nets[rows[i].net];
+        BOOL expanded = (rows[i].net == sel);
+        RECT r = { pad, y_list + rows[i].y, pad + inner_w, y_list + rows[i].y + rows[i].h };
+        const wchar_t *status = NULL;
+        if (n->connected) status = n->secured ? L"\u5DF2\u8FDE\u63A5\uFF0C\u5B89\u5168" : L"\u5DF2\u8FDE\u63A5\uFF0C\u5F00\u653E";
+        else if (expanded) status = n->secured ? L"\u5B89\u5168" : L"\u5F00\u653E";
+        st->slot_net[i] = rows[i].net;
+        as_visual_render_wifi_row(st->v_w_rows[i], inner_w, rows[i].h, row_h,
+            as_wifi_signal_bars(n->signal), n->secured, n->ssid, status, n->connected,
+            st->hovered_hit == CC_HIT_W_ROW + i, expanded, st->dark, st->dpi);
+        as_visual_set_transform(st->v_w_rows[i], (float)r.left, (float)r.top, 1.0f, 1.0f);
+        RECT hit = { r.left, r.top, r.right, r.top + row_h };
+        as_visual_set_hit_box(st->v_w_rows[i], CC_HIT_W_ROW + i, hit);
+        as_visual_set_visible(st->v_w_rows[i], TRUE);
+
+        if (!expanded) continue;
+        int cl = pad + cc_px(st, 46);
+        int cr = pad + inner_w - cc_px(st, 12);
+        int cy = r.top + row_h;
+        if (st->exp_mode == CC_EXP_BUSY) {
+            RECT rm = { cl, cy, cr, cy + cc_px(st, 22) };
+            cc_render_label(st, st->v_w_msg, rm, st->exp_msg, TRUE, AS_TEXT_ALIGN_LEFT);
+            continue;
+        }
+        if (st->exp_msg[0] || st->exp_mode == CC_EXP_PASSWORD) {
+            RECT rm = { cl, cy, cr, cy + cc_px(st, 22) };
+            cc_render_label(st, st->v_w_msg, rm,
+                st->exp_msg[0] ? st->exp_msg : L"\u8F93\u5165\u7F51\u7EDC\u5B89\u5168\u5BC6\u94A5", TRUE, AS_TEXT_ALIGN_LEFT);
+            cy += cc_px(st, 22);
+        }
+        int btn_h = cc_px(st, 32);
+        int btn_gap = cc_px(st, 8);
+        if (st->exp_mode == CC_EXP_PASSWORD) {
+            wchar_t shown[CC_PASSWORD_CAP + 1];
+            size_t len = wcslen(st->password);
+            for (size_t k = 0; k < len; k++) shown[k] = st->show_password ? st->password[k] : L'\x2022';
+            shown[len] = L'\0';
+            RECT rf = { cl, cy, cr, cy + btn_h };
+            as_visual_render_text_field(st->v_w_field, rf.right - rf.left, btn_h, shown,
+                L"\u8F93\u5165\u7F51\u7EDC\u5B89\u5168\u5BC6\u94A5", TRUE, st->caret_on,
+                st->show_password ? 0xED1A : 0xE7B3, st->hovered_hit == CC_HIT_W_EYE, st->dark, st->dpi);
+            SecureZeroMemory(shown, sizeof(shown));
+            as_visual_set_transform(st->v_w_field, (float)rf.left, (float)rf.top, 1.0f, 1.0f);
+            as_visual_set_hit_box(st->v_w_field, CC_HIT_W_FIELD, rf);
+            as_visual_set_visible(st->v_w_field, TRUE);
+            RECT re = { rf.right - cc_px(st, 33), rf.top, rf.right, rf.bottom };
+            as_visual_set_hit_box(st->v_w_eye, CC_HIT_W_EYE, re);
+            as_visual_set_visible(st->v_w_eye, TRUE);
+            cy += btn_h + btn_gap;
+
+            int half = (cr - cl - btn_gap) / 2;
+            RECT rp = { cl, cy, cl + half, cy + btn_h };
+            RECT rs = { cr - half, cy, cr, cy + btn_h };
+            cc_render_button(st, st->v_w_primary, rp, L"\u4E0B\u4E00\u6B65", TRUE, CC_HIT_W_PRIMARY);
+            cc_render_button(st, st->v_w_secondary, rs, L"\u53D6\u6D88", FALSE, CC_HIT_W_SECONDARY);
+            continue;
+        }
+        int bw = cc_px(st, 104);
+        RECT rp = { cr - bw, cy, cr, cy + btn_h };
+        if (n->connected) {
+            cc_render_button(st, st->v_w_primary, rp, L"\u65AD\u5F00\u8FDE\u63A5", FALSE, CC_HIT_W_PRIMARY);
+        } else {
+            cc_render_button(st, st->v_w_primary, rp, L"\u8FDE\u63A5", TRUE, CC_HIT_W_PRIMARY);
+            if (!n->has_profile) {
+                RECT rc = { cl, cy, rp.left - btn_gap, cy + btn_h };
+                as_visual_render_checkbox(st->v_w_check, rc.right - rc.left, btn_h, st->auto_connect,
+                    L"\u81EA\u52A8\u8FDE\u63A5", st->hovered_hit == CC_HIT_W_CHECK, st->dark, st->dpi);
+                as_visual_set_transform(st->v_w_check, (float)rc.left, (float)rc.top, 1.0f, 1.0f);
+                as_visual_set_hit_box(st->v_w_check, CC_HIT_W_CHECK, rc);
+                as_visual_set_visible(st->v_w_check, TRUE);
+            }
+        }
+    }
+
+    AsColor sep_col = st->dark ? as_rgba(255, 255, 255, 28) : as_rgba(0, 0, 0, 22);
+    as_visual_render_solid_bar(st->v_w_sep, inner_w, 1, sep_col, as_rgba(0, 0, 0, 0));
+    as_visual_set_transform(st->v_w_sep, (float)pad, (float)y_sep, 1.0f, 1.0f);
+    as_visual_set_visible(st->v_w_sep, TRUE);
+
+    RECT r_more = { pad, y_footer, pad + cc_px(st, 132), y_footer + footer_h };
+    BOOL hov = st->hovered_hit == CC_HIT_W_SETTINGS;
+    AsTextStyle ls = { L"Microsoft YaHei UI", (float)cc_px(st, 12), 400, ink, AS_TEXT_ALIGN_CENTER, FALSE };
+    as_visual_render_round_button(st->v_w_settings, r_more.right - r_more.left, footer_h,
+        L"\u66F4\u591A Wi-Fi \u8BBE\u7F6E", ls, (float)cc_px(st, 6),
+        hov ? (st->dark ? as_rgba(255, 255, 255, 30) : as_rgba(0, 0, 0, 16)) : as_rgba(0, 0, 0, 0),
+        as_rgba(0, 0, 0, 0));
+    as_visual_set_transform(st->v_w_settings, (float)r_more.left, (float)r_more.top, 1.0f, 1.0f);
+    as_visual_set_hit_box(st->v_w_settings, CC_HIT_W_SETTINGS, r_more);
+    as_visual_set_visible(st->v_w_settings, TRUE);
+}
+
+static void cc_render_all(CcState *st)
+{
+    if (!st || !st->win) return;
+    if (st->page == CC_PAGE_WIFI) cc_render_wifi(st);
+    else cc_render_main(st);
     as_window_commit(st->win);
 }
 
@@ -384,23 +792,211 @@ static void cc_apply_slider_drag(CcState *st, int x)
     }
 }
 
-static void cc_handle_click(CcState *st, int hit)
+static BOOL cc_busy(const CcState *st)
 {
-    switch (hit) {
-    case CC_HIT_WIFI: {
-        BOOL next_on = (st->wifi_state != AS_RADIO_ON);
-        lstrcpynW(st->wifi_sub, L"\x5207\x6362\x4E2D\x2026", ARRAYSIZE(st->wifi_sub));
-        cc_render_all(st);
-        WifiToggleJob *job = (WifiToggleJob *)calloc(1, sizeof(WifiToggleJob));
-        if (job) {
-            job->hwnd = st->hwnd;
-            job->target_on = next_on;
-            HANDLE th = CreateThread(NULL, 0, cc_wifi_toggle_thread, job, 0, NULL);
-            if (th) CloseHandle(th);
-            else free(job);
+    return st->sel_ssid[0] && st->exp_mode == CC_EXP_BUSY;
+}
+
+static void cc_clear_password(CcState *st)
+{
+    SecureZeroMemory(st->password, sizeof(st->password));
+    st->show_password = FALSE;
+    KillTimer(st->hwnd, k_cc_timer_caret);
+}
+
+static void cc_collapse(CcState *st)
+{
+    st->sel_ssid[0] = L'\0';
+    st->exp_mode = CC_EXP_ACTIONS;
+    st->exp_msg[0] = L'\0';
+    cc_clear_password(st);
+}
+
+static void cc_set_msg(CcState *st, const wchar_t *msg)
+{
+    lstrcpynW(st->exp_msg, msg ? msg : L"", ARRAYSIZE(st->exp_msg));
+}
+
+static void cc_enter_password(CcState *st, const wchar_t *msg)
+{
+    cc_clear_password(st);
+    st->exp_mode = CC_EXP_PASSWORD;
+    cc_set_msg(st, msg);
+    st->caret_on = TRUE;
+    if (!st->selftest_mode) SetTimer(st->hwnd, k_cc_timer_caret, 530, NULL);
+}
+
+static void cc_join(CcState *st, const AsWifiNetwork *n, const wchar_t *password)
+{
+    st->exp_mode = CC_EXP_BUSY;
+    cc_set_msg(st, L"\u6B63\u5728\u8FDE\u63A5\u2026");
+    KillTimer(st->hwnd, k_cc_timer_caret);
+    if (st->selftest_mode) return;
+    WifiJoinJob *job = (WifiJoinJob *)calloc(1, sizeof(WifiJoinJob));
+    if (!job) {
+        st->exp_mode = CC_EXP_ACTIONS;
+        cc_set_msg(st, L"\u65E0\u6CD5\u8FDE\u63A5\u5230\u6B64\u7F51\u7EDC");
+        return;
+    }
+    job->hwnd = st->hwnd;
+    job->net = *n;
+    job->auto_connect = st->auto_connect;
+    if (password) lstrcpynW(job->password, password, ARRAYSIZE(job->password));
+    HANDLE th = CreateThread(NULL, 0, cc_wifi_join_thread, job, 0, NULL);
+    if (th) {
+        CloseHandle(th);
+    } else {
+        SecureZeroMemory(job, sizeof(*job));
+        free(job);
+        st->exp_mode = CC_EXP_ACTIONS;
+        cc_set_msg(st, L"\u65E0\u6CD5\u8FDE\u63A5\u5230\u6B64\u7F51\u7EDC");
+    }
+}
+
+static void cc_submit_password(CcState *st)
+{
+    int idx = cc_selected_index(st);
+    if (idx < 0) return;
+    size_t len = wcslen(st->password);
+    if (len < 8) {
+        cc_set_msg(st, L"\u5BC6\u7801\u81F3\u5C11\u9700\u8981 8 \u4E2A\u5B57\u7B26");
+        return;
+    }
+    cc_join(st, &st->nets[idx], st->password);
+    cc_clear_password(st);
+}
+
+static void cc_leave(CcState *st)
+{
+    st->exp_mode = CC_EXP_BUSY;
+    cc_set_msg(st, L"\u6B63\u5728\u65AD\u5F00\u8FDE\u63A5\u2026");
+    if (st->selftest_mode) return;
+    HANDLE th = CreateThread(NULL, 0, cc_wifi_leave_thread, st->hwnd, 0, NULL);
+    if (th) {
+        CloseHandle(th);
+    } else {
+        st->exp_mode = CC_EXP_ACTIONS;
+        cc_set_msg(st, L"\u65E0\u6CD5\u65AD\u5F00\u8FDE\u63A5");
+    }
+}
+
+static void cc_toggle_wifi_radio(CcState *st)
+{
+    BOOL next_on = (st->wifi_state != AS_RADIO_ON);
+    lstrcpynW(st->wifi_sub, L"\x5207\x6362\x4E2D\x2026", ARRAYSIZE(st->wifi_sub));
+    if (!next_on && !cc_busy(st)) cc_collapse(st);
+    cc_render_all(st);
+    if (st->selftest_mode) return;
+    WifiToggleJob *job = (WifiToggleJob *)calloc(1, sizeof(WifiToggleJob));
+    if (!job) return;
+    job->hwnd = st->hwnd;
+    job->target_on = next_on;
+    cc_start_thread(cc_wifi_toggle_thread, job);
+}
+
+static void cc_handle_wifi_click(CcState *st, int hit)
+{
+    if (hit >= CC_HIT_W_ROW && hit < CC_HIT_W_ROW + CC_ROW_SLOTS) {
+        int idx = st->slot_net[hit - CC_HIT_W_ROW];
+        if (idx < 0 || idx >= st->net_count || cc_busy(st)) return;
+        BOOL same = wcscmp(st->sel_ssid, st->nets[idx].ssid) == 0;
+        cc_collapse(st);
+        if (!same) {
+            lstrcpynW(st->sel_ssid, st->nets[idx].ssid, ARRAYSIZE(st->sel_ssid));
+            st->auto_connect = TRUE;
         }
+        cc_render_all(st);
+        return;
+    }
+
+    int idx = cc_selected_index(st);
+    switch (hit) {
+    case CC_HIT_W_BACK:
+        if (!cc_busy(st)) cc_collapse(st);
+        st->page = CC_PAGE_MAIN;
+        st->hovered_hit = -1;
+        break;
+    case CC_HIT_W_SWITCH:
+        cc_toggle_wifi_radio(st);
+        return;
+    case CC_HIT_W_SETTINGS:
+        as_ctrl_open_settings_uri(L"ms-settings:network-wifi");
+        DestroyWindow(st->hwnd);
+        return;
+    case CC_HIT_W_CHECK:
+        st->auto_connect = !st->auto_connect;
+        break;
+    case CC_HIT_W_EYE:
+        st->show_password = !st->show_password;
+        break;
+    case CC_HIT_W_SECONDARY:
+        cc_clear_password(st);
+        st->exp_mode = CC_EXP_ACTIONS;
+        cc_set_msg(st, NULL);
+        break;
+    case CC_HIT_W_PRIMARY: {
+        if (idx < 0 || cc_busy(st)) return;
+        const AsWifiNetwork *n = &st->nets[idx];
+        if (st->exp_mode == CC_EXP_PASSWORD) cc_submit_password(st);
+        else if (n->connected) cc_leave(st);
+        else if (n->secured && !n->has_profile) cc_enter_password(st, NULL);
+        else cc_join(st, n, NULL);
         break;
     }
+    default:
+        return;
+    }
+    cc_render_all(st);
+}
+
+static void cc_password_input(CcState *st, wchar_t ch)
+{
+    size_t len = wcslen(st->password);
+    if (ch == L'\b') {
+        if (len > 0) st->password[len - 1] = L'\0';
+    } else if (ch == L'\r') {
+        cc_submit_password(st);
+    } else if (ch == 0x16) {
+        if (OpenClipboard(st->hwnd)) {
+            HANDLE data = GetClipboardData(CF_UNICODETEXT);
+            const wchar_t *clip = data ? (const wchar_t *)GlobalLock(data) : NULL;
+            for (; clip && *clip && len < CC_PASSWORD_CAP; clip++) {
+                if (*clip >= 0x20) st->password[len++] = *clip;
+            }
+            st->password[len] = L'\0';
+            if (data) GlobalUnlock(data);
+            CloseClipboard();
+        }
+    } else if (ch >= 0x20 && len < CC_PASSWORD_CAP) {
+        st->password[len] = ch;
+        st->password[len + 1] = L'\0';
+    } else {
+        return;
+    }
+    if (st->exp_mode == CC_EXP_PASSWORD) {
+        st->caret_on = TRUE;
+        SetTimer(st->hwnd, k_cc_timer_caret, 530, NULL);
+    }
+    cc_render_all(st);
+}
+
+static void cc_handle_click(CcState *st, int hit)
+{
+    if (st->page == CC_PAGE_WIFI) {
+        cc_handle_wifi_click(st, hit);
+        return;
+    }
+    switch (hit) {
+    case CC_HIT_WIFI_MORE:
+        st->page = CC_PAGE_WIFI;
+        st->hovered_hit = -1;
+        st->scroll = 0;
+        if (st->wifi_state == AS_RADIO_ON) cc_start_scan(st, TRUE);
+        cc_render_all(st);
+        break;
+    case CC_HIT_WIFI:
+        cc_toggle_wifi_radio(st);
+        break;
     case CC_HIT_BT:
         if (!as_ctrl_set_bluetooth_state(st->bt_state != AS_RADIO_ON)) {
             lstrcpynW(st->bt_sub, L"\x65E0\x6CD5\x76F4\x63A5\x5207\x6362\xFF0C\x5DF2\x6253\x5F00\x8BBE\x7F6E",
@@ -469,13 +1065,63 @@ static LRESULT CALLBACK cc_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
                 st->bt_state == AS_RADIO_ON ? L"\x5DF2\x5F00\x542F" :
                 st->bt_state == AS_RADIO_OFF ? L"\x5DF2\x5173\x95ED" : L"\x6253\x5F00\x8BBE\x7F6E",
                 ARRAYSIZE(st->bt_sub));
+            if (st->wifi_state == AS_RADIO_ON) cc_start_scan(st, FALSE);
             cc_render_all(st);
+        }
+        return 0;
+    case WM_CC_SCAN_DONE: {
+        WifiScanResult *res = (WifiScanResult *)lparam;
+        if (st && res && res->gen == st->scan_gen) {
+            st->net_count = res->count;
+            if (res->count > 0) memcpy(st->nets, res->nets, sizeof(AsWifiNetwork) * (size_t)res->count);
+            if (res->final) st->scanning = FALSE;
+            if (cc_selected_index(st) < 0 && !cc_busy(st)) cc_collapse(st);
+            cc_render_all(st);
+        }
+        free(res);
+        return 0;
+    }
+    case WM_CC_JOIN_DONE:
+        if (st) {
+            AsWifiConnectResult r = (AsWifiConnectResult)wparam;
+            if (r == AS_WIFI_CONNECT_OK) {
+                cc_collapse(st);
+            } else if (r == AS_WIFI_CONNECT_NEED_KEY) {
+                cc_enter_password(st, lparam ? L"\u5BC6\u7801\u4E0D\u6B63\u786E\uFF0C\u8BF7\u91CD\u8BD5" : NULL);
+            } else if (r == AS_WIFI_CONNECT_UNSUPPORTED) {
+                st->exp_mode = CC_EXP_ACTIONS;
+                cc_set_msg(st, L"\u6B64\u7F51\u7EDC\u9700\u5728\u7CFB\u7EDF\u8BBE\u7F6E\u4E2D\u8FDE\u63A5");
+                as_ctrl_open_settings_uri(L"ms-settings:network-wifi");
+            } else {
+                st->exp_mode = CC_EXP_ACTIONS;
+                cc_set_msg(st, L"\u65E0\u6CD5\u8FDE\u63A5\u5230\u6B64\u7F51\u7EDC");
+            }
+            cc_start_scan(st, FALSE);
+            cc_render_all(st);
+        }
+        return 0;
+    case WM_CC_LEAVE_DONE:
+        if (st) {
+            if (wparam) {
+                cc_collapse(st);
+            } else {
+                st->exp_mode = CC_EXP_ACTIONS;
+                cc_set_msg(st, L"\u65E0\u6CD5\u65AD\u5F00\u8FDE\u63A5");
+            }
+            cc_start_scan(st, FALSE);
+            cc_render_all(st);
+        }
+        return 0;
+    case WM_CHAR:
+        if (st && st->page == CC_PAGE_WIFI && st->exp_mode == CC_EXP_PASSWORD && wparam != 0x1B) {
+            cc_password_input(st, (wchar_t)wparam);
         }
         return 0;
     case WM_CC_WIFI_DONE:
         if (st) {
             BOOL ok = (wparam != 0);
             st->wifi_state = (AsRadioState)lparam;
+            if (st->wifi_state == AS_RADIO_ON) cc_start_scan(st, st->page == CC_PAGE_WIFI);
             if (ok) {
                 lstrcpynW(st->wifi_sub,
                     st->wifi_state == AS_RADIO_ON ? L"\x5DF2\x5F00\x542F" : L"\x5DF2\x5173\x95ED",
@@ -541,9 +1187,26 @@ static LRESULT CALLBACK cc_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
     case WM_TIMER:
         if (wparam == k_cc_timer_sync) {
             cc_sync_audio_from_system(st);
+        } else if (wparam == k_cc_timer_caret && st) {
+            st->caret_on = !st->caret_on;
+            if (st->page == CC_PAGE_WIFI && st->exp_mode == CC_EXP_PASSWORD) cc_render_all(st);
         }
         return 0;
     case WM_MOUSEWHEEL:
+        if (st && st->page == CC_PAGE_WIFI) {
+            short delta = GET_WHEEL_DELTA_WPARAM(wparam);
+            int max_scroll = st->net_count - 6;
+            int next = st->scroll + (delta > 0 ? -1 : 1);
+            if (next > max_scroll) next = max_scroll;
+            if (next < 0) next = 0;
+            if (next != st->scroll) {
+                st->scroll = next;
+                int sel = cc_selected_index(st);
+                if (sel >= 0 && sel < next && !cc_busy(st)) cc_collapse(st);
+                cc_render_all(st);
+            }
+            return 0;
+        }
         if (st && !st->selftest_mode) {
             short delta = GET_WHEEL_DELTA_WPARAM(wparam);
             if (delta != 0) {
@@ -577,6 +1240,18 @@ static LRESULT CALLBACK cc_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         return 0;
     case WM_KEYDOWN:
         if (wparam == VK_ESCAPE) {
+            if (st && st->page == CC_PAGE_WIFI) {
+                if (st->exp_mode == CC_EXP_PASSWORD) {
+                    cc_clear_password(st);
+                    st->exp_mode = CC_EXP_ACTIONS;
+                    cc_set_msg(st, NULL);
+                } else {
+                    if (!cc_busy(st)) cc_collapse(st);
+                    st->page = CC_PAGE_MAIN;
+                }
+                cc_render_all(st);
+                return 0;
+            }
             DestroyWindow(hwnd);
             return 0;
         }
@@ -619,6 +1294,7 @@ static BOOL cc_create_window(CcState *st, HINSTANCE instance)
         wx, wy, init_w, init_h,
         NULL, NULL, instance, NULL);
     if (!st->hwnd) return FALSE;
+    ImmAssociateContext(st->hwnd, NULL);
 
     st->win = as_window_attach(st->hwnd);
     if (!st->win) {
@@ -643,8 +1319,24 @@ static BOOL cc_create_window(CcState *st, HINSTANCE instance)
     st->v_link_disp = as_visual_create(st->win);
     st->v_link_snd = as_visual_create(st->win);
     st->v_link_pwr = as_visual_create(st->win);
+    st->v_tile_wifi_more = as_visual_create(st->win);
 
-    if (!st->v_bg || !st->v_link_pwr) {
+    st->v_w_back = as_visual_create(st->win);
+    st->v_w_title = as_visual_create(st->win);
+    st->v_w_scan = as_visual_create(st->win);
+    st->v_w_switch = as_visual_create(st->win);
+    st->v_w_empty = as_visual_create(st->win);
+    for (int i = 0; i < CC_ROW_SLOTS; i++) st->v_w_rows[i] = as_visual_create(st->win);
+    st->v_w_msg = as_visual_create(st->win);
+    st->v_w_check = as_visual_create(st->win);
+    st->v_w_field = as_visual_create(st->win);
+    st->v_w_eye = as_visual_create(st->win);
+    st->v_w_primary = as_visual_create(st->win);
+    st->v_w_secondary = as_visual_create(st->win);
+    st->v_w_sep = as_visual_create(st->win);
+    st->v_w_settings = as_visual_create(st->win);
+
+    if (!st->v_bg || !st->v_link_pwr || !st->v_w_settings) {
         as_window_destroy(st->win);
         st->win = NULL;
         DestroyWindow(st->hwnd);
@@ -692,6 +1384,7 @@ int as_panel_control_center_run(HINSTANCE instance, POINT anchor_phys)
     st.brightness = -1;
     st.hovered_hit = -1;
     st.pending_brightness = -1;
+    st.auto_connect = TRUE;
     lstrcpynW(st.wifi_sub, L"\x68C0\x6D4B\x4E2D\x2026", ARRAYSIZE(st.wifi_sub));
     lstrcpynW(st.bt_sub, L"\x68C0\x6D4B\x4E2D\x2026", ARRAYSIZE(st.bt_sub));
     as_status_audio_read(&st.volume, &st.muted);
@@ -749,6 +1442,38 @@ BOOL as_panel_control_center_selftest(HINSTANCE instance, UINT dpi, BOOL dark)
         /* Also test hiding brightness when unsupported */
         st.brightness = -1;
         cc_render_all(&st);
+
+        static const struct { const wchar_t *ssid; int signal; BOOL secured, connected, has_profile; } k_fake[] = {
+            { L"Home-5G", 92, TRUE, TRUE, TRUE },
+            { L"Office", 64, TRUE, FALSE, FALSE },
+            { L"Cafe Free", 30, FALSE, FALSE, FALSE },
+        };
+        st.net_count = (int)ARRAYSIZE(k_fake);
+        for (int i = 0; i < st.net_count; i++) {
+            AsWifiNetwork *n = &st.nets[i];
+            lstrcpynW(n->ssid, k_fake[i].ssid, ARRAYSIZE(n->ssid));
+            n->ssid_len = (int)wcslen(n->ssid);
+            for (int k = 0; k < n->ssid_len; k++) n->ssid_bytes[k] = (BYTE)n->ssid[k];
+            n->signal = k_fake[i].signal;
+            n->secured = k_fake[i].secured;
+            n->connected = k_fake[i].connected;
+            n->has_profile = k_fake[i].has_profile;
+            n->auth = 7;
+            n->cipher = 4;
+        }
+        cc_render_all(&st);
+        cc_handle_click(&st, CC_HIT_WIFI_MORE);
+        ok = ok && st.page == CC_PAGE_WIFI;
+        cc_handle_click(&st, CC_HIT_W_ROW + 1);
+        cc_handle_click(&st, CC_HIT_W_PRIMARY);
+        ok = ok && st.exp_mode == CC_EXP_PASSWORD;
+        cc_password_input(&st, L'a');
+        cc_handle_click(&st, CC_HIT_W_PRIMARY);
+        ok = ok && st.exp_mode == CC_EXP_PASSWORD && st.exp_msg[0];
+        cc_handle_click(&st, CC_HIT_W_SECONDARY);
+        cc_handle_click(&st, CC_HIT_W_ROW + 0);
+        cc_handle_click(&st, CC_HIT_W_BACK);
+        ok = ok && st.page == CC_PAGE_MAIN;
     }
     cc_destroy_state(&st);
     g_cc = NULL;

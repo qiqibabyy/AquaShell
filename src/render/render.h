@@ -155,6 +155,20 @@ BOOL as_visual_render_round_button(AsVisual *visual, int w, int h, const wchar_t
 BOOL as_visual_render_toggle_tile(AsVisual *visual, int w, int h,
     wchar_t glyph, const wchar_t *title, const wchar_t *subtitle,
     BOOL active, BOOL hovered, BOOL dark, UINT dpi);
+/* Same tile with a "›" segment of more_w px on the right (hovered separately). */
+BOOL as_visual_render_toggle_tile_split(AsVisual *visual, int w, int h,
+    wchar_t glyph, const wchar_t *title, const wchar_t *subtitle,
+    BOOL active, BOOL hovered, int more_w, BOOL more_hovered, BOOL dark, UINT dpi);
+/* Network list row; the first row_h px hold the icon and text, the rest is the expanded area. */
+BOOL as_visual_render_wifi_row(AsVisual *visual, int w, int h, int row_h,
+    int bars, BOOL secured, const wchar_t *ssid, const wchar_t *status,
+    BOOL connected, BOOL hovered, BOOL expanded, BOOL dark, UINT dpi);
+BOOL as_visual_render_text_field(AsVisual *visual, int w, int h,
+    const wchar_t *text, const wchar_t *placeholder, BOOL focused, BOOL show_caret,
+    wchar_t trailing_glyph, BOOL trailing_hovered, BOOL dark, UINT dpi);
+BOOL as_visual_render_switch(AsVisual *visual, int w, int h, BOOL on, BOOL hovered, BOOL dark, UINT dpi);
+BOOL as_visual_render_checkbox(AsVisual *visual, int w, int h, BOOL checked, const wchar_t *label,
+    BOOL hovered, BOOL dark, UINT dpi);
 BOOL as_visual_render_slider(AsVisual *visual, int w, int h,
     float value_0_1, BOOL enabled, BOOL dark, UINT dpi);
 BOOL as_visual_render_calendar_grid(AsVisual *visual, int w, int h,

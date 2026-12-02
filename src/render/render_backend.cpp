@@ -1946,7 +1946,16 @@ extern "C" BOOL as_visual_render_toggle_tile(AsVisual *visual, int w, int h,
     wchar_t glyph, const wchar_t *title, const wchar_t *subtitle,
     BOOL active, BOOL hovered, BOOL dark, UINT dpi)
 {
+    return as_visual_render_toggle_tile_split(visual, w, h, glyph, title, subtitle,
+        active, hovered, 0, FALSE, dark, dpi);
+}
+
+extern "C" BOOL as_visual_render_toggle_tile_split(AsVisual *visual, int w, int h,
+    wchar_t glyph, const wchar_t *title, const wchar_t *subtitle,
+    BOOL active, BOOL hovered, int more_w, BOOL more_hovered, BOOL dark, UINT dpi)
+{
     if (w <= 0 || h <= 0) return FALSE;
+    if (more_w < 0 || more_w >= w / 2) more_w = 0;
     ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
     if (!dc) return FALSE;
 
@@ -1955,21 +1964,54 @@ extern "C" BOOL as_visual_render_toggle_tile(AsVisual *visual, int w, int h,
     D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
         D2D1::RectF(0.5f, 0.5f, (float)w - 0.5f, (float)h - 0.5f), radius, radius);
 
-    AsColor card_bg = dark
-        ? (hovered ? as_rgba(255, 255, 255, 40) : as_rgba(255, 255, 255, 22))
-        : (hovered ? as_rgba(0, 0, 0, 26) : as_rgba(0, 0, 0, 14));
+    AsColor card_bg = dark ? as_rgba(255, 255, 255, 22) : as_rgba(0, 0, 0, 14);
+    AsColor hover_bg = dark ? as_rgba(255, 255, 255, 18) : as_rgba(0, 0, 0, 12);
     AsColor card_bd = dark
         ? as_rgba(255, 255, 255, 28)
         : as_rgba(0, 0, 0, 18);
+    float split_x = (float)(w - more_w);
 
     ID2D1SolidColorBrush *b = nullptr;
     if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(card_bg), &b))) {
         dc->FillRoundedRectangle(rr, b);
         b->Release();
     }
+    if ((hovered || more_hovered) && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(hover_bg), &b))) {
+        if (hovered) {
+            dc->PushAxisAlignedClip(D2D1::RectF(0.0f, 0.0f, more_w > 0 ? split_x : (float)w, (float)h),
+                D2D1_ANTIALIAS_MODE_ALIASED);
+            dc->FillRoundedRectangle(rr, b);
+            dc->PopAxisAlignedClip();
+        }
+        if (more_hovered && more_w > 0) {
+            dc->PushAxisAlignedClip(D2D1::RectF(split_x, 0.0f, (float)w, (float)h), D2D1_ANTIALIAS_MODE_ALIASED);
+            dc->FillRoundedRectangle(rr, b);
+            dc->PopAxisAlignedClip();
+        }
+        b->Release();
+    }
     if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(card_bd), &b))) {
         dc->DrawRoundedRectangle(rr, b, 1.0f);
+        if (more_w > 0) {
+            dc->DrawLine(D2D1::Point2F(split_x + 0.5f, (float)h * 0.28f),
+                D2D1::Point2F(split_x + 0.5f, (float)h * 0.72f), b, 1.0f);
+        }
         b->Release();
+    }
+    if (more_w > 0) {
+        AsColor chev_col = dark ? as_rgba(255, 255, 255, 220) : as_rgba(24, 24, 28, 210);
+        AsTextStyle cs = {};
+        cs.font_family = L"Segoe Fluent Icons";
+        cs.font_size_px = 11.0f * s;
+        cs.color = chev_col;
+        cs.align = AS_TEXT_ALIGN_CENTER;
+        IDWriteTextFormat *cf = create_text_format(cs);
+        if (cf && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(chev_col), &b))) {
+            dc->DrawText(L"\xE76C", 1, cf, D2D1::RectF(split_x, 0.0f, (float)w, (float)h), b,
+                D2D1_DRAW_TEXT_OPTIONS_NONE);
+            b->Release();
+        }
+        safe_release(cf);
     }
 
     float circle_d = 30.0f * s;
@@ -2003,7 +2045,7 @@ extern "C" BOOL as_visual_render_toggle_tile(AsVisual *visual, int w, int h,
     safe_release(gfmt);
 
     float tx = 10.0f * s + circle_d + 9.0f * s;
-    float tx_end = (float)w - 8.0f * s;
+    float tx_end = (float)(w - more_w) - 8.0f * s;
     AsColor title_col = dark ? as_rgba(255, 255, 255, 245) : as_rgba(20, 20, 24, 245);
     AsColor sub_col = dark ? as_rgba(255, 255, 255, 160) : as_rgba(20, 20, 24, 150);
 
@@ -2106,6 +2148,219 @@ extern "C" BOOL as_visual_render_slider(AsVisual *visual, int w, int h,
         b->Release();
     }
 
+    return end_surface_draw(visual, dc);
+}
+
+static void fill_text(ID2D1DeviceContext *dc, const wchar_t *text, const wchar_t *family, float px, int weight,
+    AsColor color, AsTextAlign align, D2D1_RECT_F rc)
+{
+    if (!text || !text[0] || rc.right <= rc.left) return;
+    AsTextStyle st = {};
+    st.font_family = family;
+    st.font_size_px = px;
+    st.font_weight = weight;
+    st.color = color;
+    st.align = align;
+    st.ellipsis = TRUE;
+    IDWriteTextFormat *fmt = create_text_format(st);
+    ID2D1SolidColorBrush *b = nullptr;
+    if (fmt && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(color), &b))) {
+        dc->DrawText(text, (UINT32)wcslen(text), fmt, rc, b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        b->Release();
+    }
+    safe_release(fmt);
+}
+
+static void fill_rrect(ID2D1DeviceContext *dc, D2D1_RECT_F rc, float r, AsColor fill, AsColor border)
+{
+    ID2D1SolidColorBrush *b = nullptr;
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rc, r, r);
+    if (fill.a && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(fill), &b))) {
+        dc->FillRoundedRectangle(rr, b);
+        b->Release();
+    }
+    if (border.a && SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(border), &b))) {
+        dc->DrawRoundedRectangle(rr, b, 1.0f);
+        b->Release();
+    }
+}
+
+extern "C" BOOL as_visual_render_wifi_row(AsVisual *visual, int w, int h, int row_h,
+    int bars, BOOL secured, const wchar_t *ssid, const wchar_t *status,
+    BOOL connected, BOOL hovered, BOOL expanded, BOOL dark, UINT dpi)
+{
+    if (w <= 0 || h <= 0) return FALSE;
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
+    if (!dc) return FALSE;
+    float s = (dpi > 0) ? ((float)dpi / 96.0f) : 1.0f;
+    if (row_h <= 0 || row_h > h) row_h = h;
+
+    if (expanded || hovered) {
+        AsColor bg = expanded
+            ? (dark ? as_rgba(255, 255, 255, hovered ? 30 : 22) : as_rgba(0, 0, 0, hovered ? 16 : 11))
+            : (dark ? as_rgba(255, 255, 255, 16) : as_rgba(0, 0, 0, 9));
+        fill_rrect(dc, D2D1::RectF(0.5f, 0.5f, (float)w - 0.5f, (float)h - 0.5f), 8.0f * s, bg, as_rgba(0, 0, 0, 0));
+    }
+
+    AsColor fg = dark ? as_rgba(255, 255, 255, 240) : as_rgba(20, 20, 24, 240);
+    AsColor faint = dark ? as_rgba(255, 255, 255, 60) : as_rgba(0, 0, 0, 52);
+    AsColor sub = dark ? as_rgba(255, 255, 255, 160) : as_rgba(20, 20, 24, 150);
+    float icon_l = 6.0f * s, icon_w = 32.0f * s;
+    D2D1_RECT_F icon_rc = D2D1::RectF(icon_l, 0.0f, icon_l + icon_w, (float)row_h);
+    static const wchar_t k_bars[5] = { 0, 0xE872, 0xE873, 0xE874, 0xE701 };
+    if (bars < 0) bars = 0;
+    if (bars > 4) bars = 4;
+    fill_text(dc, L"\xE701", L"Segoe Fluent Icons", 16.0f * s, 400, faint, AS_TEXT_ALIGN_CENTER, icon_rc);
+    if (bars > 0) {
+        wchar_t g[2] = { k_bars[bars], 0 };
+        fill_text(dc, g, L"Segoe Fluent Icons", 16.0f * s, 400, fg, AS_TEXT_ALIGN_CENTER, icon_rc);
+    }
+    if (secured) {
+        float cx = icon_l + icon_w * 0.5f + 7.0f * s;
+        float cy = (float)row_h * 0.5f + 5.0f * s;
+        fill_text(dc, L"\xE72E", L"Segoe Fluent Icons", 8.0f * s, 400, fg, AS_TEXT_ALIGN_CENTER,
+            D2D1::RectF(cx - 6.0f * s, cy - 6.0f * s, cx + 6.0f * s, cy + 6.0f * s));
+    }
+
+    float tx = icon_l + icon_w + 8.0f * s;
+    float tx_end = (float)w - 10.0f * s;
+    float mid = (float)row_h * 0.5f;
+    BOOL two = status && status[0];
+    fill_text(dc, ssid, L"Microsoft YaHei UI", 12.5f * s, connected ? 600 : 400, fg, AS_TEXT_ALIGN_LEFT,
+        two ? D2D1::RectF(tx, mid - 17.0f * s, tx_end, mid + 1.0f * s) : D2D1::RectF(tx, 0.0f, tx_end, (float)row_h));
+    if (two) {
+        fill_text(dc, status, L"Microsoft YaHei UI", 10.5f * s, 400, sub, AS_TEXT_ALIGN_LEFT,
+            D2D1::RectF(tx, mid + 1.0f * s, tx_end, mid + 17.0f * s));
+    }
+    return end_surface_draw(visual, dc);
+}
+
+extern "C" BOOL as_visual_render_text_field(AsVisual *visual, int w, int h,
+    const wchar_t *text, const wchar_t *placeholder, BOOL focused, BOOL show_caret,
+    wchar_t trailing_glyph, BOOL trailing_hovered, BOOL dark, UINT dpi)
+{
+    if (w <= 0 || h <= 0) return FALSE;
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
+    if (!dc) return FALSE;
+    float s = (dpi > 0) ? ((float)dpi / 96.0f) : 1.0f;
+    float r = 5.0f * s;
+
+    AsColor fill = dark ? as_rgba(255, 255, 255, focused ? 10 : 16) : as_rgba(255, 255, 255, focused ? 255 : 200);
+    AsColor border = dark ? as_rgba(255, 255, 255, 40) : as_rgba(0, 0, 0, 34);
+    fill_rrect(dc, D2D1::RectF(0.5f, 0.5f, (float)w - 0.5f, (float)h - 0.5f), r, fill, border);
+    if (focused) {
+        ID2D1SolidColorBrush *b = nullptr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(as_rgba(10, 132, 255, 255)), &b))) {
+            dc->PushAxisAlignedClip(D2D1::RectF(0.0f, (float)h - 2.0f * s, (float)w, (float)h), D2D1_ANTIALIAS_MODE_ALIASED);
+            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, (float)w - 0.5f, (float)h - 0.5f), r, r), b);
+            dc->PopAxisAlignedClip();
+            b->Release();
+        }
+    }
+
+    AsColor fg = dark ? as_rgba(255, 255, 255, 240) : as_rgba(20, 20, 24, 240);
+    AsColor sub = dark ? as_rgba(255, 255, 255, 130) : as_rgba(20, 20, 24, 120);
+    float trail_w = trailing_glyph ? 30.0f * s : 0.0f;
+    float tx = 10.0f * s;
+    float tx_end = (float)w - 8.0f * s - trail_w;
+    if (trailing_glyph) {
+        D2D1_RECT_F tr = D2D1::RectF((float)w - trail_w - 3.0f * s, 3.0f * s, (float)w - 3.0f * s, (float)h - 3.0f * s);
+        if (trailing_hovered) {
+            fill_rrect(dc, tr, 4.0f * s, dark ? as_rgba(255, 255, 255, 24) : as_rgba(0, 0, 0, 14), as_rgba(0, 0, 0, 0));
+        }
+        wchar_t g[2] = { trailing_glyph, 0 };
+        fill_text(dc, g, L"Segoe Fluent Icons", 12.0f * s, 400, sub, AS_TEXT_ALIGN_CENTER, tr);
+    }
+
+    float px = 12.5f * s;
+    float caret_x = tx;
+    if (text && text[0]) {
+        AsTextStyle st = {};
+        st.font_family = L"Microsoft YaHei UI";
+        st.font_size_px = px;
+        st.font_weight = 400;
+        st.color = fg;
+        IDWriteTextFormat *fmt = create_text_format(st);
+        IDWriteTextLayout *layout = nullptr;
+        if (fmt && SUCCEEDED(g_rc.dwrite_factory->CreateTextLayout(text, (UINT32)wcslen(text), fmt,
+                4096.0f, (float)h, &layout)) && layout) {
+            DWRITE_TEXT_METRICS m = {};
+            layout->GetMetrics(&m);
+            float avail = tx_end - tx;
+            float scroll = m.widthIncludingTrailingWhitespace > avail ? m.widthIncludingTrailingWhitespace - avail : 0.0f;
+            ID2D1SolidColorBrush *b = nullptr;
+            if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(fg), &b))) {
+                dc->PushAxisAlignedClip(D2D1::RectF(tx, 0.0f, tx_end + 1.0f * s, (float)h), D2D1_ANTIALIAS_MODE_ALIASED);
+                dc->DrawTextLayout(D2D1::Point2F(tx - scroll, 0.0f), layout, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                dc->PopAxisAlignedClip();
+                b->Release();
+            }
+            caret_x = tx + m.widthIncludingTrailingWhitespace - scroll;
+            layout->Release();
+        }
+        safe_release(fmt);
+    } else if (placeholder) {
+        fill_text(dc, placeholder, L"Microsoft YaHei UI", px, 400, sub, AS_TEXT_ALIGN_LEFT,
+            D2D1::RectF(tx + 2.0f * s, 0.0f, tx_end, (float)h));
+    }
+    if (focused && show_caret) {
+        ID2D1SolidColorBrush *b = nullptr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(fg), &b))) {
+            float cy0 = (float)h * 0.5f - 8.0f * s, cy1 = (float)h * 0.5f + 8.0f * s;
+            dc->FillRectangle(D2D1::RectF(caret_x, cy0, caret_x + 1.0f * s, cy1), b);
+            b->Release();
+        }
+    }
+    return end_surface_draw(visual, dc);
+}
+
+extern "C" BOOL as_visual_render_switch(AsVisual *visual, int w, int h, BOOL on, BOOL hovered, BOOL dark, UINT dpi)
+{
+    if (w <= 0 || h <= 0) return FALSE;
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
+    if (!dc) return FALSE;
+    float s = (dpi > 0) ? ((float)dpi / 96.0f) : 1.0f;
+    float pw = 40.0f * s, ph = 20.0f * s;
+    if (pw > (float)w - 1.0f) pw = (float)w - 1.0f;
+    float left = ((float)w - pw) * 0.5f, top = ((float)h - ph) * 0.5f;
+    D2D1_RECT_F rc = D2D1::RectF(left, top, left + pw, top + ph);
+    AsColor accent = hovered ? as_rgba(40, 148, 255, 255) : as_rgba(10, 132, 255, 255);
+    AsColor off_fill = dark ? as_rgba(255, 255, 255, hovered ? 26 : 12) : as_rgba(0, 0, 0, hovered ? 14 : 6);
+    AsColor off_bd = dark ? as_rgba(255, 255, 255, 150) : as_rgba(0, 0, 0, 120);
+    fill_rrect(dc, rc, ph * 0.5f, on ? accent : off_fill, on ? as_rgba(0, 0, 0, 0) : off_bd);
+
+    float kr = (hovered ? 7.0f : 6.0f) * s;
+    float kx = on ? (rc.right - ph * 0.5f) : (rc.left + ph * 0.5f);
+    AsColor knob = on ? as_rgba(255, 255, 255, 255) : off_bd;
+    ID2D1SolidColorBrush *b = nullptr;
+    if (SUCCEEDED(dc->CreateSolidColorBrush(to_d2d_color(knob), &b))) {
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, top + ph * 0.5f), kr, kr), b);
+        b->Release();
+    }
+    return end_surface_draw(visual, dc);
+}
+
+extern "C" BOOL as_visual_render_checkbox(AsVisual *visual, int w, int h, BOOL checked, const wchar_t *label,
+    BOOL hovered, BOOL dark, UINT dpi)
+{
+    if (w <= 0 || h <= 0) return FALSE;
+    ID2D1DeviceContext *dc = begin_surface_draw(visual, w, h);
+    if (!dc) return FALSE;
+    float s = (dpi > 0) ? ((float)dpi / 96.0f) : 1.0f;
+    float box = 16.0f * s;
+    float top = ((float)h - box) * 0.5f;
+    D2D1_RECT_F rc = D2D1::RectF(1.0f * s, top, 1.0f * s + box, top + box);
+    AsColor accent = hovered ? as_rgba(40, 148, 255, 255) : as_rgba(10, 132, 255, 255);
+    AsColor off_fill = dark ? as_rgba(255, 255, 255, hovered ? 24 : 10) : as_rgba(0, 0, 0, hovered ? 12 : 4);
+    AsColor off_bd = dark ? as_rgba(255, 255, 255, 150) : as_rgba(0, 0, 0, 120);
+    fill_rrect(dc, rc, 3.0f * s, checked ? accent : off_fill, checked ? as_rgba(0, 0, 0, 0) : off_bd);
+    if (checked) {
+        fill_text(dc, L"\xE73E", L"Segoe Fluent Icons", 11.0f * s, 400, as_rgba(255, 255, 255, 255),
+            AS_TEXT_ALIGN_CENTER, rc);
+    }
+    AsColor fg = dark ? as_rgba(255, 255, 255, 235) : as_rgba(20, 20, 24, 235);
+    fill_text(dc, label, L"Microsoft YaHei UI", 12.0f * s, 400, fg, AS_TEXT_ALIGN_LEFT,
+        D2D1::RectF(rc.right + 8.0f * s, 0.0f, (float)w, (float)h));
     return end_surface_draw(visual, dc);
 }
 
