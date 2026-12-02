@@ -52,18 +52,72 @@ static BOOL private_root(const wchar_t *store, wchar_t *root)
     return TRUE;
 }
 
-static BOOL make_private_path(const wchar_t *store, const wchar_t *name, wchar_t *dir, wchar_t *file)
+BOOL as_launchpad_storage_root(const wchar_t *store, const wchar_t *custom, wchar_t *out)
 {
-    wchar_t root[AS_PATH_CAP], guid_text[40];
+    if (custom && custom[0]) {
+        if (!full_path(custom, out)) return FALSE;
+        PathRemoveBackslashW(out);
+        return TRUE;
+    }
+    return private_root(store, out);
+}
+
+BOOL as_launchpad_storage_root_allowed(const wchar_t *desktop, const wchar_t *root)
+{
+    wchar_t d[AS_PATH_CAP], r[AS_PATH_CAP];
+    if (!full_path(desktop, d) || !full_path(root, r)) return FALSE;
+    PathRemoveBackslashW(d);
+    PathRemoveBackslashW(r);
+    size_t n = wcslen(d);
+    return !(_wcsnicmp(r, d, n) == 0 && (r[n] == 0 || r[n] == L'\\'));
+}
+
+static BOOL ensure_dir(const wchar_t *dir)
+{
+    int rc = SHCreateDirectoryExW(NULL, dir, NULL);
+    return rc == ERROR_SUCCESS || rc == ERROR_ALREADY_EXISTS || rc == ERROR_FILE_EXISTS;
+}
+
+static BOOL make_private_path(const wchar_t *root, const wchar_t *name, wchar_t *dir, wchar_t *file)
+{
+    wchar_t guid_text[40];
     GUID guid;
-    if (!private_root(store, root) ||
-        FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(&guid, guid_text, ARRAYSIZE(guid_text))) return FALSE;
+    if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(&guid, guid_text, ARRAYSIZE(guid_text))) return FALSE;
     int dn = swprintf(dir, AS_PATH_CAP, L"%ls\\%ls", root, guid_text);
     if (dn <= 0 || dn >= AS_PATH_CAP) return FALSE;
     int fn = swprintf(file, AS_PATH_CAP, L"%ls\\%ls", dir, name);
     if (fn <= 0 || fn >= AS_PATH_CAP) return FALSE;
-    if (!CreateDirectoryW(root, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return FALSE;
+    if (!ensure_dir(root)) return FALSE;
     return CreateDirectoryW(dir, NULL);
+}
+
+static BOOL guid_name(const wchar_t *name)
+{
+    IID iid;
+    return wcslen(name) == 38 && name[0] == L'{' && SUCCEEDED(IIDFromString(name, &iid));
+}
+
+/* Renames in place on one volume; across volumes the shell copies then deletes, showing progress for big trees. */
+static BOOL move_tree(const wchar_t *from, const wchar_t *to)
+{
+    if (GetFileAttributesW(to) != INVALID_FILE_ATTRIBUTES) {
+        SetLastError(ERROR_ALREADY_EXISTS);
+        return FALSE;
+    }
+    if (MoveFileExW(from, to, 0)) return TRUE;
+    if (GetLastError() != ERROR_NOT_SAME_DEVICE) return FALSE;
+    wchar_t src[AS_PATH_CAP + 1] = {0}, dst[AS_PATH_CAP + 1] = {0};
+    lstrcpynW(src, from, AS_PATH_CAP);
+    lstrcpynW(dst, to, AS_PATH_CAP);
+    SHFILEOPSTRUCTW op = {0};
+    op.wFunc = FO_MOVE;
+    op.pFrom = src;
+    op.pTo = dst;
+    op.fFlags = FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR | FOF_NOERRORUI;
+    if (SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted &&
+        GetFileAttributesW(from) == INVALID_FILE_ATTRIBUTES) return TRUE;
+    SetLastError(ERROR_GEN_FAILURE);
+    return FALSE;
 }
 
 static void discard_private_file(const wchar_t *file, const wchar_t *dir)
@@ -102,7 +156,7 @@ static int import_slot(const AsLaunchpadItem *items, int count, const wchar_t *p
 }
 
 /* The catalog row is published before the rename so a failed save never hides the folder. */
-static BOOL import_desktop_folder(const wchar_t *store, const wchar_t *path,
+static BOOL import_desktop_folder(const wchar_t *store, const wchar_t *root, const wchar_t *path,
     AsLaunchpadItem **items, int *count)
 {
     int index = import_slot(*items, *count, path);
@@ -112,7 +166,7 @@ static BOOL import_desktop_folder(const wchar_t *store, const wchar_t *path,
     AsLaunchpadItem item;
     wchar_t private_dir[AS_PATH_CAP], stored[AS_PATH_CAP];
     if (!as_launchpad_store_resolve_path(path, &item) ||
-        !make_private_path(store, PathFindFileNameW(path), private_dir, stored)) return FALSE;
+        !make_private_path(root, PathFindFileNameW(path), private_dir, stored)) return FALSE;
     AsLaunchpadItem *next = (AsLaunchpadItem *)malloc((size_t)new_count * sizeof(*next));
     if (!next) {
         RemoveDirectoryW(private_dir);
@@ -126,7 +180,7 @@ static BOOL import_desktop_folder(const wchar_t *store, const wchar_t *path,
 
     BOOL moved = FALSE;
     if (as_launchpad_store_save(store, next, new_count)) {
-        moved = MoveFileExW(path, stored, 0);
+        moved = move_tree(path, stored);
         if (!moved && !as_launchpad_store_save(store, *items, *count)) {
             as_log_warn("Launchpad folder move failed and the store could not be rolled back");
         }
@@ -143,16 +197,17 @@ static BOOL import_desktop_folder(const wchar_t *store, const wchar_t *path,
     return TRUE;
 }
 
-BOOL as_launchpad_store_import_desktop_shortcut(const wchar_t *store, const wchar_t *desktop,
-    const wchar_t *source, AsLaunchpadItem **items, int *count)
+BOOL as_launchpad_store_import_desktop_shortcut(const wchar_t *store, const wchar_t *storage,
+    const wchar_t *desktop, const wchar_t *source, AsLaunchpadItem **items, int *count)
 {
     if (!items || !count || *count < 0 || *count > AS_LAUNCHPAD_STORE_MAX_ITEMS ||
         !as_launchpad_is_desktop_shortcut(desktop, source)) return FALSE;
 
     AsLaunchpadItem item;
-    wchar_t path[AS_PATH_CAP];
-    if (!full_path(source, path)) return FALSE;
-    if (plain_directory(path)) return import_desktop_folder(store, path, items, count);
+    wchar_t path[AS_PATH_CAP], root[AS_PATH_CAP];
+    if (!full_path(source, path) || !as_launchpad_storage_root(store, storage, root) ||
+        !as_launchpad_storage_root_allowed(desktop, root)) return FALSE;
+    if (plain_directory(path)) return import_desktop_folder(store, root, path, items, count);
 
     int index = import_slot(*items, *count, path);
     int new_count = *count + (index == *count);
@@ -170,7 +225,7 @@ BOOL as_launchpad_store_import_desktop_shortcut(const wchar_t *store, const wcha
 
     if (guard != INVALID_HANDLE_VALUE &&
         as_launchpad_store_resolve_path(path, &item) &&
-        make_private_path(store, PathFindFileNameW(path), private_dir, stored)) {
+        make_private_path(root, PathFindFileNameW(path), private_dir, stored)) {
         staged = TRUE;
         if (CopyFileW(path, stored, TRUE)) {
             remove_source = open_source(path, DELETE, &after);
@@ -266,23 +321,28 @@ static BOOL move_folder_to_desktop(const wchar_t *desktop, const wchar_t *source
         int n = suffix == 1 ? swprintf(dest, AS_PATH_CAP, L"%ls\\%ls", desktop, name) :
             swprintf(dest, AS_PATH_CAP, L"%ls\\%ls (%d)", desktop, name, suffix);
         if (n <= 0 || n >= AS_PATH_CAP) return FALSE;
-        if (MoveFileExW(source, dest, 0)) return TRUE;
+        if (move_tree(source, dest)) return TRUE;
         DWORD err = GetLastError();
         if (err != ERROR_FILE_EXISTS && err != ERROR_ALREADY_EXISTS) return FALSE;
     }
     return FALSE;
 }
 
-static void cleanup_exported_original(const wchar_t *store, const wchar_t *file)
+/* Owned copies always sit alone in a {GUID} folder, whichever storage root they were moved into. */
+static BOOL owned_holder(const wchar_t *file, wchar_t *full, wchar_t *holder)
 {
-    wchar_t root[AS_PATH_CAP], dir[AS_PATH_CAP];
-    if (!file[0] || !private_root(store, root) || !full_path(file, dir)) return;
-    size_t len = wcslen(root);
-    if (_wcsnicmp(root, dir, len) != 0 || dir[len] != L'\\' || dir[len + 1] != L'{') return;
-    wchar_t *leaf = wcsrchr(dir, L'\\');
-    if (leaf - (dir + len + 1) != 38 || leaf[-1] != L'}') return;
+    if (!file[0] || !full_path(file, full)) return FALSE;
+    lstrcpynW(holder, full, AS_PATH_CAP);
+    wchar_t *leaf = wcsrchr(holder, L'\\');
+    if (!leaf || !leaf[1]) return FALSE;
     *leaf = 0;
-    discard_private_file(file, dir);
+    return guid_name(PathFindFileNameW(holder));
+}
+
+static void cleanup_exported_original(const wchar_t *file)
+{
+    wchar_t full[AS_PATH_CAP], holder[AS_PATH_CAP];
+    if (owned_holder(file, full, holder)) discard_private_file(full, holder);
 }
 
 BOOL as_launchpad_store_export_to_desktop(const wchar_t *store, const wchar_t *desktop,
@@ -307,7 +367,9 @@ BOOL as_launchpad_store_export_to_desktop(const wchar_t *store, const wchar_t *d
         } else if (shortcut_extension(item.target)) {
             source = item.target;
         } else {
-            if (!make_private_path(store, L"Shortcut.lnk", stage_dir, stage)) return FALSE;
+            wchar_t stage_root[AS_PATH_CAP];
+            if (!private_root(store, stage_root) ||
+                !make_private_path(stage_root, L"Shortcut.lnk", stage_dir, stage)) return FALSE;
             if (!make_shell_link(&item, stage)) {
                 discard_private_file(stage, stage_dir);
                 return FALSE;
@@ -324,7 +386,7 @@ BOOL as_launchpad_store_export_to_desktop(const wchar_t *store, const wchar_t *d
 
     as_launchpad_store_remove_at(items, count, index);
     if (!as_launchpad_store_save(store, items, *count)) {
-        if (folder && !MoveFileExW(dest, source, 0)) {
+        if (folder && !move_tree(dest, source)) {
             as_log_warn("Launchpad folder export could not publish the removal or move the folder back");
         }
         memmove(items + index + 1, items + index, (size_t)(*count - index) * sizeof(*items));
@@ -334,7 +396,60 @@ BOOL as_launchpad_store_export_to_desktop(const wchar_t *store, const wchar_t *d
         return FALSE;
     }
 
-    cleanup_exported_original(store, item.desktop_shortcut);
+    cleanup_exported_original(item.desktop_shortcut);
     SHChangeNotify(folder ? SHCNE_MKDIR : SHCNE_CREATE, SHCNF_PATHW, dest, NULL);
+    return TRUE;
+}
+
+static void rebase_path(wchar_t *field, size_t cap, const wchar_t *old_path, const wchar_t *new_path)
+{
+    wchar_t full[AS_PATH_CAP];
+    if (field[0] && full_path(field, full) && !_wcsicmp(full, old_path)) lstrcpynW(field, new_path, (int)cap);
+}
+
+/* Each item is saved as soon as its holder folder lands, so a later failure never strands an earlier one. */
+BOOL as_launchpad_store_relocate(const wchar_t *store, const wchar_t *new_root, int *out_moved, int *out_failed)
+{
+    if (out_moved) *out_moved = 0;
+    if (out_failed) *out_failed = 0;
+    wchar_t root[AS_PATH_CAP];
+    if (!full_path(new_root, root)) return FALSE;
+    PathRemoveBackslashW(root);
+    if (!ensure_dir(root)) return FALSE;
+
+    AsLaunchpadItem *items = NULL;
+    int count = 0;
+    if (!as_launchpad_store_load(store, &items, &count)) return FALSE;
+    int moved = 0, failed = 0;
+    for (int i = 0; i < count; i++) {
+        wchar_t old_file[AS_PATH_CAP], old_holder[AS_PATH_CAP], new_holder[AS_PATH_CAP], new_file[AS_PATH_CAP];
+        if (!owned_holder(items[i].desktop_shortcut, old_file, old_holder)) continue;
+        wchar_t parent[AS_PATH_CAP];
+        lstrcpynW(parent, old_holder, ARRAYSIZE(parent));
+        PathRemoveFileSpecW(parent);
+        if (!_wcsicmp(parent, root)) continue;
+        int hn = swprintf(new_holder, AS_PATH_CAP, L"%ls\\%ls", root, PathFindFileNameW(old_holder));
+        int fn = swprintf(new_file, AS_PATH_CAP, L"%ls\\%ls", new_holder, PathFindFileNameW(old_file));
+        if (hn <= 0 || hn >= AS_PATH_CAP || fn <= 0 || fn >= AS_PATH_CAP || !move_tree(old_holder, new_holder)) {
+            failed++;
+            continue;
+        }
+        AsLaunchpadItem before = items[i];
+        rebase_path(items[i].desktop_shortcut, ARRAYSIZE(items[i].desktop_shortcut), old_file, new_file);
+        rebase_path(items[i].target, ARRAYSIZE(items[i].target), old_file, new_file);
+        rebase_path(items[i].icon_source, ARRAYSIZE(items[i].icon_source), old_file, new_file);
+        if (!as_launchpad_store_save(store, items, count)) {
+            if (!move_tree(new_holder, old_holder)) {
+                as_log_warn("Launchpad relocation could not save the store or move an item back");
+            }
+            items[i] = before;
+            failed++;
+            continue;
+        }
+        moved++;
+    }
+    free(items);
+    if (out_moved) *out_moved = moved;
+    if (out_failed) *out_failed = failed;
     return TRUE;
 }

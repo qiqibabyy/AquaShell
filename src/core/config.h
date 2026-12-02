@@ -143,6 +143,7 @@ typedef struct {
     char hotkey[32];
     char click_to_open[16];
     BOOL show_all_shortcuts;
+    wchar_t storage_dir[AS_PATH_CAP]; /* where desktop items moved into Launchpad live; empty = default */
 } AsLaunchpadConfig;
 
 typedef struct {

@@ -1088,6 +1088,7 @@ static BOOL parse_launchpad_field(const char *key, JsonReader *r, void *ctx)
     if (ascii_icmp(key, "hotkey") == 0) return jr_parse_string_or_null_utf8(r, l->hotkey, sizeof(l->hotkey));
     if (ascii_icmp(key, "clickToOpen") == 0) return jr_parse_string_or_null_utf8(r, l->click_to_open, sizeof(l->click_to_open));
     if (ascii_icmp(key, "showAllShortcuts") == 0) return jr_parse_bool(r, &l->show_all_shortcuts);
+    if (ascii_icmp(key, "storageDir") == 0) return jr_parse_string_or_null_wide(r, l->storage_dir, ARRAYSIZE(l->storage_dir));
     return jr_skip_value(r);
 }
 
@@ -1650,7 +1651,8 @@ size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t o
     jw_cstr(&w, "    \"openWith\": "); jw_escaped_utf8(&w, cfg->launchpad.open_with); jw_cstr(&w, ",\r\n");
     jw_cstr(&w, "    \"hotkey\": "); jw_escaped_utf8(&w, cfg->launchpad.hotkey); jw_cstr(&w, ",\r\n");
     jw_cstr(&w, "    \"clickToOpen\": "); jw_escaped_utf8(&w, cfg->launchpad.click_to_open); jw_cstr(&w, ",\r\n");
-    jw_fmt(&w, "    \"showAllShortcuts\": %s\r\n", cfg->launchpad.show_all_shortcuts ? "true" : "false");
+    jw_fmt(&w, "    \"showAllShortcuts\": %s,\r\n", cfg->launchpad.show_all_shortcuts ? "true" : "false");
+    jw_cstr(&w, "    \"storageDir\": "); jw_escaped_wide(&w, cfg->launchpad.storage_dir); jw_cstr(&w, "\r\n");
     jw_cstr(&w, "  },\r\n");
 
     jw_cstr(&w, "  \"spotlight\": {\r\n");

@@ -233,7 +233,7 @@ BOOL sp_prompt_fields(SpState *st, const wchar_t *title,
     const wchar_t *first_label, wchar_t *first, size_t first_cap,
     const wchar_t *second_label, wchar_t *second, size_t second_cap);
 void sp_open_folder(const wchar_t *path);
-BOOL sp_pick_folder(HWND owner, wchar_t *out, size_t cap);
+BOOL sp_pick_folder(HWND owner, const wchar_t *title, wchar_t *out, size_t cap);
 int  sp_pick_app_files(HWND owner, wchar_t *buf, size_t cap);
 void ui_hotkey(SpState *st, const wchar_t *label, int which);
 

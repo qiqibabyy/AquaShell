@@ -39,9 +39,16 @@ BOOL as_launchpad_store_move(AsLaunchpadItem *items, int count, int from_idx, in
 
 /* Desktop moves cover shortcuts and folders on the personal Desktop path. Mutate the list only after a safe transfer. */
 BOOL as_launchpad_is_desktop_shortcut(const wchar_t *desktop, const wchar_t *file);
-BOOL as_launchpad_store_import_desktop_shortcut(const wchar_t *store, const wchar_t *desktop,
-    const wchar_t *source, AsLaunchpadItem **items, int *count);
+/* storage is the user's chosen root; NULL or empty means launchpad-shortcuts next to the store. */
+BOOL as_launchpad_store_import_desktop_shortcut(const wchar_t *store, const wchar_t *storage,
+    const wchar_t *desktop, const wchar_t *source, AsLaunchpadItem **items, int *count);
 BOOL as_launchpad_store_export_to_desktop(const wchar_t *store, const wchar_t *desktop,
     AsLaunchpadItem *items, int *count, int index);
+
+BOOL as_launchpad_storage_root(const wchar_t *store, const wchar_t *custom, wchar_t *out);
+/* A root on or under the Desktop would put moved items straight back on the Desktop. */
+BOOL as_launchpad_storage_root_allowed(const wchar_t *desktop, const wchar_t *root);
+/* Moves every owned item into new_root and saves the store after each one; items that fail stay put. */
+BOOL as_launchpad_store_relocate(const wchar_t *store, const wchar_t *new_root, int *out_moved, int *out_failed);
 
 #endif

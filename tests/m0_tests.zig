@@ -1125,11 +1125,11 @@ test "Launchpad moves desktop shortcuts both ways, persists the move and preserv
     var items: ?[*]c.AsLaunchpadItem = null;
     defer if (items) |list| std.c.free(list);
     var count: c_int = 0;
-    try testing.expect(c.as_launchpad_store_import_desktop_shortcut(bad_store, desktop, source, @ptrCast(&items), &count) == 0);
+    try testing.expect(c.as_launchpad_store_import_desktop_shortcut(bad_store, null, desktop, source, @ptrCast(&items), &count) == 0);
     try sandbox.access(locations[1], .{});
-    try testing.expect(c.as_launchpad_store_import_desktop_shortcut(store, desktop, nested, @ptrCast(&items), &count) == 0);
+    try testing.expect(c.as_launchpad_store_import_desktop_shortcut(store, null, desktop, nested, @ptrCast(&items), &count) == 0);
     try sandbox.access(locations[3], .{});
-    try testing.expect(c.as_launchpad_store_import_desktop_shortcut(store, desktop, source, @ptrCast(&items), &count) != 0);
+    try testing.expect(c.as_launchpad_store_import_desktop_shortcut(store, null, desktop, source, @ptrCast(&items), &count) != 0);
     try testing.expectError(error.FileNotFound, sandbox.access(locations[1], .{}));
     try testing.expectEqual(@as(c_int, 1), count);
     const private = try std.unicode.utf16LeToUtf8Alloc(alloc, std.mem.sliceTo(&items.?[0].desktop_shortcut, 0));
@@ -1172,7 +1172,7 @@ test "Launchpad moves desktop shortcuts both ways, persists the move and preserv
     try testing.expectEqual(@as(c_int, 0), c.lstrcmpiW(&legacy.target, &info.target));
     try testing.expectEqualSlices(u16, L("/d /c echo hello"), std.mem.sliceTo(&info.args, 0));
 
-    try testing.expect(c.as_launchpad_store_import_desktop_shortcut(store, desktop, exported_w, @ptrCast(&items), &count) != 0);
+    try testing.expect(c.as_launchpad_store_import_desktop_shortcut(store, null, desktop, exported_w, @ptrCast(&items), &count) != 0);
     try testing.expectError(error.FileNotFound, sandbox.access("Desktop\\Legacy cmd.lnk", .{}));
     try testing.expect(c.as_shortcut_read_lnk(&items.?[0].desktop_shortcut, &info) != 0);
     try testing.expectEqualSlices(u16, L("/d /c echo hello"), std.mem.sliceTo(&info.args, 0));
@@ -1188,7 +1188,7 @@ test "Launchpad moves desktop shortcuts both ways, persists the move and preserv
     const folder_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, folder);
     defer alloc.free(folder_w);
     try testing.expect(c.as_launchpad_is_desktop_shortcut(desktop, folder_w) != 0);
-    try testing.expect(c.as_launchpad_store_import_desktop_shortcut(store, desktop, folder_w, @ptrCast(&reopened), &count) != 0);
+    try testing.expect(c.as_launchpad_store_import_desktop_shortcut(store, null, desktop, folder_w, @ptrCast(&reopened), &count) != 0);
     try testing.expectEqual(@as(c_int, 1), count);
     try testing.expectError(error.FileNotFound, sandbox.access("Desktop\\Folder", .{}));
     try testing.expectEqualSlices(u16, L("Folder"), std.mem.sliceTo(&reopened.?[0].name, 0));
@@ -1207,6 +1207,64 @@ test "Launchpad moves desktop shortcuts both ways, persists the move and preserv
     const back = try sandbox.readFileAlloc(alloc, "Desktop\\Folder (2)\\Website.url", 1024);
     defer alloc.free(back);
     try testing.expectEqualStrings(other, back);
+
+    const custom = try std.fmt.allocPrint(alloc, "{s}\\Custom\\Nested", .{root});
+    defer alloc.free(custom);
+    const custom_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, custom);
+    defer alloc.free(custom_w);
+    const inside = try std.fmt.allocPrint(alloc, "{s}\\Desktop\\Inside", .{root});
+    defer alloc.free(inside);
+    const inside_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, inside);
+    defer alloc.free(inside_w);
+    try testing.expect(c.as_launchpad_storage_root_allowed(desktop, custom_w) != 0);
+    try testing.expect(c.as_launchpad_storage_root_allowed(desktop, desktop) == 0);
+    try testing.expect(c.as_launchpad_storage_root_allowed(desktop, inside_w) == 0);
+
+    try sandbox.makeDir("Desktop\\Second");
+    try sandbox.writeFile(.{ .sub_path = "Desktop\\Second\\a.txt", .data = "payload" });
+    const second = try std.fmt.allocPrint(alloc, "{s}\\Desktop\\Second", .{root});
+    defer alloc.free(second);
+    const second_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, second);
+    defer alloc.free(second_w);
+    try testing.expect(c.as_launchpad_store_import_desktop_shortcut(store, inside_w, desktop, second_w, @ptrCast(&reopened), &count) == 0);
+    try sandbox.access("Desktop\\Second\\a.txt", .{});
+    try testing.expect(c.as_launchpad_store_import_desktop_shortcut(store, custom_w, desktop, second_w, @ptrCast(&reopened), &count) != 0);
+    try testing.expectError(error.FileNotFound, sandbox.access("Desktop\\Second", .{}));
+    const in_custom = try std.unicode.utf16LeToUtf8Alloc(alloc, std.mem.sliceTo(&reopened.?[0].desktop_shortcut, 0));
+    defer alloc.free(in_custom);
+    try testing.expect(std.mem.startsWith(u8, in_custom, custom));
+
+    const moved_root = try std.fmt.allocPrint(alloc, "{s}\\Moved", .{root});
+    defer alloc.free(moved_root);
+    const moved_root_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, moved_root);
+    defer alloc.free(moved_root_w);
+    var moved: c_int = -1;
+    var failed: c_int = -1;
+    try testing.expect(c.as_launchpad_store_relocate(store, moved_root_w, &moved, &failed) != 0);
+    try testing.expectEqual(@as(c_int, 1), moved);
+    try testing.expectEqual(@as(c_int, 0), failed);
+    try testing.expectError(error.FileNotFound, std.fs.cwd().access(in_custom, .{}));
+    try testing.expect(c.as_launchpad_store_relocate(store, moved_root_w, &moved, &failed) != 0);
+    try testing.expectEqual(@as(c_int, 0), moved);
+
+    std.c.free(reopened.?);
+    reopened = null;
+    try testing.expect(c.as_launchpad_store_load(store, @ptrCast(&reopened), &count) != 0);
+    try testing.expectEqual(@as(c_int, 1), count);
+    const relocated = try std.unicode.utf16LeToUtf8Alloc(alloc, std.mem.sliceTo(&reopened.?[0].desktop_shortcut, 0));
+    defer alloc.free(relocated);
+    try testing.expect(std.mem.startsWith(u8, relocated, moved_root));
+    try testing.expectEqualSlices(u16, std.mem.sliceTo(&reopened.?[0].desktop_shortcut, 0), std.mem.sliceTo(&reopened.?[0].target, 0));
+    const relocated_file = try std.fmt.allocPrint(alloc, "{s}\\a.txt", .{relocated});
+    defer alloc.free(relocated_file);
+    const relocated_data = try std.fs.cwd().readFileAlloc(alloc, relocated_file, 64);
+    defer alloc.free(relocated_data);
+    try testing.expectEqualStrings("payload", relocated_data);
+
+    try testing.expect(c.as_launchpad_store_export_to_desktop(store, desktop, reopened, &count, 0) != 0);
+    const home = try sandbox.readFileAlloc(alloc, "Desktop\\Second\\a.txt", 64);
+    defer alloc.free(home);
+    try testing.expectEqualStrings("payload", home);
 }
 
 test "milestone 7 file index excludes build dirs, walks temp tree, roundtrips binary cache, and queries by name + pinyin" {

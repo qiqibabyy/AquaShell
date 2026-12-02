@@ -53,7 +53,7 @@ void page_search(SpState *st)
     int b = ui_buttons(st, k_acts, 2, 0, c->spotlight.path_count >= AS_MAX_SPOTLIGHT_PATHS ? 1u : 0u);
     if (b == 0 && !st->selftest) {
         wchar_t folder[AS_PATH_CAP];
-        if (sp_pick_folder(st->hwnd, folder, ARRAYSIZE(folder))) {
+        if (sp_pick_folder(st->hwnd, L"\x9009\x62E9\x8981\x641C\x7D22\x7684\x6587\x4EF6\x5939", folder, ARRAYSIZE(folder))) {
             if (as_settings_add_spotlight_path(&c->spotlight, folder)) {
                 sp_commit(st);
                 sp_post_core(NULL, AS_MSG_SHELL_REBUILD_INDEX, 0);

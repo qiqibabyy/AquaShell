@@ -431,7 +431,7 @@ int sp_pick_app_files(HWND owner, wchar_t *buf, size_t cap)
     return GetOpenFileNameW(&ofn) ? 1 : 0;
 }
 
-BOOL sp_pick_folder(HWND owner, wchar_t *out, size_t cap)
+BOOL sp_pick_folder(HWND owner, const wchar_t *title, wchar_t *out, size_t cap)
 {
     IFileOpenDialog *dlg = NULL;
     BOOL ok = FALSE;
@@ -439,7 +439,7 @@ BOOL sp_pick_folder(HWND owner, wchar_t *out, size_t cap)
     DWORD opts = 0;
     IFileOpenDialog_GetOptions(dlg, &opts);
     IFileOpenDialog_SetOptions(dlg, opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-    IFileOpenDialog_SetTitle(dlg, L"\x9009\x62E9\x8981\x641C\x7D22\x7684\x6587\x4EF6\x5939");
+    IFileOpenDialog_SetTitle(dlg, title);
     if (SUCCEEDED(IFileOpenDialog_Show(dlg, owner))) {
         IShellItem *item = NULL;
         if (SUCCEEDED(IFileOpenDialog_GetResult(dlg, &item)) && item) {

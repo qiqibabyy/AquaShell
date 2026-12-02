@@ -396,7 +396,8 @@ static BOOL lp_add_paths_and_refresh(LpState *st, const wchar_t *const *paths, i
 
     for (int i = 0; i < path_count; i++) {
         if (desktop_drop && as_launchpad_is_desktop_shortcut(st->desktop_dir, paths[i])) {
-            if (as_launchpad_store_import_desktop_shortcut(st->store_path, st->desktop_dir, paths[i], &copy, &n)) {
+            if (as_launchpad_store_import_desktop_shortcut(st->store_path,
+                    st->cfg.launchpad.storage_dir, st->desktop_dir, paths[i], &copy, &n)) {
                 added++;
                 moved = TRUE;
             } else {
