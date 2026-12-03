@@ -1,0 +1,20 @@
+# 默认按文本自动规范化换行，避免 LF/CRLF 混用告警
+* text=auto
+
+# Windows 批处理、脚本与 VS 工程使用 CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.sln text eol=crlf
+*.rc text eol=crlf
+
+# Shell 脚本使用 LF
+*.sh text eol=lf
+
+# 二进制资产不做换行转换
+*.png binary
+*.ico binary
+*.bin binary
+*.exe binary
+*.dll binary
+*.pdb binary

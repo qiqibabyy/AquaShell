@@ -14,7 +14,11 @@
 #define SP_FONT L"Segoe UI Variable Text"
 #define SP_DISPLAY_FONT L"Segoe UI Variable Display"
 #define SP_ICON_FONT L"Segoe Fluent Icons"
+#ifdef AS_VERSION_WIDE
+#define SP_VERSION AS_VERSION_WIDE
+#else
 #define SP_VERSION L"0.1.0"
+#endif
 
 enum {
     k_sp_w = 960,

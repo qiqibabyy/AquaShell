@@ -3,6 +3,7 @@
 #include <shellapi.h>
 #include "../core/cli.h"
 #include "../core/log.h"
+#include "../core/crash_dump.h"
 #include "../core/config.h"
 #include "../core/autostart.h"
 #include "../core/recovery.h"
@@ -16,6 +17,32 @@
 #include "../panels/spotlight_panel.h"
 #include "../panels/settings_panel.h"
 #include "../panels/notes_panel.h"
+#include "../panels/quick_look_panel.h"
+#include "../panels/quick_look_content.h"
+#include "../render/render.h"
+
+static void write_crash_dump_and_log(EXCEPTION_POINTERS *info)
+{
+    wchar_t dump_w[AS_PATH_CAP] = {0};
+    if (as_crash_dump_write(info, dump_w, ARRAYSIZE(dump_w)) && dump_w[0]) {
+        char dump_u8[AS_PATH_CAP * 2] = {0};
+        if (WideCharToMultiByte(CP_UTF8, 0, dump_w, -1, dump_u8, (int)sizeof(dump_u8), NULL, NULL) > 0) {
+            as_log_error("Crash minidump written to %s", dump_u8);
+        } else {
+            as_log_error("Crash minidump written to logs directory");
+        }
+    } else {
+        as_log_warn("Crash minidump could not be written");
+    }
+}
+
+static LONG WINAPI panel_exception_filter(EXCEPTION_POINTERS *info)
+{
+    DWORD code = (info && info->ExceptionRecord) ? info->ExceptionRecord->ExceptionCode : 0;
+    as_log_error("Unhandled SEH exception 0x%08lX in helper/panel process", (unsigned long)code);
+    write_crash_dump_and_log(info);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 
 static LONG WINAPI emergency_exception_filter(EXCEPTION_POINTERS *info)
 {
@@ -23,6 +50,7 @@ static LONG WINAPI emergency_exception_filter(EXCEPTION_POINTERS *info)
     as_log_error("Unhandled SEH exception 0x%08lX; running in-process desktop recovery", (unsigned long)code);
     as_appbar_remove_all();
     as_recovery_restore();
+    write_crash_dump_and_log(info);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -43,13 +71,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
     (void)command;
     (void)show;
 
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    as_log_init();
-
     int argc = 0;
     wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    int pdf_worker_exit = 0;
+    if (as_ql_pdf_worker_dispatch(argc, (const wchar_t *const *)argv, &pdf_worker_exit)) {
+        if (argv) LocalFree(argv);
+        return pdf_worker_exit;
+    }
     AsCliOptions cli = as_cli_parse(argc, (const wchar_t *const *)argv);
     if (argv) LocalFree(argv);
+
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    as_log_init();
+    SetUnhandledExceptionFilter(panel_exception_filter);
 
     if (cli.self_test_notes) {
         HRESULT hr = OleInitialize(NULL);
@@ -58,6 +92,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
         as_log_info("AquaShell Notes self-test: %s", ok ? "pass" : "fail");
         as_log_shutdown();
         return ok ? 0 : 104;
+    }
+
+    if (cli.self_test_quick_look) {
+        HRESULT hr = OleInitialize(NULL);
+        BOOL ok = SUCCEEDED(hr) && as_render_init() && as_quick_look_panel_selftest(GetDesktopWindow());
+        as_render_shutdown();
+        if (SUCCEEDED(hr)) OleUninitialize();
+        as_log_info("Quick Look panel self-test: %s", ok ? "pass" : "fail");
+        as_log_shutdown();
+        return ok ? 0 : 121;
     }
 
     /* Lightweight out-of-process crash watchdog (~1 MB RAM, no COM/GPU/UI) */

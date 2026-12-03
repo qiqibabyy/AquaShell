@@ -97,6 +97,15 @@ void page_dock(SpState *st)
     if (ui_toggle(st, L"\x663E\x793A\x672A\x56FA\x5B9A\x7684\x8FD0\x884C\x4E2D\x5E94\x7528", NULL, &c->dock.show_unpinned_running_apps)) sp_commit(st);
     if (ui_toggle(st, L"\x663E\x793A\x56DE\x6536\x7AD9", NULL, &c->dock.show_recycle_bin)) sp_commit(st);
     if (ui_toggle(st, L"\x70B9\x51FB\x524D\x53F0\x5E94\x7528\x65F6\x5C06\x5176\x6700\x5C0F\x5316", NULL, &c->dock.click_minimizes_if_frontmost)) sp_commit(st);
+    static const wchar_t *const animations[] = {
+        L"\u5e73\u6ed1\u7f29\u653e", L"\u6f0f\u6597\u6536\u62e2",
+        L"\u6de1\u5165\u6de1\u51fa", L"\u5173\u95ed"
+    };
+    int animation = (int)c->dock.window_animation;
+    if (ui_popup(st, L"\u7a97\u53e3\u52a8\u753b", NULL, animations, ARRAYSIZE(animations), &animation)) {
+        c->dock.window_animation = (AsDockWindowAnimation)animation;
+        sp_commit(st);
+    }
     ui_group_end(st);
 
     ui_caption(st, L"\x65B0\x6D88\x606F");

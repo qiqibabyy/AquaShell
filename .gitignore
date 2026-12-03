@@ -7,11 +7,13 @@
 
 # Native (Zig/C) build outputs and caches
 zig-out/
+zig-out-*/
 .zig-cache/
 zig-cache/
 # Local backups
 *.bak
 *.bak-*
+*.in-use-*
 # Logs
 *.log
 logs/

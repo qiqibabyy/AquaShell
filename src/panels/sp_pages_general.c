@@ -90,6 +90,7 @@ void page_general(SpState *st)
     ui_caption(st, L"\x5FEB\x6377\x952E");
     ui_group_begin(st);
     ui_hotkey(st, L"\x65B0\x5EFA\x5FEB\x901F\x4FBF\x7B7E", SP_HOTKEY_NOTES);
+    if (ui_toggle(st, L"空格预览", L"在资源管理器或桌面选中文件后，按空格打开预览", &c->general.quick_look)) sp_commit(st);
     ui_group_end(st);
 
     ui_caption(st, L"\x542F\x52A8\x4E0E\x4EFB\x52A1\x680F");

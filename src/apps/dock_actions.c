@@ -91,10 +91,11 @@ int as_dock_click_select_window(AsDockClickState *state, const wchar_t *key, int
 typedef struct {
     HWND notify_hwnd;
     UINT msg_result;
+    BOOL expand_file;
     wchar_t dock_key[AS_PATH_CAP];
-    wchar_t file[AS_PATH_CAP];
     wchar_t args[512];
     wchar_t working_dir[AS_PATH_CAP];
+    wchar_t file[];
 } LaunchTask;
 
 static DWORD WINAPI launch_thread_proc(LPVOID param)
@@ -105,7 +106,7 @@ static DWORD WINAPI launch_thread_proc(LPVOID param)
     HRESULT com_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 
     wchar_t expanded_file[AS_PATH_CAP] = {0};
-    DWORD n = ExpandEnvironmentStringsW(t->file, expanded_file, ARRAYSIZE(expanded_file));
+    DWORD n = t->expand_file ? ExpandEnvironmentStringsW(t->file, expanded_file, ARRAYSIZE(expanded_file)) : 0;
     const wchar_t *file = (n > 0 && n < ARRAYSIZE(expanded_file)) ? expanded_file : t->file;
 
     wchar_t expanded_dir[AS_PATH_CAP] = {0};
@@ -162,17 +163,19 @@ static DWORD WINAPI launch_thread_proc(LPVOID param)
     return 0;
 }
 
-BOOL as_launcher_open_async(HWND notify_hwnd, UINT msg_result, const wchar_t *dock_key,
-    const wchar_t *file, const wchar_t *args, const wchar_t *working_dir)
+static BOOL launch_async(HWND notify_hwnd, UINT msg_result, const wchar_t *dock_key,
+    const wchar_t *file, const wchar_t *args, const wchar_t *working_dir, BOOL expand_file)
 {
     if (!file || !file[0]) return FALSE;
-    LaunchTask *task = (LaunchTask *)calloc(1, sizeof(LaunchTask));
+    size_t bytes = (wcslen(file) + 1) * sizeof(wchar_t);
+    LaunchTask *task = (LaunchTask *)calloc(1, sizeof(LaunchTask) + bytes);
     if (!task) return FALSE;
 
     task->notify_hwnd = notify_hwnd;
     task->msg_result = msg_result;
+    task->expand_file = expand_file;
     if (dock_key) lstrcpynW(task->dock_key, dock_key, ARRAYSIZE(task->dock_key));
-    lstrcpynW(task->file, file, ARRAYSIZE(task->file));
+    memcpy(task->file, file, bytes);
     if (args) lstrcpynW(task->args, args, ARRAYSIZE(task->args));
     if (working_dir) lstrcpynW(task->working_dir, working_dir, ARRAYSIZE(task->working_dir));
 
@@ -183,6 +186,17 @@ BOOL as_launcher_open_async(HWND notify_hwnd, UINT msg_result, const wchar_t *do
     }
     CloseHandle(th);
     return TRUE;
+}
+
+BOOL as_launcher_open_async(HWND notify_hwnd, UINT msg_result, const wchar_t *dock_key,
+    const wchar_t *file, const wchar_t *args, const wchar_t *working_dir)
+{
+    return launch_async(notify_hwnd, msg_result, dock_key, file, args, working_dir, TRUE);
+}
+
+BOOL as_launcher_open_file_async(HWND notify_hwnd, UINT msg_result, const wchar_t *path)
+{
+    return launch_async(notify_hwnd, msg_result, NULL, path, NULL, NULL, FALSE);
 }
 
 enum { k_open_with_max = 16 };

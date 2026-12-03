@@ -1,7 +1,27 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+// Single source of truth for AquaShell version (injected into C code and Win32 VERSIONINFO).
+const default_app_version = std.SemanticVersion{ .major = 0, .minor = 1, .patch = 0 };
+
 pub fn build(b: *std.Build) void {
+    const version_str = b.option(
+        []const u8,
+        "version",
+        "Override application semantic version (default: 0.1.0)",
+    ) orelse b.fmt("{d}.{d}.{d}", .{
+        default_app_version.major,
+        default_app_version.minor,
+        default_app_version.patch,
+    });
+    const parsed_ver = std.SemanticVersion.parse(version_str) catch
+        @panic("Invalid -Dversion value; expected semantic version like 0.1.0");
+    const version_file_str = b.fmt("{d}.{d}.{d}.0", .{ parsed_ver.major, parsed_ver.minor, parsed_ver.patch });
+    const version_csv = b.fmt("{d},{d},{d},0", .{ parsed_ver.major, parsed_ver.minor, parsed_ver.patch });
+    const version_c_str = b.fmt("\"{s}\"", .{version_str});
+    const version_wide_str = b.fmt("L\"{s}\"", .{version_str});
+    const version_file_c_str = b.fmt("\"{s}\"", .{version_file_str});
+
     const default_target: std.Target.Query = if (builtin.os.tag == .windows)
         .{ .os_tag = .windows, .abi = .gnu }
     else
@@ -51,12 +71,17 @@ pub fn build(b: *std.Build) void {
     });
 
     app_mod.addIncludePath(b.path("src"));
+    app_mod.addCMacro("AS_VERSION_STR", version_c_str);
+    app_mod.addCMacro("AS_VERSION_WIDE", version_wide_str);
+    app_mod.addCMacro("AS_VERSION_FILE_STR", version_file_c_str);
+    app_mod.addCMacro("AS_VERSION_CSV", version_csv);
     app_mod.addCSourceFiles(.{
         .files = &.{
             "src/native/main.c",
             "src/core/cli.c",
             "src/core/paths.c",
             "src/core/log.c",
+            "src/core/crash_dump.c",
             "src/core/config.c",
             "src/core/autostart.c",
             "src/core/recovery.c",
@@ -65,9 +90,12 @@ pub fn build(b: *std.Build) void {
             "src/shell/instance.c",
             "src/shell/appbar.c",
             "src/shell/fullscreen.c",
+            "src/shell/menubar_overlap.c",
             "src/shell/hotkeys.c",
             "src/shell/monitors.c",
             "src/shell/shell_host.c",
+            "src/shell/shell_selftest.c",
+            "src/shell/dock_window_transition.c",
             "src/shell/tray_layout.c",
             "src/shell/tray_host.c",
             "src/shell/taskband_relay.c",
@@ -92,6 +120,7 @@ pub fn build(b: *std.Build) void {
             "src/panels/notes_chrome.c",
             "src/panels/notes_panel.c",
             "src/panels/notes_quick.c",
+            "src/panels/quick_look_panel.c",
             "src/panels/control_center.c",
             "src/panels/calendar_panel.c",
             "src/panels/launchpad_layout.c",
@@ -137,6 +166,8 @@ pub fn build(b: *std.Build) void {
             "src/render/host_backdrop.cpp",
             "src/render/tsf_input.cpp",
             "src/shell/virtual_desktop.cpp",
+            "src/shell/quick_look_trigger.cpp",
+            "src/panels/quick_look_content.cpp",
             "src/apps/jumplist.cpp",
             "src/apps/login_items.cpp",
             "src/status/system_controls.cpp",
@@ -146,6 +177,10 @@ pub fn build(b: *std.Build) void {
 
     app_mod.addWin32ResourceFile(.{
         .file = b.path("src/native/resources.rc"),
+        .flags = &.{
+            b.fmt("/DAS_VERSION_CSV={s}", .{version_csv}),
+            b.fmt("/DAS_VERSION_FILE_STR={s}", .{version_file_c_str}),
+        },
     });
 
     const system_libs: []const []const u8 = &.{
@@ -221,12 +256,16 @@ pub fn build(b: *std.Build) void {
     selftest_step.dependOn(&selftest_cmd.step);
 
     const test_mod = b.createModule(.{
-        .root_source_file = b.path("tests/m0_tests.zig"),
+        .root_source_file = b.path("tests/all_tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
     test_mod.addIncludePath(b.path("src"));
+    test_mod.addCMacro("AS_VERSION_STR", version_c_str);
+    test_mod.addCMacro("AS_VERSION_WIDE", version_wide_str);
+    test_mod.addCMacro("AS_VERSION_FILE_STR", version_file_c_str);
+    test_mod.addCMacro("AS_VERSION_CSV", version_csv);
     test_mod.addAnonymousImport("pinyin_bin", .{
         .root_source_file = b.path("assets/pinyin.bin"),
     });
@@ -235,6 +274,7 @@ pub fn build(b: *std.Build) void {
             "src/core/cli.c",
             "src/core/paths.c",
             "src/core/log.c",
+            "src/core/crash_dump.c",
             "src/core/config.c",
             "src/core/autostart.c",
             "src/core/recovery.c",

@@ -815,18 +815,28 @@ extern "C" HWND as_window_hwnd(const AsWindow *win)
     return win ? win->hwnd : nullptr;
 }
 
-extern "C" void as_window_place_physical(AsWindow *win, RECT physical_rc, BOOL topmost)
+static void place_window(AsWindow *win, RECT physical_rc, HWND after, UINT flags)
 {
     if (!win || !win->hwnd) return;
     win->bounds = physical_rc;
     SetWindowPos(
         win->hwnd,
-        topmost ? HWND_TOPMOST : HWND_NOTOPMOST,
+        after,
         physical_rc.left,
         physical_rc.top,
         physical_rc.right - physical_rc.left,
         physical_rc.bottom - physical_rc.top,
-        SWP_NOACTIVATE);
+        SWP_NOACTIVATE | flags);
+}
+
+extern "C" void as_window_place_physical(AsWindow *win, RECT physical_rc, BOOL topmost)
+{
+    place_window(win, physical_rc, topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0);
+}
+
+extern "C" void as_window_move_physical(AsWindow *win, RECT physical_rc)
+{
+    place_window(win, physical_rc, nullptr, SWP_NOZORDER);
 }
 
 extern "C" void as_window_set_topmost(AsWindow *win, BOOL topmost, BOOL hide_when_not_topmost)
@@ -3317,6 +3327,38 @@ extern "C" BOOL as_canvas_save_png(AsCanvas *canvas, const wchar_t *path)
     return ok;
 }
 
+extern "C" BOOL as_canvas_blit(AsCanvas *canvas, HDC destination)
+{
+    if (!canvas || !canvas->offscreen || !destination) return FALSE;
+    UINT width = 0, height = 0;
+    if (FAILED(canvas->offscreen->GetSize(&width, &height)) || !width || !height ||
+        width > UINT_MAX / 4 || height > UINT_MAX / (width * 4)) return FALSE;
+
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = (LONG)width;
+    info.bmiHeader.biHeight = -(LONG)height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    HDC memory = CreateCompatibleDC(destination);
+    if (!memory) return FALSE;
+    void *pixels = nullptr;
+    HBITMAP bitmap = CreateDIBSection(destination, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    BOOL ok = FALSE;
+    if (bitmap && pixels && SUCCEEDED(canvas->offscreen->CopyPixels(nullptr, width * 4,
+            width * 4 * height, static_cast<BYTE *>(pixels)))) {
+        HGDIOBJ previous = SelectObject(memory, bitmap);
+        if (previous && previous != HGDI_ERROR) {
+            ok = BitBlt(destination, 0, 0, (int)width, (int)height, memory, 0, 0, SRCCOPY);
+            SelectObject(memory, previous);
+        }
+    }
+    if (bitmap) DeleteObject(bitmap);
+    DeleteDC(memory);
+    return ok;
+}
+
 extern "C" BOOL as_canvas_present_layered(AsCanvas *canvas, HWND hwnd)
 {
     if (!canvas || !canvas->offscreen || !hwnd || !IsWindow(hwnd)) return FALSE;
@@ -3549,14 +3591,20 @@ extern "C" void as_canvas_draw_text(AsCanvas *canvas, float x, float y, float w,
 
 extern "C" void as_canvas_draw_bitmap(AsCanvas *canvas, const AsBitmap *bmp, float x, float y, float w, float h)
 {
-    if (!canvas || !canvas->rt || !bmp || !bmp->pixels || bmp->width <= 0 || bmp->height <= 0) return;
+    if (!bmp || bmp->width <= 0 || bmp->height <= 0) return;
+    as_canvas_draw_pbgra(canvas, bmp->pixels, (UINT)bmp->width, (UINT)bmp->height, (UINT)bmp->stride, x, y, w, h);
+}
+
+extern "C" void as_canvas_draw_pbgra(AsCanvas *canvas, const BYTE *pixels, UINT width, UINT height, UINT stride,
+    float x, float y, float w, float h)
+{
+    if (!canvas || !canvas->rt || !pixels || !width || !height) return;
     D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
         96.0f, 96.0f);
     ID2D1Bitmap *d2d_bmp = nullptr;
     if (SUCCEEDED(canvas->rt->CreateBitmap(
-            D2D1::SizeU((UINT32)bmp->width, (UINT32)bmp->height),
-            bmp->pixels, (UINT32)bmp->stride, &props, &d2d_bmp)) && d2d_bmp) {
+            D2D1::SizeU(width, height), pixels, stride, &props, &d2d_bmp)) && d2d_bmp) {
         canvas->rt->DrawBitmap(
             d2d_bmp,
             D2D1::RectF(x, y, x + w, y + h),

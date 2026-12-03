@@ -15,6 +15,7 @@ static const SearchSetting settings[] = {
     {L"\u5916\u89c2\u9884\u8bbe", L"\u4e3b\u9898 \u5bfc\u5165 \u5bfc\u51fa \u4fdd\u5b58", L"\u5916\u89c2", NULL, AS_SETTINGS_PAGE_APPEARANCE},
     {L"\u56fe\u6807\u5927\u5c0f", L"\u5c3a\u5bf8 \u653e\u5927 size icon", L"Dock", L"\u56fe\u6807\u5927\u5c0f", AS_SETTINGS_PAGE_DOCK},
     {L"\u81ea\u52a8\u9690\u85cf Dock", L"\u9690\u85cf \u5e95\u90e8", L"Dock", L"\u81ea\u52a8\u9690\u85cf Dock", AS_SETTINGS_PAGE_DOCK},
+    {L"\u7a97\u53e3\u52a8\u753b", L"\u7f29\u653e \u6f0f\u6597 \u6de1\u5165\u6de1\u51fa \u6700\u5c0f\u5316 animation", L"Dock", L"\u7a97\u53e3\u52a8\u753b", AS_SETTINGS_PAGE_DOCK},
     {L"\u65b0\u6d88\u606f\u89d2\u6807", L"\u89d2\u6807 \u7ea2\u70b9 \u8df3\u52a8 badge", L"Dock", L"\u663e\u793a\u65b0\u6d88\u606f\u89d2\u6807", AS_SETTINGS_PAGE_DOCK},
     {L"\u56fa\u5b9a\u9879\u76ee", L"\u9501\u5b9a \u5e94\u7528 \u6587\u4ef6 \u7f51\u5740 pin", L"Dock", L"\u6062\u590d\u9ed8\u8ba4\u2026", AS_SETTINGS_PAGE_DOCK},
     {L"\u83dc\u5355\u680f\u9ad8\u5ea6", L"\u9ad8 \u5c3a\u5bf8 menubar", L"\u83dc\u5355\u680f", L"\u9ad8\u5ea6", AS_SETTINGS_PAGE_MENUBAR},
@@ -24,6 +25,7 @@ static const SearchSetting settings[] = {
     {L"Windows \u4efb\u52a1\u680f", L"\u4efb\u52a1\u680f \u4fee\u590d \u9690\u85cf \u6062\u590d taskbar", L"\u901a\u7528", L"\u9690\u85cf Windows \u4efb\u52a1\u680f", AS_SETTINGS_PAGE_GENERAL},
     {L"\u767b\u5f55\u65f6\u542f\u52a8", L"\u5f00\u673a \u81ea\u542f autostart", L"\u901a\u7528", L"\u767b\u5f55 Windows \u65f6\u542f\u52a8 AquaShell", AS_SETTINGS_PAGE_GENERAL},
     {L"\u4fbf\u7b7e\u5feb\u6377\u952e", L"\u65b0\u5efa\u5feb\u901f\u4fbf\u7b7e notes hotkey alt+n", L"\u901a\u7528", L"\u65b0\u5efa\u5feb\u901f\u4fbf\u7b7e", AS_SETTINGS_PAGE_GENERAL},
+    {L"空格预览", L"快速查看 文件预览 quick look quicklook space", L"通用", L"空格预览", AS_SETTINGS_PAGE_GENERAL},
     {L"\u542f\u52a8\u53f0\u5feb\u6377\u952e", L"\u542f\u52a8\u53f0 \u5feb\u6377\u952e \u5e94\u7528 launchpad", L"\u542f\u52a8\u53f0", NULL, AS_SETTINGS_PAGE_LAUNCHPAD},
     {L"\u805a\u7126\u641c\u7d22\u5feb\u6377\u952e", L"\u805a\u7126 \u641c\u7d22 \u5feb\u6377\u952e \u6587\u4ef6 spotlight", L"\u805a\u7126\u641c\u7d22", NULL, AS_SETTINGS_PAGE_SEARCH},
     {L"\u7248\u672c\u4e0e\u65e5\u5fd7", L"\u5173\u4e8e \u65e5\u5fd7 \u914d\u7f6e license", L"\u5173\u4e8e AquaShell", NULL, AS_SETTINGS_PAGE_ABOUT}

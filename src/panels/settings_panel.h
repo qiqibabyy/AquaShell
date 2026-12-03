@@ -3,6 +3,7 @@
 
 #include "../native/win32_common.h"
 #include "../core/config.h"
+#include "../shell/shell_messages.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -24,14 +25,7 @@ typedef enum {
 
 enum {
     /* Messages posted to AquaShell.Settings */
-    AS_MSG_SETTINGS_SHOW_PAGE = WM_APP + 80,
-
-    /* Messages posted to AquaShell.MenuBar (Core) from Settings */
-    AS_MSG_SHELL_RELOAD_CONFIG  = WM_APP + 13,
-    AS_MSG_SHELL_RESCAN_CATALOG = WM_APP + 14,
-    AS_MSG_SHELL_REBUILD_INDEX  = WM_APP + 15,
-    AS_MSG_SHELL_REPAIR_TASKBAR = WM_APP + 16, /* wParam: 0=repair, 1=repair+explorer, 2=restore&exit */
-    AS_MSG_SHELL_SUSPEND_HOTKEYS = WM_APP + 17 /* wParam: 1=suspend while Settings captures a combo, 0=resume */
+    AS_MSG_SETTINGS_SHOW_PAGE = WM_APP + 80
 };
 
 #define AS_APPEARANCE_COPYDATA 0x41535056u

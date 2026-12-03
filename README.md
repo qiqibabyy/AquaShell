@@ -1,8 +1,16 @@
 # AquaShell
 
-AquaShell 为 Windows 11 提供接近 macOS 的桌面交互，包括底部 Dock、顶部菜单栏、Launchpad、Spotlight、控制中心和设置。日常运行仅需普通用户权限（`asInvoker`），支持每显示器 DPI（`PerMonitorV2`）与全屏游戏自动避让。
+AquaShell 为 Windows 11 提供接近 macOS 的桌面交互，包括底部 Dock、顶部菜单栏、Launchpad、Spotlight、控制中心、原生便签（Notes / 桌面贴纸）与设置。日常运行仅需普通用户权限（`asInvoker`），支持每显示器 DPI（`PerMonitorV2`）与全屏游戏自动避让。
 
-> **架构主线说明**：工程主线已切换至 **Zig + C17 / Win32 + Direct2D / DirectWrite / DirectComposition / WIC 原生壳层**（见 [PRD-native.md](PRD-native.md)），编译产物为无 `.NET` 与无 `GDI+` 常驻依赖的 `zig-out\bin\AquaShell.exe`（约 597.5 KB）。原有的 C# / WPF 实现（`src\AquaShell\`）仅保留作为功能参考；全部面板（控制中心、月历、启动台、Spotlight、设置与关于页）均为原生实现，运行时不再调用 `panels\AquaShell.exe`。
+> **架构主线说明**：工程主线已切换至 **Zig + C17 / Win32 + Direct2D / DirectWrite / DirectComposition / WIC 原生壳层**（见 [PRD-native.md](PRD-native.md)），编译产物为无 `.NET` 与无 `GDI+` 常驻依赖的单可执行文件 `zig-out\bin\AquaShell.exe`（约 1.25 MB）。原有的 C# / WPF 实现（`src\AquaShell\`）仅保留作为历史功能参考；全部面板（控制中心、月历、启动台、Spotlight、设置、便签与关于页）均为原生实现，运行时不再调用 `panels\AquaShell.exe`。
+
+## 核心能力一览
+
+- **底部 Dock**：图标放大与自动隐藏、拖拽排序/拖入固定、独立文件与链接分区、系统跳转列表（Jump Lists）、角标与红点提醒、点击前台最小化与平滑缩放/漏斗/淡入淡出窗口过渡动画。
+- **顶部菜单栏与控制中心**：支持停靠/浮动与多种材质外观（含圆角 HostBackdrop 模糊）、系统托盘收纳与折叠溢出面板、托盘红点联动、控制中心快捷开关（Wi-Fi 网络列表、蓝牙、勿扰、电池菜单、输入法与自定义排列）。
+- **Launchpad、Spotlight 与原生便签**：Launchpad 支持桌面快捷方式/文件夹互移与拼音搜索；Spotlight 支持应用、文件索引、便签内容检索与内置计算器；内置 Mac Notes / Stickies 风格原生便签。
+- **空格预览**：在资源管理器或桌面选中本地项目，按空格预览图片、文本、PDF、文件夹或 ZIP 及同类压缩包。单击目录条目可打开。方向键跟随选择，PageUp 和 PageDown 翻页，空格或 Esc 关闭，Enter 打开。可在「设置 → 通用 → 快捷键 → 空格预览」关闭。
+- **稳定性与安全恢复**：外部超轻量看门狗 `--watchdog`、崩溃自动还原系统任务栏并输出精简 MiniDump（`%LOCALAPPDATA%\AquaShell\logs\crash-*.dmp`）。
 
 ## 壳层互斥策略（重要）
 
@@ -26,11 +34,14 @@ zig build -Doptimize=ReleaseFast
 # 启动原生核心
 zig build run
 
-# 运行无 UI 单元测试（CLI、DPI、配置与防抖、脱敏、应用去重过滤、命令解析、Cloaked 虚拟桌面规则、PE 友好名）
+# 运行无 UI 单元测试（102 项，按领域拆分于 tests/）
 zig build test --summary all
 
 # 运行 D2D/DComp 渲染、DPI 命中、全屏避让、配置恢复、WIC 图标缓存、24 项 Dock 布局与 1000 次泄漏压测
 zig build selftest
+
+# 一键打包便携 ZIP 与 SHA-256 校验（输出到 dist/，不干扰运行中的 zig-out/bin/AquaShell.exe）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Package-Portable.ps1
 ```
 
 常用命令行参数（针对 `zig-out\bin\AquaShell.exe`）：
@@ -39,6 +50,7 @@ zig build selftest
 - `--recover`（可选搭配 `--restart-explorer`）：无 UI 紧急恢复系统任务栏原始状态并广播刷新桌面工作区。
 - `--watchdog <pid>`：超轻量崩溃看门狗子进程（约 1.2 MB 专用工作集），在主进程被强制杀死或异常退出时自动还原系统任务栏。
 - `--selftest`：在隔离模式下校验窗口样式、D2D/DComp 渲染、100%/150% DPI 命中、对比度、全屏避让、配置原子写/损坏备份/脱敏及 1,000 次窗口创建销毁无泄漏压测。
+- `--selftest-quick-look`：验证预览窗口的异步读取、文本布局、双页 PDF 和关闭清理。
 - `--autostart`：登录自启静默模式。
 
 ## 全屏避让、多显示器、虚拟桌面与性能验证
@@ -73,7 +85,7 @@ Start-Process .\zig-out\bin\AquaShell.exe -ArgumentList '--recover' -Wait
 | 数据 | 位置 |
 | --- | --- |
 | 配置 | `%APPDATA%\AquaShell\config.json`（原子写入、损坏自动备份为 `config.corrupt.<timestamp>.json`、外部修改热重载） |
-| 日志 | `%LOCALAPPDATA%\AquaShell\logs\aquashell-YYYYMMDD.log`（按日滚动、保留 7 天、自动脱敏用户目录） |
+| 日志与崩溃转储 | `%LOCALAPPDATA%\AquaShell\logs\aquashell-YYYYMMDD.log`（按日滚动、保留 7 天、自动脱敏用户目录）及 `crash-*.dmp`（最多保留 5 份） |
 | 图标缓存 | `%LOCALAPPDATA%\AquaShell\icon-cache\` |
 | 任务栏恢复日志 | `%LOCALAPPDATA%\AquaShell\taskbar-state.json`（已与参考实现统一，兼容迁移旧版 `native-taskbar.state`） |
 

@@ -1,7 +1,12 @@
 #include "shell_host.h"
+#include "shell_messages.h"
+#include "shell_selftest.h"
 #include "appbar.h"
+#include "dock_window_transition.h"
 #include "fullscreen.h"
+#include "menubar_overlap.h"
 #include "hotkeys.h"
+#include "quick_look_trigger.h"
 #include "monitors.h"
 #include "virtual_desktop.h"
 #include "../core/paths.h"
@@ -56,7 +61,6 @@
 
 static const wchar_t k_menu_class[] = L"AquaShell.MenuBar";
 static const wchar_t k_dock_class[] = L"AquaShell.Dock";
-static const wchar_t k_stress_class[] = L"AquaShell.StressTest";
 static const wchar_t k_appbar_msg[] = L"AquaShell.AppBarCallback";
 
 enum {
@@ -98,25 +102,23 @@ enum {
     k_dock_autohide_delay_ms = 300,
     k_monitor_follow_ms = 200,
     k_catalog_debounce_ms = 1200,
-    k_msg_foreground_changed = WM_APP + 1,
-    k_msg_bars_changed = WM_APP + 2,
-    k_msg_fullscreen_check = WM_APP + 3,
-    k_msg_windows_dirty = WM_APP + 4,
-    k_msg_launch_result = WM_APP + 5,
-    k_msg_trash_emptied = WM_APP + 6,
-    /* WM_APP + 7 is AS_MSG_SHELL_AUDIO_SYNC */
-    k_msg_catalog_ready = WM_APP + 8,
-    k_msg_file_index_done = WM_APP + 9,
-    /* WM_APP + 10 is AS_MSG_SHELL_EXEC_CMD; WM_APP + 13..17 are Settings -> Core (settings_panel.h) */
-    k_msg_repair_done = WM_APP + 18,
-    k_msg_tray_changed = WM_APP + 19,
-    k_msg_attention_changed = WM_APP + 20,
-    k_msg_jump_ready = WM_APP + 21,
-    k_msg_jump_result = WM_APP + 22,
-    k_msg_surface_luma = WM_APP + 23,
-    k_msg_quick_state = WM_APP + 24,
-    k_msg_open_note = WM_APP + 26
-    /* WM_APP + 25 is AS_MSG_SHELL_SETTINGS_MENU (control_center.h) */
+    k_msg_foreground_changed = AS_MSG_SHELL_FOREGROUND_CHANGED,
+    k_msg_bars_changed = AS_MSG_SHELL_BARS_CHANGED,
+    k_msg_fullscreen_check = AS_MSG_SHELL_FULLSCREEN_CHECK,
+    k_msg_windows_dirty = AS_MSG_SHELL_WINDOWS_DIRTY,
+    k_msg_launch_result = AS_MSG_SHELL_LAUNCH_RESULT,
+    k_msg_trash_emptied = AS_MSG_SHELL_TRASH_EMPTIED,
+    k_msg_catalog_ready = AS_MSG_SHELL_CATALOG_READY,
+    k_msg_file_index_done = AS_MSG_SHELL_FILE_INDEX_DONE,
+    k_msg_repair_done = AS_MSG_SHELL_REPAIR_DONE,
+    k_msg_tray_changed = AS_MSG_SHELL_TRAY_CHANGED,
+    k_msg_attention_changed = AS_MSG_SHELL_ATTENTION_CHANGED,
+    k_msg_jump_ready = AS_MSG_SHELL_JUMP_READY,
+    k_msg_jump_result = AS_MSG_SHELL_JUMP_RESULT,
+    k_msg_surface_luma = AS_MSG_SHELL_SURFACE_LUMA,
+    k_msg_quick_state = AS_MSG_SHELL_QUICK_STATE,
+    k_msg_open_note = AS_MSG_SHELL_OPEN_NOTE,
+    k_msg_menubar_overlap = AS_MSG_SHELL_MENUBAR_OVERLAP
 };
 
 #ifndef WM_DWMCOLORIZATIONCOLORCHANGED
@@ -177,6 +179,7 @@ typedef struct {
     wchar_t key[AS_PATH_CAP];
     int windows_before;
     ULONGLONG started_ms;
+    BOOL animate_window;
 } LaunchBounceEntry;
 
 typedef struct {
@@ -193,6 +196,7 @@ typedef struct {
 } MenuContextSnapshot;
 
 static HINSTANCE g_instance;
+static BOOL g_quick_look_running;
 static HWND g_menu;
 static HWND g_dock;
 static HWINEVENTHOOK g_location_hook;
@@ -203,17 +207,20 @@ static BOOL g_attention_timer_on;
 static UINT g_attention_seen_gen;
 static void configure_attention(void);
 static BOOL g_window_debounce_armed;
+static BOOL g_dock_refresh_deferred;
 static HANDLE g_config_watch_handle = INVALID_HANDLE_VALUE;
 static UINT g_bar_notification;
 static UINT g_taskbar_created;
 static BOOL g_reserve_bars;
 static BOOL g_menu_fullscreen;
 static BOOL g_dock_fullscreen;
+static BOOL g_dock_animations;
 static BOOL g_abn_menu_fs_hint;
 static BOOL g_abn_dock_fs_hint;
 static BOOL g_menu_fs_exit_armed;
 static BOOL g_dock_fs_exit_armed;
 static BOOL g_fullscreen_check_queued;
+static BOOL g_menubar_overlap_queued;
 static BOOL g_self_test_mode;
 static UINT g_menu_dpi = USER_DEFAULT_SCREEN_DPI;
 static UINT g_dock_dpi = USER_DEFAULT_SCREEN_DPI;
@@ -474,6 +481,21 @@ static void register_shell_hotkeys(BOOL defer_warning)
 static void sync_dock_windows_now(void);
 static void position_bars(void);
 
+static void sync_quick_look(void)
+{
+    if (g_self_test_mode) return;
+    const AsGeneralConfig *settings = &as_config_store_get()->general;
+    BOOL enabled = !g_hotkeys_suspended && settings->quick_look;
+    if (enabled && !g_quick_look_running) {
+        g_quick_look_running = as_quick_look_trigger_start(g_instance);
+        if (g_quick_look_running) as_log_info("Quick Look keyboard hook is ready");
+        else as_log_warn("Quick Look keyboard hook could not be installed");
+    } else if (!enabled && g_quick_look_running) {
+        as_quick_look_trigger_stop();
+        g_quick_look_running = FALSE;
+    }
+}
+
 static int menu_px(int logical)
 {
     return as_dpi_scale(logical, g_menu_dpi);
@@ -501,6 +523,11 @@ static BOOL is_any_bar_fullscreen(void)
 
 static void shutdown_clean_guard(void)
 {
+    as_dock_transition_shutdown();
+    if (g_quick_look_running) {
+        as_quick_look_trigger_stop();
+        g_quick_look_running = FALSE;
+    }
     as_hotkeys_unregister_all(g_menu);
     as_tray_drag_pill_hide();
     as_tray_overflow_close();
@@ -520,7 +547,7 @@ static void shutdown_clean_guard(void)
 
 static void arm_autohide_if_needed(void)
 {
-    if (!g_menu || g_self_test_mode || g_dock_fullscreen) return;
+    if (!g_menu || g_self_test_mode || g_dock_fullscreen || as_dock_transition_active()) return;
     if (as_dock_view_can_autohide() && !as_dock_view_is_hidden()) {
         SetTimer(g_menu, k_timer_dock_autohide, k_dock_autohide_delay_ms, NULL);
     }
@@ -553,7 +580,7 @@ static void remove_bounce_index(int idx)
     g_bounce_count--;
 }
 
-static void start_launch_bounce(const wchar_t *key, int windows_before)
+static void start_launch_bounce(const wchar_t *key, int windows_before, BOOL animate_window)
 {
     if (!key || !key[0]) return;
     cancel_autohide_timer();
@@ -562,6 +589,7 @@ static void start_launch_bounce(const wchar_t *key, int windows_before)
         if (_wcsicmp(g_bounces[i].key, key) == 0) {
             g_bounces[i].windows_before = windows_before;
             g_bounces[i].started_ms = GetTickCount64();
+            g_bounces[i].animate_window = animate_window;
             as_dock_view_start_bounce(key);
             return;
         }
@@ -573,6 +601,7 @@ static void start_launch_bounce(const wchar_t *key, int windows_before)
     lstrcpynW(e->key, key, ARRAYSIZE(e->key));
     e->windows_before = windows_before;
     e->started_ms = GetTickCount64();
+    e->animate_window = animate_window;
     as_dock_view_start_bounce(key);
 }
 
@@ -590,39 +619,6 @@ static void fail_launch_bounce(const wchar_t *key)
     arm_autohide_if_needed();
 }
 
-static void check_bounces_after_refresh(void)
-{
-    ULONGLONG now = GetTickCount64();
-    int i = 0;
-    while (i < g_bounce_count) {
-        BOOL done = FALSE;
-        if (now >= g_bounces[i].started_ms && (now - g_bounces[i].started_ms) >= 8000) {
-            done = TRUE;
-        } else {
-            const AsDockItem *found = NULL;
-            for (int k = 0; k < g_item_count; k++) {
-                if (g_items[k].key && _wcsicmp(g_items[k].key, g_bounces[i].key) == 0) {
-                    found = &g_items[k];
-                    break;
-                }
-            }
-            if (!found || found->window_count > g_bounces[i].windows_before) {
-                done = TRUE;
-            }
-        }
-
-        if (done) {
-            wchar_t key[AS_PATH_CAP];
-            lstrcpynW(key, g_bounces[i].key, ARRAYSIZE(key));
-            remove_bounce_index(i);
-            as_dock_view_stop_bounce(key);
-            arm_autohide_if_needed();
-        } else {
-            i++;
-        }
-    }
-}
-
 static int find_dock_item_by_key(const wchar_t *key)
 {
     if (!key || !key[0]) return -1;
@@ -634,9 +630,78 @@ static int find_dock_item_by_key(const wchar_t *key)
     return -1;
 }
 
+static BOOL animate_dock_window(HWND window, int index, AsDockTransitionKind kind)
+{
+    RECT icon;
+    AsDockWindowAnimation style = as_config_store_get()->dock.window_animation;
+    if (!g_dock_animations || g_dock_fullscreen || style == AS_DOCK_WINDOW_ANIMATION_OFF ||
+        !as_dock_view_item_screen_rect(g_dock, index, &icon)) return FALSE;
+    if (!as_dock_transition_begin(window, icon, kind, style)) return FALSE;
+    cancel_autohide_timer();
+    return TRUE;
+}
+
+static HWND dock_internal_window(const AsDockItem *item)
+{
+    if (!item->panel) return NULL;
+    if (wcscmp(item->panel, AS_DOCK_NOTES_PANEL) == 0) return as_notes_panel_window();
+    if (wcscmp(item->panel, L"--native-settings") == 0) return FindWindowW(AS_SETTINGS_PANEL_CLASS, NULL);
+    return NULL;
+}
+
+static void check_bounces_after_refresh(void)
+{
+    ULONGLONG now = GetTickCount64();
+    int i = 0;
+    while (i < g_bounce_count) {
+        const LaunchBounceEntry *entry = &g_bounces[i];
+        int index = find_dock_item_by_key(entry->key);
+        BOOL expired = (now - entry->started_ms) >= 8000;
+        HWND opened = NULL;
+        if (index >= 0 && !expired) {
+            const AsDockItem *item = &g_items[index];
+            if (item->window_count > entry->windows_before) {
+                opened = item->windows[0];
+            } else if (item->is_internal) {
+                opened = dock_internal_window(item);
+            }
+        }
+        if (index >= 0 && !expired && !opened) {
+            i++;
+            continue;
+        }
+        if (entry->animate_window && opened && as_window_is_foreground(opened) && !IsIconic(opened)) {
+            animate_dock_window(opened, index, AS_DOCK_TRANSITION_OPEN);
+        }
+        as_dock_view_stop_bounce(entry->key);
+        remove_bounce_index(i);
+        arm_autohide_if_needed();
+    }
+}
+
+static void activate_dock_window(HWND window, int index, BOOL from_click, BOOL allow_minimize)
+{
+    if (!window || !IsWindow(window)) return;
+    if (allow_minimize && as_window_is_foreground(window) && !IsIconic(window)) {
+        if (as_config_store_get()->dock.click_minimizes_if_frontmost &&
+            !animate_dock_window(window, index, AS_DOCK_TRANSITION_MINIMIZE)) {
+            as_window_minimize(window);
+        }
+    } else if (!from_click || !IsIconic(window) || !animate_dock_window(window, index, AS_DOCK_TRANSITION_RESTORE)) {
+        as_window_activate(window);
+    }
+}
+
+static BOOL open_native_notes(void)
+{
+    as_panel_close_spotlight(FALSE);
+    as_panel_close_launchpad(FALSE);
+    return as_notes_panel_open(g_instance, g_dark, NULL);
+}
+
 /* --- Dock click / multi-window cycle / launch (PRD A4, A6) --- */
 
-static void open_dock_item(HWND owner, int index)
+static void open_dock_item(HWND owner, int index, BOOL from_click)
 {
     if (index < 0 || index >= g_item_count) return;
     const AsDockItem *item = &g_items[index];
@@ -652,11 +717,22 @@ static void open_dock_item(HWND owner, int index)
             return;
         }
         if (item->panel && wcscmp(item->panel, AS_DOCK_NOTES_PANEL) == 0) {
-            PostMessageW(g_menu, AS_MSG_SHELL_EXEC_CMD, k_cmd_notes, 0);
+            HWND notes = as_notes_panel_window();
+            if (from_click && notes) {
+                activate_dock_window(notes, index, TRUE, TRUE);
+            } else if (open_native_notes() && from_click) {
+                animate_dock_window(as_notes_panel_window(), index, AS_DOCK_TRANSITION_OPEN);
+            }
             return;
         }
-        if (item->window_count > 0 && item->windows[0] && IsWindow(item->windows[0])) {
-            as_window_activate(item->windows[0]);
+        HWND panel = dock_internal_window(item);
+        if (panel) {
+            activate_dock_window(panel, index, from_click, from_click);
+            return;
+        }
+        if (from_click && item->panel && wcscmp(item->panel, L"--native-settings") == 0) {
+            start_launch_bounce(item->key, 0, TRUE);
+            if (!as_panel_open_settings(owner, NULL)) fail_launch_bounce(item->key);
             return;
         }
         as_panel_open(owner, item->panel);
@@ -681,7 +757,7 @@ static void open_dock_item(HWND owner, int index)
             return;
         }
 
-        start_launch_bounce(key, 0);
+        start_launch_bounce(key, 0, from_click);
         if (item->is_broken) {
             fail_launch_bounce(key);
             return;
@@ -715,23 +791,20 @@ static void open_dock_item(HWND owner, int index)
     }
 
     ULONGLONG now_ms = GetTickCount64();
-    if (item->window_count == 1) {
-        as_dock_click_select_window(&g_click_state, key, 1, now_ms);
-        HWND hw = item->windows[0];
-        if (as_window_is_foreground(hw) && !IsIconic(hw)) {
-            if (as_config_store_get()->dock.click_minimizes_if_frontmost) {
-                as_window_minimize(hw);
-            }
-            return;
-        }
-        as_window_activate(hw);
-        return;
-    }
-
-    /* Multiple windows: first click activates most recent, click within 400ms cycles (PRD A4) */
+    BOOL cycling = item->window_count > 1 && _wcsicmp(g_click_state.last_key, key) == 0 &&
+        now_ms - g_click_state.last_click_ms < AS_DOCK_CYCLE_WINDOW_MS;
     int pick = as_dock_click_select_window(&g_click_state, key, item->window_count, now_ms);
+    if (from_click && !cycling) {
+        HWND foreground = GetForegroundWindow();
+        for (int i = 0; i < item->window_count; i++) {
+            if (item->windows[i] == foreground && foreground) {
+                pick = i;
+                break;
+            }
+        }
+    }
     if (pick >= 0 && pick < item->window_count) {
-        as_window_activate(item->windows[pick]);
+        activate_dock_window(item->windows[pick], index, from_click, from_click && !cycling);
     }
 }
 
@@ -962,7 +1035,7 @@ static void open_drop_with_item(int index, const AsPinCandidate *items, int coun
         as_dock_view_shake(key);
         return;
     }
-    if (it->window_count == 0) start_launch_bounce(key, 0);
+    if (it->window_count == 0) start_launch_bounce(key, 0, FALSE);
     if (!as_launcher_open_with_async(g_menu, k_msg_launch_result, key, app, app_args, aumid, files, n)) {
         fail_launch_bounce(key);
     }
@@ -1313,7 +1386,7 @@ static void on_popup_menu_select(int command_id, void *ctx)
     switch (command_id) {
     case k_cmd_open_or_show: {
         int idx = find_dock_item_by_key(g_menu_ctx.key);
-        if (idx >= 0) open_dock_item(g_dock, idx);
+        if (idx >= 0) open_dock_item(g_dock, idx, FALSE);
         break;
     }
     case k_cmd_unpin:
@@ -1399,9 +1472,7 @@ static void on_popup_menu_select(int command_id, void *ctx)
         open_native_spotlight();
         break;
     case k_cmd_notes:
-        as_panel_close_spotlight(FALSE);
-        as_panel_close_launchpad(FALSE);
-        as_notes_panel_open(g_instance, g_dark, NULL);
+        open_native_notes();
         break;
     case k_cmd_quick_note:
         open_native_quick_note();
@@ -2348,6 +2419,23 @@ static void refresh_dock_surface(BOOL force_luma)
     }
 }
 
+static void sync_menubar_priority(void)
+{
+    if (!g_menu || g_self_test_mode || g_menu_fullscreen || IsRectEmpty(&g_menu_surface_rect) ||
+        !as_config_store_get()->menu_bar.enabled) return;
+    MONITORINFO monitor = { .cbSize = sizeof(monitor) };
+    if (GetMonitorInfoW(g_menubar_monitor, &monitor)) {
+        as_menubar_yield_to(as_menubar_overlap_target(g_menu_surface_rect, monitor.rcMonitor));
+    }
+}
+
+static void queue_menubar_priority(void)
+{
+    if (!g_menubar_overlap_queued && g_menu && !g_self_test_mode && !g_menu_fullscreen) {
+        g_menubar_overlap_queued = PostMessageW(g_menu, k_msg_menubar_overlap, 0, 0);
+    }
+}
+
 static void position_bars(void)
 {
     if (!g_menu || !g_dock) return;
@@ -2447,6 +2535,7 @@ static void position_bars(void)
             as_tray_ui_set_theme(g_dark, g_menu_dpi);
             as_tray_host_set_bar_rect(menu_phys);
             update_menubar_surface(cfg, menu_phys, FALSE);
+            sync_menubar_priority();
             as_menubar_layout(menu_phys, g_menu_dpi, g_dark, TRUE);
             if (!g_self_test_mode && !IsWindowVisible(g_menu)) {
                 ShowWindow(g_menu, SW_SHOWNOACTIVATE);
@@ -2462,6 +2551,8 @@ static void position_bars(void)
         BOOL sys_anim = TRUE;
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &sys_anim, 0);
         BOOL animate = !cfg->general.disable_animations && sys_anim;
+        g_dock_animations = animate;
+        if (!animate || cfg->dock.window_animation == AS_DOCK_WINDOW_ANIMATION_OFF) as_dock_transition_finish();
         as_menubar_set_animations_enabled(animate);
         dock_rect = as_monitor_clamp_rect(dock_rect, dock_desc.bounds);
         RECT dock_band = dock_rect;
@@ -2476,7 +2567,7 @@ static void position_bars(void)
         }
     }
 
-    as_render_trim_memory();
+    if (!as_dock_transition_active()) as_render_trim_memory();
 }
 
 /* Merge active tray icons with persisted trayLayout and update tray_host order tables */
@@ -2647,6 +2738,7 @@ static BOOL snapshot_existing_shortcuts(void)
 
 static void apply_reloaded_config(void)
 {
+    sync_quick_look();
     clear_appearance_preview();
     BOOL shortcuts_changed = snapshot_existing_shortcuts();
     const AsConfig *cfg = as_config_store_get();
@@ -2736,6 +2828,7 @@ static void apply_dock_fullscreen(BOOL fullscreen)
     if (fullscreen) {
         if (g_menu) KillTimer(g_menu, k_timer_dock_fs_exit);
         g_dock_fs_exit_armed = FALSE;
+        as_dock_transition_finish();
         cancel_autohide_timer();
         as_popup_menu_close();
         as_confirm_dialog_close();
@@ -2838,6 +2931,32 @@ static void sync_dock_windows_now(void)
         as_dock_view_refresh_indicators(g_items, g_item_count);
     }
     check_bounces_after_refresh();
+}
+
+static void arm_dock_window_refresh(UINT delay)
+{
+    if (g_menu && !g_window_debounce_armed) {
+        g_window_debounce_armed = SetTimer(g_menu, k_timer_window_debounce, delay, NULL) != 0;
+    }
+}
+
+static BOOL refresh_tracked_dock_windows(void)
+{
+    if (g_dock_fullscreen) return FALSE;
+    if (as_dock_transition_active()) {
+        g_dock_refresh_deferred = TRUE;
+        return FALSE;
+    }
+    g_dock_refresh_deferred = FALSE;
+    sync_dock_windows_now();
+    return TRUE;
+}
+
+static void schedule_deferred_dock_refresh(void)
+{
+    if (g_dock_refresh_deferred && !g_dock_fullscreen && !as_dock_transition_active()) {
+        arm_dock_window_refresh(USER_TIMER_MINIMUM);
+    }
 }
 
 /* ---- New-message attention (shared by the tray and the Dock) ---- */
@@ -3240,14 +3359,12 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
         if (window == g_menu && wparam == k_timer_window_debounce) {
             KillTimer(g_menu, k_timer_window_debounce);
             g_window_debounce_armed = FALSE;
-            if (!g_dock_fullscreen) {
-                sync_dock_windows_now();
-            }
+            refresh_tracked_dock_windows();
             return 0;
         }
         if (window == g_menu && wparam == k_timer_dock_autohide) {
             KillTimer(g_menu, k_timer_dock_autohide);
-            if (!g_dock_fullscreen && as_dock_view_can_autohide()) {
+            if (!g_dock_fullscreen && !as_dock_transition_active() && as_dock_view_can_autohide()) {
                 as_dock_view_set_hidden(TRUE);
             }
             return 0;
@@ -3327,7 +3444,7 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
         }
         if (window == g_menu && wparam == k_timer_boot_trim) {
             KillTimer(g_menu, k_timer_boot_trim);
-            if (!as_dock_view_is_animating()) {
+            if (!as_dock_view_is_animating() && !as_dock_transition_active()) {
                 as_render_trim_memory();
             }
             return 0;
@@ -3386,6 +3503,7 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             return 0;
         }
         if (window == g_menu && wparam == k_timer_ui_tick) {
+            sync_menubar_priority();
             as_tray_host_tick();
             if (g_scan_ticks % 3 == 0) verify_work_area();
             if (g_scan_ticks % 2 == 0) {
@@ -3394,7 +3512,7 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             /* C-AC6: Background app catalog refresh every 5 minutes */
             if (g_scan_ticks > 0 && g_scan_ticks % 300 == 0) {
                 schedule_catalog_refresh_async();
-                if (!as_dock_view_is_animating()) {
+                if (!as_dock_view_is_animating() && !as_dock_transition_active()) {
                     as_render_trim_memory();
                 }
             }
@@ -3425,8 +3543,7 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
                 start_quick_state(-1);
             }
             /* Recycle bin & safety reconciliation every 15s; live windows are event-driven */
-            if (!g_dock_fullscreen && g_scan_ticks % 15 == 0) {
-                sync_dock_windows_now();
+            if (g_scan_ticks % 15 == 0 && refresh_tracked_dock_windows()) {
                 menu_dirty = FALSE;
             }
             if (menu_dirty && !g_menu_fullscreen) {
@@ -3453,16 +3570,16 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
         if (window == g_menu) on_attention_changed(FALSE);
         return 0;
     case k_msg_foreground_changed:
+        sync_menubar_priority();
         refresh_foreground_app();
         attention_check_foreground();
         /* PRD 5.6: Immediate fullscreen suppression on foreground switch (no extra queue hop) */
         evaluate_fullscreen_immediate();
         return 0;
     case k_msg_windows_dirty:
-        if (g_menu && !g_window_debounce_armed) {
-            g_window_debounce_armed = TRUE;
-            SetTimer(g_menu, k_timer_window_debounce, k_window_debounce_ms, NULL);
-        }
+        queue_menubar_priority();
+        if (as_dock_transition_active()) g_dock_refresh_deferred = TRUE;
+        else arm_dock_window_refresh(k_window_debounce_ms);
         if (is_any_bar_fullscreen()) {
             queue_fullscreen_check();
         }
@@ -3470,6 +3587,11 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
     case k_msg_fullscreen_check:
         g_fullscreen_check_queued = FALSE;
         evaluate_fullscreen_immediate();
+        sync_menubar_priority();
+        return 0;
+    case k_msg_menubar_overlap:
+        g_menubar_overlap_queued = FALSE;
+        sync_menubar_priority();
         return 0;
     case k_msg_launch_result: {
         BOOL ok = (wparam != 0);
@@ -3516,7 +3638,7 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             free(entries);
         }
         write_runtime_status();
-        if (!as_dock_view_is_animating()) {
+        if (!as_dock_view_is_animating() && !as_dock_transition_active()) {
             as_render_trim_memory();
         }
         return 0;
@@ -3577,6 +3699,7 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
                 g_hotkey_warned = TRUE; /* Settings shows conflicts inline; no extra popup */
                 register_shell_hotkeys(FALSE);
             }
+            sync_quick_look();
         }
         return 0;
     case AS_MSG_SHELL_REPAIR_TASKBAR:
@@ -3759,7 +3882,7 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             AsDockMouseResult res = {0};
             as_dock_view_lbutton_up(window, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), &res);
             if (res.kind == AS_DOCK_ACTION_CLICK) {
-                open_dock_item(window, res.clicked_index);
+                open_dock_item(window, res.clicked_index, TRUE);
             } else if (res.kind == AS_DOCK_ACTION_REORDER) {
                 reorder_pins_from_drag(&res);
             } else if (res.kind == AS_DOCK_ACTION_UNPIN) {
@@ -3840,788 +3963,6 @@ static HWND create_shell_bar(HINSTANCE instance, const wchar_t *class_name, cons
         0, 0, 1, 1, NULL, NULL, instance, NULL);
 }
 
-static SIZE_T current_private_bytes(void)
-{
-    PROCESS_MEMORY_COUNTERS_EX pmc = {0};
-    pmc.cb = sizeof(pmc);
-    if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pmc, sizeof(pmc))) {
-        return pmc.PrivateUsage;
-    }
-    return 0;
-}
-
-/* R-AC6: 1000-cycle DirectComposition window + visual + surface create/destroy leak check */
-static int run_dcomp_leak_stress_1000(HINSTANCE instance)
-{
-    WNDCLASSW wc = {0};
-    wc.hInstance = instance;
-    wc.lpszClassName = k_stress_class;
-    wc.lpfnWndProc = DefWindowProcW;
-    if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-        return 21;
-    }
-
-    AsRenderStats before = as_render_get_stats();
-    SIZE_T mem_before = 0;
-
-    for (int i = 0; i < 1000; i++) {
-        HWND hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
-            k_stress_class, L"", WS_POPUP, 0, 0, 96, 32, NULL, NULL, instance, NULL);
-        if (!hwnd) return 22;
-
-        AsWindow *w = as_window_attach(hwnd);
-        if (!w) {
-            DestroyWindow(hwnd);
-            return 23;
-        }
-        AsVisual *v = as_visual_create(w);
-        if (!v || !as_visual_render_solid_bar(v, 96, 32, as_rgba(30, 30, 30, 200), as_rgba(255, 255, 255, 40))) {
-            as_window_destroy(w);
-            DestroyWindow(hwnd);
-            return 24;
-        }
-        as_window_commit(w);
-        as_window_destroy(w);
-        DestroyWindow(hwnd);
-
-        MSG msg;
-        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-
-        if (i == 25) {
-            mem_before = current_private_bytes();
-        }
-    }
-
-    AsRenderStats after = as_render_get_stats();
-    if (after.live_windows != before.live_windows ||
-        after.live_visuals != before.live_visuals ||
-        after.live_bitmaps != before.live_bitmaps) {
-        return 25;
-    }
-
-    SIZE_T mem_after = current_private_bytes();
-    if (mem_before > 0 && mem_after > mem_before) {
-        SIZE_T drift = mem_after - mem_before;
-        if (drift > (SIZE_T)(20u * 1024u * 1024u)) {
-            return 26;
-        }
-    }
-    return 0;
-}
-
-/* Milestone 2 SelfTest: Config atomic IO, corrupt backup, redaction, unified taskbar JSON */
-static int run_m2_config_and_recovery_selftest(void)
-{
-    wchar_t temp_dir[AS_PATH_CAP];
-    DWORD tlen = GetTempPathW(ARRAYSIZE(temp_dir), temp_dir);
-    if (!tlen || tlen >= ARRAYSIZE(temp_dir)) return 30;
-
-    wchar_t box[AS_PATH_CAP];
-    swprintf(box, ARRAYSIZE(box), L"%lsAquaShellM2SelfTest_%lu", temp_dir, (unsigned long)GetCurrentProcessId());
-    CreateDirectoryW(box, NULL);
-
-    wchar_t cfg_path[AS_PATH_CAP];
-    swprintf(cfg_path, ARRAYSIZE(cfg_path), L"%ls\\config.json", box);
-
-    HANDLE h = CreateFileW(cfg_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return 31;
-    const char *bad = "{ broken json :::";
-    DWORD wr = 0;
-    WriteFile(h, bad, (DWORD)strlen(bad), &wr, NULL);
-    CloseHandle(h);
-
-    AsConfig *loaded = (AsConfig *)calloc(1, sizeof(AsConfig));
-    AsConfig *roundtrip = (AsConfig *)calloc(1, sizeof(AsConfig));
-    if (!loaded || !roundtrip) {
-        free(loaded);
-        free(roundtrip);
-        return 31;
-    }
-
-    BOOL fresh = FALSE;
-    wchar_t backup_path[AS_PATH_CAP] = {0};
-    if (!as_config_load_from_path(cfg_path, loaded, &fresh, backup_path, ARRAYSIZE(backup_path))) {
-        free(loaded); free(roundtrip);
-        return 32;
-    }
-    if (!backup_path[0] || GetFileAttributesW(backup_path) == INVALID_FILE_ATTRIBUTES) {
-        free(loaded); free(roundtrip);
-        return 33;
-    }
-    if (loaded->dock.icon_size != 48 || loaded->menu_bar.height != 28) {
-        free(loaded); free(roundtrip);
-        return 34;
-    }
-
-    loaded->dock.icon_size = 64;
-    loaded->menu_bar.height = 99;
-    for (int i = 0; i < 25; i++) {
-        wchar_t id[32];
-        swprintf(id, ARRAYSIZE(id), L"app.test.%d", i);
-        as_config_recent_push(loaded, id);
-    }
-    if (!as_config_save_to_path(cfg_path, loaded)) {
-        free(loaded); free(roundtrip);
-        return 35;
-    }
-
-    if (!as_config_load_from_path(cfg_path, roundtrip, &fresh, NULL, 0)) {
-        free(loaded); free(roundtrip);
-        return 36;
-    }
-    if (roundtrip->dock.icon_size != 64 || roundtrip->menu_bar.height != 40 || roundtrip->recent.count != 20) {
-        free(loaded); free(roundtrip);
-        return 37;
-    }
-    free(loaded);
-    free(roundtrip);
-
-    char redacted[256];
-    as_log_redact_utf8("Failed opening C:\\Users\\dongrui\\AppData\\Roaming\\AquaShell\\config.json",
-        redacted, sizeof(redacted));
-    if (strstr(redacted, "dongrui") != NULL || strstr(redacted, "%USERPROFILE%") == NULL) {
-        return 38;
-    }
-
-    char state_json[256];
-    if (as_recovery_format_state_json(ABS_ALWAYSONTOP, state_json, sizeof(state_json)) == 0) return 39;
-    DWORD decoded_state = 0xFFFFu;
-    if (!as_recovery_parse_wpf_json(state_json, strlen(state_json), &decoded_state) ||
-        decoded_state != ABS_ALWAYSONTOP) {
-        return 40;
-    }
-
-    DeleteFileW(backup_path);
-    DeleteFileW(cfg_path);
-    RemoveDirectoryW(box);
-    return 0;
-}
-
-static int run_m3_apps_and_cache_selftest(void)
-{
-    if (as_catalog_count() < 3) return 50;
-    if (!as_catalog_is_junk(L"Uninstall Foo", L"C:\\Program Files\\Foo\\unins000.exe")) return 51;
-    if (as_catalog_is_junk(L"\x8BB0\x4E8B\x672C", L"C:\\Windows\\System32\\notepad.exe")) return 52;
-
-    if (!as_apps_should_keep_cloaked_window(0, FALSE, TRUE, TRUE)) return 53;
-    if (as_apps_should_keep_cloaked_window(2, TRUE, FALSE, TRUE)) return 54;
-    if (!as_apps_should_keep_cloaked_window(2, TRUE, FALSE, FALSE)) return 55;
-
-    wchar_t cpath1[AS_PATH_CAP] = {0}, cpath2[AS_PATH_CAP] = {0};
-    if (!as_icon_cache_build_path(L"C:\\Windows\\Explorer.EXE", 256, cpath1, ARRAYSIZE(cpath1)) ||
-        !as_icon_cache_build_path(L"c:\\windows\\explorer.exe", 256, cpath2, ARRAYSIZE(cpath2)) ||
-        wcscmp(cpath1, cpath2) != 0) {
-        return 56;
-    }
-
-    AsConfig *fresh_cfg = (AsConfig *)calloc(1, sizeof(AsConfig));
-    if (!fresh_cfg) return 57;
-    as_config_init_defaults(fresh_cfg);
-    int base_pin_count = fresh_cfg->dock.pinned_count;
-    if (!as_catalog_resolve_default_pins(fresh_cfg) ||
-        !fresh_cfg->general.first_run_completed ||
-        fresh_cfg->dock.pinned_count < base_pin_count ||
-        fresh_cfg->dock.pinned_count > base_pin_count + 1 ||
-        !as_config_is_notes_pin(&fresh_cfg->dock.pinned[fresh_cfg->dock.pinned_count - 2])) {
-        free(fresh_cfg);
-        return 58;
-    }
-    free(fresh_cfg);
-
-    AsBitmap *sys_bmp = as_bitmap_load_shell(L"C:\\Windows\\explorer.exe", NULL, 0, 256);
-    if (!sys_bmp) return 59;
-    wchar_t temp_dir[AS_PATH_CAP], png_path[AS_PATH_CAP];
-    if (!GetTempPathW(ARRAYSIZE(temp_dir), temp_dir)) {
-        as_bitmap_destroy(sys_bmp);
-        return 60;
-    }
-    swprintf(png_path, ARRAYSIZE(png_path), L"%lsAquaShellM3Icon_%lu.png", temp_dir, (unsigned long)GetCurrentProcessId());
-    BOOL saved = as_bitmap_save_png_file(sys_bmp, png_path);
-    as_bitmap_destroy(sys_bmp);
-    if (!saved) return 61;
-
-    AsBitmap *reloaded = as_bitmap_load_file(png_path);
-    DeleteFileW(png_path);
-    if (!reloaded) return 62;
-    as_bitmap_destroy(reloaded);
-
-    AsDockItem synthetic[24];
-    memset(synthetic, 0, sizeof(synthetic));
-    for (int i = 0; i < 24; i++) {
-        synthetic[i].key = (i == 23) ? L"trash" : L"syn:item";
-        synthetic[i].label = L"TestApp";
-        synthetic[i].asset = (i == 0) ? L"launchpad.png" : (i == 23 ? L"trash-empty.png" : L"settings.png");
-        synthetic[i].is_pinned = (i < 5);
-        synthetic[i].is_trash = (i == 23);
-        synthetic[i].separator_before = (i == 5 || i == 23);
-        synthetic[i].window = (i >= 5 && i < 23) ? g_dock : NULL;
-    }
-    HMONITOR primary = primary_shell_monitor();
-    MONITORINFO mi = {0};
-    mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(primary, &mi);
-
-    as_dock_view_set_items(synthetic, 24);
-    as_dock_view_layout(g_dock, &mi.rcWork, g_dock_dpi, g_dark, FALSE);
-
-    as_dock_view_set_items(g_items, g_item_count);
-    as_dock_view_layout(g_dock, &mi.rcWork, g_dock_dpi, g_dark, FALSE);
-    return 0;
-}
-
-/* Milestone 4 SelfTest: Custom Acrylic PopupMenu, ConfirmDialog, multi-window cycle, pin drag/drop/unpin */
-static int run_m4_dock_selftest(HINSTANCE instance)
-{
-    if (!as_popup_menu_selftest(instance, g_dock, g_dock_dpi, g_dark)) return 70;
-    if (!as_confirm_dialog_selftest(instance, g_dock, g_dock_dpi, g_dark)) return 71;
-
-    AsDockClickState cs = {0};
-    if (as_dock_click_select_window(&cs, L"pin:app.notepad", 3, 1000) != 0) return 72;
-    if (as_dock_click_select_window(&cs, L"pin:app.notepad", 3, 1200) != 1) return 73;
-    if (as_dock_click_select_window(&cs, L"pin:app.notepad", 3, 1450) != 2) return 74;
-    if (as_dock_click_select_window(&cs, L"pin:app.notepad", 3, 2200) != 0) return 75;
-
-    if (!as_apps_is_explorer_path(L"C:\\Windows\\explorer.exe") ||
-        as_apps_is_explorer_path(L"C:\\Windows\\System32\\notepad.exe")) {
-        return 76;
-    }
-
-    AsConfig *cfg = (AsConfig *)calloc(1, sizeof(AsConfig));
-    if (!cfg) return 77;
-    as_config_init_defaults(cfg);
-    AsPinnedApp dropped = {0};
-    if (!as_apps_build_pin_from_file(L"C:\\Windows\\System32\\notepad.exe", &dropped)) {
-        free(cfg);
-        return 78;
-    }
-    if (!as_pins_insert(cfg, &dropped, 1)) {
-        free(cfg);
-        return 79;
-    }
-    /* Reorder: move 3rd item to 1st position (A-AC6) */
-    wchar_t id0[260], id1[260], id2[260], id3[260];
-    lstrcpynW(id0, cfg->dock.pinned[0].id, ARRAYSIZE(id0));
-    lstrcpynW(id1, cfg->dock.pinned[1].id, ARRAYSIZE(id1));
-    lstrcpynW(id2, cfg->dock.pinned[2].id, ARRAYSIZE(id2));
-    lstrcpynW(id3, cfg->dock.pinned[3].id, ARRAYSIZE(id3));
-    const wchar_t *order[4] = { id2, id0, id1, id3 };
-    if (!as_pins_reorder(cfg, order, 4) || wcscmp(cfg->dock.pinned[0].id, id2) != 0) {
-        free(cfg);
-        return 80;
-    }
-    if (!as_pins_remove_by_id(cfg, dropped.id)) {
-        free(cfg);
-        return 81;
-    }
-    free(cfg);
-    return 0;
-}
-
-static int find_pin_by_target(const wchar_t *target)
-{
-    const AsConfig *cfg = as_config_store_get();
-    for (int i = 0; i < cfg->dock.pinned_count; i++) {
-        if (!_wcsicmp(cfg->dock.pinned[i].target, target)) return i;
-    }
-    return -1;
-}
-
-/* One OLE drag through the registered IDropTarget; returns the effect Drop reported */
-static DWORD selftest_drag_drop(IDropTarget *target, IDataObject *data, POINTL pt, DWORD allowed, BOOL *saw_drag)
-{
-    DWORD effect = allowed;
-    target->lpVtbl->DragEnter(target, data, MK_LBUTTON, pt, &effect);
-    *saw_drag = as_dock_view_is_external_drag() && !as_dock_view_is_hidden();
-    effect = allowed;
-    target->lpVtbl->DragOver(target, MK_LBUTTON, pt, &effect);
-    effect = allowed;
-    target->lpVtbl->Drop(target, data, 0, pt, &effect);
-    return effect;
-}
-
-/* A1 SelfTest: pin anything through the real drop target (read-only config, temp files only) */
-static int run_a1_dock_drop_selftest(void)
-{
-    if (as_config_store_get()->dock.pinned_count + 2 > AS_MAX_PINNED_APPS) return 0;
-    wchar_t tmp[MAX_PATH], dir[AS_PATH_CAP], txt[AS_PATH_CAP];
-    if (!GetTempPathW(ARRAYSIZE(tmp), tmp)) return 130;
-    swprintf(dir, ARRAYSIZE(dir), L"%lsaquashell-a1-selftest-%lu", tmp, GetCurrentProcessId());
-    swprintf(txt, ARRAYSIZE(txt), L"%ls\\notes.txt", dir);
-    CreateDirectoryW(dir, NULL);
-    HANDLE fh = CreateFileW(txt, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (fh == INVALID_HANDLE_VALUE) return 131;
-    DWORD wrote = 0;
-    WriteFile(fh, "a1", 2, &wrote, NULL);
-    CloseHandle(fh);
-
-    int rc = 0;
-    if (!as_dock_drop_register(g_dock, on_dock_files_dropped, on_dock_drag_over, NULL)) rc = 132;
-    IDropTarget *target = (IDropTarget *)as_dock_drop_registered_target();
-    if (!rc && !target) rc = 133;
-
-    /* The first drag starts at the auto-hide hot strip and must reveal the Dock */
-    RECT client = {0};
-    GetClientRect(g_dock, &client);
-    POINT hot = { (client.right - client.left) / 2, client.bottom - 1 };
-    ClientToScreen(g_dock, &hot);
-    as_dock_view_set_hidden(TRUE);
-    as_dock_view_step(1.0);
-
-    int before = as_config_store_get()->dock.pinned_count;
-    const wchar_t *files[1] = { txt };
-    for (int round = 0; round < 2 && !rc; round++) {
-        IDataObject *data = (IDataObject *)as_dock_drop_make_test_object(0, files, 1, NULL);
-        if (!data) {
-            rc = 134;
-            break;
-        }
-        BOOL saw_drag = FALSE;
-        DWORD effect = selftest_drag_drop(target, data, (POINTL){ hot.x, hot.y },
-            DROPEFFECT_COPY | DROPEFFECT_MOVE, &saw_drag);
-        data->lpVtbl->Release(data);
-        if (effect != DROPEFFECT_COPY) rc = 135;
-        else if (!saw_drag) rc = 136;
-        else if (as_dock_view_is_external_drag()) rc = 137;
-        else if (as_config_store_get()->dock.pinned_count != before + 1) rc = 138 + round;
-    }
-    int doc = rc ? -1 : find_pin_by_target(txt);
-    if (!rc && (doc < 0 || !as_pin_is_files_zone(&as_config_store_get()->dock.pinned[doc]))) rc = 140;
-    if (!rc) {
-        BOOL found = FALSE;
-        for (int i = 0; i < g_item_count; i++) {
-            if (g_items[i].is_file_zone && g_items[i].target && !_wcsicmp(g_items[i].target, txt)) {
-                found = g_items[i].separator_before || (i > 0 && g_items[i - 1].is_file_zone);
-            }
-        }
-        if (!found) rc = 141;
-    }
-    if (!rc && GetFileAttributesW(txt) == INVALID_FILE_ATTRIBUTES) rc = 142;
-
-    const wchar_t *url = L"https://www.example.com/aquashell-a1-selftest";
-    if (!rc) {
-        IDataObject *data = (IDataObject *)as_dock_drop_make_test_object(2, &url, 1, L"A1 Selftest");
-        BOOL saw_drag = FALSE;
-        DWORD effect = data ? selftest_drag_drop(target, data, (POINTL){ hot.x, hot.y },
-            DROPEFFECT_LINK | DROPEFFECT_COPY | DROPEFFECT_MOVE, &saw_drag) : DROPEFFECT_NONE;
-        if (data) data->lpVtbl->Release(data);
-        int at = find_pin_by_target(url);
-        if (effect != DROPEFFECT_LINK) rc = 143;
-        else if (at < 0 || !as_pin_is_files_zone(&as_config_store_get()->dock.pinned[at]) ||
-            wcscmp(as_config_store_get()->dock.pinned[at].name, L"A1 Selftest") != 0) rc = 144;
-    }
-
-    for (int pass = 0; pass < 2; pass++) {
-        int idx = find_pin_by_target(pass == 0 ? txt : url);
-        if (idx >= 0) {
-            wchar_t id[260];
-            lstrcpynW(id, as_config_store_get()->dock.pinned[idx].id, ARRAYSIZE(id));
-            unpin_by_id(id);
-        }
-    }
-    as_dock_drop_revoke(g_dock);
-    as_dock_view_set_hidden(FALSE);
-    as_dock_view_step(1.0);
-    DeleteFileW(txt);
-    RemoveDirectoryW(dir);
-    if (rc) as_log_warn("SelfTest A1 dock drop failed rc=%d", rc);
-    else as_log_info("SelfTest A1 dock drop: document, duplicate and URL pinned via IDropTarget; source kept");
-    return rc;
-}
-
-/* A2 SelfTest: menu bar cycles all six materials, fallbacks resolve, and a shadowed noisy plate renders */
-static int run_a2_surface_selftest(HINSTANCE instance)
-{
-    static const AsMaterial k_mats[AS_MAT_COUNT] = {
-        AS_MAT_SOLID, AS_MAT_TRANSLUCENT, AS_MAT_BLUR, AS_MAT_ACRYLIC, AS_MAT_LIQUID_GLASS, AS_MAT_CLEAR
-    };
-    static const int k_states[AS_MAT_COUNT] = { 0, 0, 3, 4, 3, 0 };
-    int rc = 0;
-    AsSurfaceEnv env;
-    as_surface_env_defaults(&env, g_dark);
-    AsSurfaceResolved res;
-    int state = -1;
-
-    for (int i = 0; i < AS_MAT_COUNT && !rc; i++) {
-        AsSurfaceStyle s;
-        as_surface_style_defaults(&s, FALSE);
-        s.material = k_mats[i];
-        s.noise = 20;
-        s.highlight = 70;
-        s.edge_thickness = 60;
-        as_menubar_set_surface(&s, &env);
-        as_menubar_commit_updates();
-        as_menubar_get_surface(&res, &state);
-        BOOL fell_back = res.fallback_reason != NULL && state == 0;
-        if (res.effective != k_mats[i] && !fell_back) rc = 150 + i;
-        else if (state != k_states[i] && !fell_back) rc = 160 + i;
-    }
-
-    if (!rc) {
-        AsSurfaceStyle s;
-        as_surface_style_defaults(&s, FALSE);
-        env.transparency_enabled = FALSE;
-        as_menubar_set_surface(&s, &env);
-        as_menubar_commit_updates();
-        as_menubar_get_surface(&res, &state);
-        if (res.effective != AS_MAT_SOLID || state != 0 || res.fill.a != 255 || !res.fallback_reason) rc = 170;
-    }
-
-    if (!rc) {
-        WNDCLASSW wc = {0};
-        wc.hInstance = instance;
-        wc.lpszClassName = k_stress_class;
-        wc.lpfnWndProc = DefWindowProcW;
-        if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) rc = 171;
-        HWND hwnd = rc ? NULL : CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
-            k_stress_class, L"", WS_POPUP, 0, 0, 320, 120, NULL, NULL, instance, NULL);
-        AsWindow *w = hwnd ? as_window_attach(hwnd) : NULL;
-        AsVisual *v = w ? as_visual_create(w) : NULL;
-        if (!rc && !v) rc = 172;
-        if (!rc) {
-            AsPlateSpec plate;
-            memset(&plate, 0, sizeof(plate));
-            plate.radius = 20.0f;
-            plate.fill = as_rgba(30, 30, 30, 192);
-            plate.border = as_rgba(255, 255, 255, 56);
-            plate.border_px = 1.0f;
-            plate.shadow_alpha = 0.3f;
-            plate.shadow_blur_px = 24.0f;
-            plate.shadow_offset_y = 6.0f;
-            plate.noise = 0.2f;
-            plate.highlight = 0.7f;
-            plate.edge = 0.6f;
-            plate.dp = 1.0f;
-            plate.dark = TRUE;
-            if (!as_visual_render_plate(v, 320, 120, 30.0f, 20.0f, 260.0f, 64.0f, &plate)) rc = 173;
-            AsBackdropSpec spec = { 3, as_rgba(0, 0, 0, 0), TRUE, AS_CORNER_DO_NOT_ROUND };
-            if (!rc && as_window_set_backdrop(w, &spec) && as_window_backdrop_state(w) != 3) rc = 174;
-            spec.accent_state = 0;
-            if (!rc && (!as_window_set_backdrop(w, &spec) || as_window_backdrop_state(w) != 0)) rc = 175;
-            as_window_commit(w);
-        }
-        if (w) as_window_destroy(w);
-        if (hwnd) DestroyWindow(hwnd);
-    }
-
-    refresh_menubar_surface(FALSE);
-    if (IsRectEmpty(&g_menu_surface_rect)) {
-        as_menubar_set_surface(&as_config_store_get()->appearance.menu_bar, NULL);
-        as_menubar_commit_updates();
-    }
-    if (rc) as_log_warn("SelfTest A2 surface failed rc=%d", rc);
-    else as_log_info("SelfTest A2 surface: 6 materials applied to menu bar, transparency-off fallback, plate with shadow/noise");
-    return rc;
-}
-
-static int run_a3_dock_surface_selftest(void)
-{
-    MONITORINFO mi = {0};
-    mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(primary_shell_monitor(), &mi)) return 180;
-    int rc = as_dock_view_surface_selftest(g_dock, &mi.rcWork);
-    refresh_dock_surface(FALSE);
-    if (!rc) as_log_info("SelfTest A3 dock surface: 6 materials, backdrop tracks plate, fallback, 32/96 icons, 2.5x, highlight");
-    return rc;
-}
-
-static int run_a6_appearance_regression(HINSTANCE instance)
-{
-    if (!as_tray_host_update_selftest()) return 202;
-    WNDCLASSW fixture = {0};
-    fixture.lpfnWndProc = DefWindowProcW;
-    fixture.hInstance = instance;
-    fixture.lpszClassName = AS_SETTINGS_PANEL_CLASS;
-    if (!RegisterClassW(&fixture)) return 190;
-    HWND sender = CreateWindowW(AS_SETTINGS_PANEL_CLASS, L"A6 preview fixture", WS_POPUP, 0, 0, 1, 1,
-        NULL, NULL, instance, NULL);
-    if (!sender) {
-        UnregisterClassW(AS_SETTINGS_PANEL_CLASS, instance);
-        return 190;
-    }
-
-    int rc = 0;
-    AsConfig *cfg = as_config_store_begin_edit();
-    AsAppearancePreview p;
-    as_settings_preview_capture(cfg, AS_PREVIEW_DOCK | AS_PREVIEW_MENU | AS_PREVIEW_SIZE, &p);
-    p.menu_bar.material = p.dock.material = AS_MAT_SOLID;
-    p.menu_bar.opacity = p.dock.opacity = 94;
-    p.menu_height = 39;
-    p.dock_size = 52;
-    COPYDATASTRUCT data = {AS_APPEARANCE_COPYDATA, sizeof(p), &p};
-    AsSurfaceResolved res;
-    if (!SendMessageW(g_menu, WM_COPYDATA, (WPARAM)sender, (LPARAM)&data)) rc = 191;
-    as_dock_view_get_surface(&res, NULL);
-    if (!rc && (res.effective != AS_MAT_SOLID || effective_dock_size(cfg) != 52 ||
-            effective_menu_height(cfg) != 39 || cfg->dock.icon_size == 52)) rc = 192;
-    SendMessageW(g_menu, WM_TIMER, k_timer_appearance_preview, 0);
-    if (!rc && (has_preview(AS_PREVIEW_DOCK) || effective_dock_size(cfg) != cfg->dock.icon_size ||
-            effective_menu_height(cfg) != cfg->menu_bar.height)) rc = 193;
-    DestroyWindow(sender);
-    UnregisterClassW(AS_SETTINGS_PANEL_CLASS, instance);
-    if (rc) return rc;
-
-    AsSurfaceStyle saved = cfg->appearance.menu_bar;
-    BOOL original_floating = cfg->menu_bar.floating;
-    cfg->menu_bar.floating = TRUE;
-    cfg->appearance.menu_bar.material = AS_MAT_ACRYLIC;
-    cfg->appearance.menu_bar.corner_radius = 12;
-    cfg->appearance.menu_bar.shadow = 35;
-    int normal_windows = as_render_get_stats().live_windows;
-    position_bars();
-    ShowWindow(g_menu, SW_SHOWNOACTIVATE);
-    as_menubar_commit_updates();
-    RECT actual, backdrop;
-    int state = 0;
-    as_menubar_get_surface(&res, &state);
-    if (res.shadow_alpha > 0.001f && as_render_get_stats().live_windows != normal_windows + 1) rc = 201;
-    if (!GetWindowRect(g_menu, &actual) || actual.left != g_menu_surface_rect.left ||
-        actual.top != g_menu_surface_rect.top || actual.bottom - actual.top != menu_px(cfg->menu_bar.height)) rc = 194;
-    if (!rc && res.accent_state && (!state || !as_menubar_backdrop_rect(&backdrop) ||
-            !EqualRect(&actual, &backdrop))) rc = 195;
-    apply_menu_fullscreen(TRUE);
-    if (!rc && (as_menubar_backdrop_rect(NULL) || IsWindowVisible(g_menu))) rc = 196;
-    apply_menu_fullscreen(FALSE);
-    ShowWindow(g_menu, SW_SHOWNOACTIVATE);
-    as_menubar_commit_updates();
-    if (!rc && res.accent_state && (!as_menubar_backdrop_rect(&backdrop) || !EqualRect(&actual, &backdrop))) rc = 197;
-
-    if (!rc && res.accent_state) {
-        as_menubar_hide_backdrop();
-        restore_surface_positions_after_explorer();
-        if (!as_menubar_backdrop_rect(&backdrop) || !EqualRect(&actual, &backdrop)) rc = 199;
-    }
-    if (!rc && res.accent_state) {
-        const UINT dpi[] = {96, 144};
-        for (size_t i = 0; i < ARRAYSIZE(dpi); i++) {
-            RECT changed = actual;
-            changed.left += as_dpi_scale(8, dpi[i]);
-            changed.bottom = actual.top + as_dpi_scale(28, dpi[i]);
-            as_menubar_layout(changed, dpi[i], g_dark, TRUE);
-            if (!as_menubar_backdrop_rect(&backdrop) || !EqualRect(&changed, &backdrop)) { rc = 200; break; }
-        }
-    }
-
-    cfg->menu_bar.floating = original_floating;
-    cfg->appearance.menu_bar = saved;
-    position_bars();
-    if (!original_floating && !rc && as_menubar_backdrop_rect(NULL)) rc = 198;
-    if (!rc) as_log_info("SelfTest A6: preview apply/timeout, floating backdrop bounds, fullscreen hide/restore, mixed DPI and Explorer recovery");
-    return rc;
-}
-
-/* Milestone 9 SelfTest: Per-bar fullscreen, mixed DPI, unplug fallback, virtual desktop safety & compositor clock pacing */
-static int run_m9_multiscreen_fs_vdesk_selftest(void)
-{
-    HMONITOR primary = primary_shell_monitor();
-    AsMonitorDesc pdesc = {0};
-    if (!as_monitor_get_desc(primary, &pdesc) || !pdesc.valid || pdesc.dpi < 72) return 110;
-
-    /* 1. Independent mixed DPI: MenuBar @ 100% (96 DPI -> 28px) while Dock @ 150% (144 DPI) */
-    RECT m96 = { pdesc.bounds.left, pdesc.bounds.top, pdesc.bounds.right, pdesc.bounds.top + as_dpi_scale(28, 96) };
-    as_menubar_layout(m96, 96, g_dark, TRUE);
-    as_dock_view_layout(g_dock, &pdesc.work, 144, g_dark, FALSE);
-    RECT got_m96 = {0};
-    if (!GetWindowRect(g_menu, &got_m96) || (got_m96.bottom - got_m96.top) != 28) return 111;
-
-    /* Swap: MenuBar @ 150% (144 DPI -> 42px) while Dock @ 100% (96 DPI) */
-    RECT m144 = { pdesc.bounds.left, pdesc.bounds.top, pdesc.bounds.right, pdesc.bounds.top + as_dpi_scale(28, 144) };
-    as_menubar_layout(m144, 144, g_dark, TRUE);
-    as_dock_view_layout(g_dock, &pdesc.work, 96, g_dark, FALSE);
-    RECT got_m144 = {0};
-    if (!GetWindowRect(g_menu, &got_m144) || (got_m144.bottom - got_m144.top) != 42) return 112;
-
-    /* Restore real monitor layout */
-    position_bars();
-
-    /* 2. Per-bar independent fullscreen suppression (F-AC2 & multi-monitor) */
-    apply_menu_fullscreen(TRUE);
-    if ((GetWindowLongPtrW(g_menu, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0 || IsWindowVisible(g_menu)) return 113;
-    if ((GetWindowLongPtrW(g_dock, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) return 114;
-
-    apply_dock_fullscreen(TRUE);
-    if ((GetWindowLongPtrW(g_dock, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0 || IsWindowVisible(g_dock)) return 115;
-
-    apply_menu_fullscreen(FALSE);
-    apply_dock_fullscreen(FALSE);
-    if ((GetWindowLongPtrW(g_menu, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0 ||
-        (GetWindowLongPtrW(g_dock, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
-        return 116;
-    }
-
-    /* 3. Hot-unplug fallback & clamp check (F-AC3) */
-    AsMonitorDesc two[2];
-    memset(two, 0, sizeof(two));
-    two[0].bounds = (RECT){ 0, 0, 2560, 1440 };
-    two[0].work = (RECT){ 0, 0, 2560, 1400 };
-    two[0].dpi = 144;
-    two[0].is_primary = TRUE;
-    two[0].valid = TRUE;
-    two[1].bounds = (RECT){ 2560, 0, 4480, 1080 };
-    two[1].work = (RECT){ 2560, 0, 4480, 1040 };
-    two[1].dpi = 96;
-    two[1].is_primary = FALSE;
-    two[1].valid = TRUE;
-    if (as_monitor_pick_index(two, 2, AS_MONITOR_CURSOR, (POINT){ 3000, 500 }, 0) != 1) return 117;
-    two[1].valid = FALSE; /* Unplugged! */
-    if (as_monitor_pick_index(two, 2, AS_MONITOR_CURSOR, (POINT){ 3000, 500 }, 1) != 0) return 118;
-
-    /* 4. Virtual desktop COM safety & read-only probe */
-    GUID g = {0};
-    if (as_vdesk_is_window_on_other_desktop(NULL, &g)) return 119;
-    int vd_cnt = 0;
-    BOOL vd_api = as_vdesk_probe_internal_api(&vd_cnt);
-    as_log_info("SelfTest M9 VirtualDesktop probe: internalApi=%d desktopCount=%d", vd_api ? 1 : 0, vd_cnt);
-
-    /* 5. Compositor clock pacing check (R-AC2: 60/120/165 Hz vsync cadence) */
-    double intervals[24];
-    double prev = as_render_qpc_seconds();
-    for (int i = 0; i < 24; i++) {
-        as_render_wait_frame(32);
-        double now = as_render_qpc_seconds();
-        intervals[i] = (now - prev) * 1000.0;
-        prev = now;
-    }
-    for (int i = 0; i < 24; i++) {
-        for (int j = i + 1; j < 24; j++) {
-            if (intervals[j] < intervals[i]) {
-                double tmp = intervals[i];
-                intervals[i] = intervals[j];
-                intervals[j] = tmp;
-            }
-        }
-    }
-    double median_ms = (intervals[11] + intervals[12]) * 0.5;
-    AsRenderStats rs = as_render_get_stats();
-    as_log_info("SelfTest M9 CompositorClock: dcompClock=%d hwGpu=%d medianFrameMs=%.2f (%.1f Hz)",
-        rs.using_dcomp_clock ? 1 : 0, rs.using_hardware_gpu ? 1 : 0,
-        median_ms, median_ms > 0.1 ? (1000.0 / median_ms) : 0.0);
-    if (median_ms > 25.0) return 120;
-
-    return 0;
-}
-
-static int run_selftest_assertions(HINSTANCE instance)
-{
-    if (!IsWindow(g_menu) || !IsWindow(g_dock)) return 10;
-
-    LONG_PTR menu_ex = GetWindowLongPtrW(g_menu, GWL_EXSTYLE);
-    LONG_PTR dock_ex = GetWindowLongPtrW(g_dock, GWL_EXSTYLE);
-    LONG_PTR required = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP;
-    if ((menu_ex & required) != required || (dock_ex & required) != required) {
-        return 11;
-    }
-
-    HMONITOR primary = primary_shell_monitor();
-    MONITORINFO mi = {0};
-    mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(primary, &mi)) return 12;
-
-    RECT menu_rc = {0}, dock_rc = {0};
-    if (!GetWindowRect(g_menu, &menu_rc) || !GetWindowRect(g_dock, &dock_rc)) return 13;
-
-    if (menu_rc.top < mi.rcMonitor.top || menu_rc.bottom <= menu_rc.top) return 14;
-    if (dock_rc.bottom > mi.rcMonitor.bottom || dock_rc.bottom <= dock_rc.top) return 15;
-
-    if (!as_menubar_verify_contrast()) return 16;
-    if (!as_dock_view_selftest(g_dock, &mi.rcWork)) return 17;
-
-    apply_fullscreen_state(TRUE);
-    if ((GetWindowLongPtrW(g_menu, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0 ||
-        (GetWindowLongPtrW(g_dock, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0 ||
-        IsWindowVisible(g_menu) || IsWindowVisible(g_dock)) {
-        return 18;
-    }
-
-    apply_fullscreen_state(FALSE);
-    if ((GetWindowLongPtrW(g_menu, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0 ||
-        (GetWindowLongPtrW(g_dock, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
-        return 19;
-    }
-
-    int m2_rc = run_m2_config_and_recovery_selftest();
-    if (m2_rc != 0) return m2_rc;
-
-    int m3_rc = run_m3_apps_and_cache_selftest();
-    if (m3_rc != 0) return m3_rc;
-
-    int m4_rc = run_m4_dock_selftest(instance);
-    if (m4_rc == 0) m4_rc = run_a1_dock_drop_selftest();
-    if (m4_rc == 0) m4_rc = run_a2_surface_selftest(instance);
-    if (m4_rc == 0) m4_rc = run_a3_dock_surface_selftest();
-    wchar_t startup_test_dir[AS_PATH_CAP];
-    if (as_paths_has_data_override() && (!as_paths_local_dir(startup_test_dir, ARRAYSIZE(startup_test_dir), TRUE) ||
-            !as_login_item_selftest(startup_test_dir) || !as_jump_list_selftest(startup_test_dir))) return 117;
-    if (m4_rc != 0) return m4_rc;
-
-    /* Milestone 5: Native Control Center, Calendar, Ethernet/Audio status & MenuBar order */
-    if (!as_panel_control_center_selftest(instance, g_menu_dpi, g_dark)) return 80;
-    if (!as_panel_calendar_selftest(instance, g_menu_dpi, g_dark)) return 81;
-    if (as_status_volume_glyph_for(0.0f, TRUE) != 0xE74F ||
-        as_status_volume_glyph_for(0.8f, FALSE) != 0xE995) {
-        return 82;
-    }
-    if (!as_status_is_virtual_adapter_name(L"Hyper-V Virtual Ethernet Adapter") ||
-        as_status_is_virtual_adapter_name(L"Realtek PCIe GbE Family Controller")) {
-        return 83;
-    }
-
-    /* Milestone 6: Native Launchpad (grid layout, paging, pinyin search, zero leaks) */
-    {
-        int lp_cols = 0, lp_rows = 0;
-        as_launchpad_compute_grid(2560, 1200, 144, 7, 5, &lp_cols, &lp_rows);
-        if (lp_cols != 7 || lp_rows != 5) return 85;
-        if (as_launchpad_page_count(71, 7, 5) != 3) return 86;
-        if (!as_panel_launchpad_selftest(instance, g_dock_dpi, g_dark)) return 87;
-    }
-
-    /* Milestone 7: Native Spotlight (hotkey parser, calculator, file index filter, TSF/DComp zero-leak) */
-    {
-        UINT mods = 0, vk = 0;
-        if (!as_hotkey_parse("Alt+Space", &mods, &vk) || mods != MOD_ALT || vk != VK_SPACE) return 90;
-        if (as_hotkey_parse("Space", &mods, &vk)) return 91;
-
-        double cv = 0.0;
-        if (!as_calc_try_evaluate(L"12*8+3", &cv) || cv != 99.0) return 92;
-        if (as_calc_try_evaluate(L"2026", &cv)) return 93;
-
-        if (!as_file_index_is_excluded_dir(L"node_modules") ||
-            !as_file_index_is_excluded_dir(L".git") ||
-            as_file_index_is_excluded_dir(L"Documents")) {
-            return 94;
-        }
-        if (!as_panel_spotlight_selftest(instance, g_menu_dpi, g_dark)) return 95;
-    }
-
-    /* Milestone 8: native Settings (6 pages, about notice, page routing, runtime status codec) */
-    {
-        if (as_settings_parse_page("about") != AS_SETTINGS_PAGE_ABOUT ||
-            as_settings_parse_page("spotlight") != AS_SETTINGS_PAGE_SEARCH ||
-            as_settings_parse_page(NULL) != AS_SETTINGS_PAGE_GENERAL) {
-            return 100;
-        }
-        if (!wcsstr(as_settings_about_notice_text(), L"Apple Inc.")) return 101;
-        if (!as_panel_settings_selftest(instance, g_menu_dpi, g_dark)) return 102;
-        if (!as_panel_settings_selftest(instance, 144, !g_dark)) return 103;
-    }
-
-    /* Milestone 9: Fullscreen, mixed DPI, hot-unplug fallback, virtual desktop & compositor clock */
-    if (!as_notes_panel_selftest(instance, g_dark)) return 104;
-    int m9_rc = run_m9_multiscreen_fs_vdesk_selftest();
-    if (m9_rc != 0) return m9_rc;
-
-    int appearance_rc = run_a6_appearance_regression(instance);
-    if (appearance_rc) return appearance_rc;
-
-    int stress_rc = run_dcomp_leak_stress_1000(instance);
-    if (stress_rc != 0) return stress_rc;
-
-    return 0;
-}
-
 int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHandles *ipc)
 {
     double boot_t0 = as_render_qpc_seconds();
@@ -4634,10 +3975,12 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
     g_menu_fs_exit_armed = FALSE;
     g_dock_fs_exit_armed = FALSE;
     g_fullscreen_check_queued = FALSE;
+    g_menubar_overlap_queued = FALSE;
     g_menubar_monitor = NULL;
     g_dock_monitor = NULL;
     g_popup_open = FALSE;
     g_bounce_count = 0;
+    g_dock_refresh_deferred = FALSE;
     memset(&g_click_state, 0, sizeof(g_click_state));
 
     if (!as_render_init()) {
@@ -4775,6 +4118,7 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
     if (!g_self_test_mode) {
         g_hotkey_warned = FALSE;
         register_shell_hotkeys(TRUE);
+        sync_quick_look();
         SetTimer(g_menu, k_timer_net_boot, 150, NULL);
         SetTimer(g_menu, k_timer_notes_restore, 300, NULL);
         if (catalog_from_cache) {
@@ -4811,7 +4155,37 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
 
     int exit_code = 0;
     if (g_self_test_mode) {
-        exit_code = run_selftest_assertions(instance);
+        AsShellSelftestHost selftest_host = {
+            .menu_hwnd = g_menu,
+            .dock_hwnd = g_dock,
+            .menu_dpi = &g_menu_dpi,
+            .dock_dpi = &g_dock_dpi,
+            .dark = &g_dark,
+            .menu_surface_rect = &g_menu_surface_rect,
+            .items = &g_items,
+            .item_count = &g_item_count,
+            .dock_refresh_deferred = &g_dock_refresh_deferred,
+            .window_debounce_armed = &g_window_debounce_armed,
+            .timer_window_debounce = k_timer_window_debounce,
+            .timer_appearance_preview = k_timer_appearance_preview,
+            .primary_shell_monitor = primary_shell_monitor,
+            .schedule_deferred_dock_refresh = schedule_deferred_dock_refresh,
+            .on_dock_files_dropped = on_dock_files_dropped,
+            .on_dock_drag_over = on_dock_drag_over,
+            .unpin_by_id = unpin_by_id,
+            .refresh_menubar_surface = refresh_menubar_surface,
+            .refresh_dock_surface = refresh_dock_surface,
+            .effective_dock_size = effective_dock_size,
+            .effective_menu_height = effective_menu_height,
+            .has_preview = has_preview,
+            .menu_px = menu_px,
+            .position_bars = position_bars,
+            .apply_menu_fullscreen = apply_menu_fullscreen,
+            .apply_dock_fullscreen = apply_dock_fullscreen,
+            .apply_fullscreen_state = apply_fullscreen_state,
+            .restore_surface_positions_after_explorer = restore_surface_positions_after_explorer
+        };
+        exit_code = as_shell_run_selftest(instance, &selftest_host);
     } else {
         if (!g_menu_fullscreen && as_config_store_get()->menu_bar.enabled) {
             ShowWindow(g_menu, SW_SHOWNOACTIVATE);
@@ -4863,7 +4237,7 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
     while (running) {
         BOOL dock_anim = !g_dock_fullscreen && as_dock_view_is_animating();
         BOOL menu_anim = !g_menu_fullscreen && as_menubar_is_animating();
-        BOOL animating = dock_anim || menu_anim;
+        BOOL animating = dock_anim || menu_anim || as_dock_transition_active();
 
         if (!animating) {
             /* R-AC1: Idle -> block indefinitely in kernel until input, IPC, or config/StartMenu change (0% CPU) */
@@ -4930,13 +4304,19 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
         if (running) {
             BOOL do_dock = !g_dock_fullscreen && as_dock_view_is_animating();
             BOOL do_menu = !g_menu_fullscreen && as_menubar_is_animating();
-            if (do_dock || do_menu) {
+            BOOL do_transition = as_dock_transition_active();
+            if (do_dock || do_menu || do_transition) {
                 double now_sec = as_render_qpc_seconds();
                 double dt_sec = now_sec - last_frame_sec;
                 last_frame_sec = now_sec;
                 if (do_dock) as_dock_view_step(dt_sec);
                 if (do_menu) as_menubar_step(dt_sec);
+                if (do_transition) {
+                    as_dock_transition_step(now_sec);
+                    if (!as_dock_transition_active()) arm_autohide_if_needed();
+                }
             }
+            schedule_deferred_dock_refresh();
         }
     }
 

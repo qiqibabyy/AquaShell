@@ -140,10 +140,12 @@ static BOOL g_spot_enabled;
 static float g_scale[k_max_items];
 static float g_target[k_max_items];
 static int g_hovered = -1; /* item index into g_items */
+static BOOL g_hovering_separator;
 static BOOL g_hovering;
 static BOOL g_menu_open;
 static double g_pointer_base;
 static double g_pointer_x;
+static double g_layout_left;
 
 /* Tooltip caching */
 static wchar_t g_rendered_tooltip_text[160];
@@ -339,28 +341,53 @@ static double total_width(BOOL base)
     return width;
 }
 
-static double map_base_pointer(void)
+static void clear_hover(void)
+{
+    g_hovered = -1;
+    g_hovering_separator = FALSE;
+}
+
+static BOOL has_hover_anchor(void)
+{
+    return g_hovered >= 0 || g_hovering_separator;
+}
+
+/* Translate between the resting and drawn layouts. A separator keeps its
+ * width while the cells on both sides scale with the pointer. */
+static double map_hover_position(double position, BOOL to_base, BOOL *on_separator)
 {
     double logical = (double)inset_px();
     double rendered = logical;
+    double separator_width = (double)px(k_trash_gap);
+    if (on_separator) *on_separator = FALSE;
     for (int slot = 0; slot < g_item_count; ++slot) {
         int idx = g_order[slot];
-        rendered += gap_px(slot);
-        if (g_items[idx].separator_before) {
-            logical += (double)px(k_trash_gap);
-            rendered += (double)px(k_trash_gap);
+        BOOL separator = g_items[idx].separator_before;
+        BOOL gap_after_sep = separator && g_gap_after_sep[slot];
+        if (!gap_after_sep) rendered += gap_px(slot);
+        if (separator) {
+            double offset = position - (to_base ? rendered : logical);
+            if (offset < separator_width) {
+                if (on_separator) *on_separator = offset >= 0.0;
+                return (to_base ? logical : rendered) + fmax(0.0, offset);
+            }
+            logical += separator_width;
+            rendered += separator_width;
         }
+        if (gap_after_sep) rendered += gap_px(slot);
+
         double base_width = width_at_slot(slot, TRUE);
         double current_width = width_at_slot(slot, FALSE);
-        if (g_pointer_base < logical + base_width) {
-            double offset = g_pointer_base - logical;
-            if (offset < 0.0) offset = 0.0;
-            return rendered + offset * current_width / base_width;
+        double from_width = to_base ? current_width : base_width;
+        double offset = position - (to_base ? rendered : logical);
+        if (offset < from_width) {
+            double to_width = to_base ? base_width : current_width;
+            return (to_base ? logical : rendered) + fmax(0.0, offset) * to_width / from_width;
         }
         logical += base_width;
         rendered += current_width;
     }
-    return rendered;
+    return to_base ? logical : rendered;
 }
 
 static void update_tooltip_visual(const wchar_t *text, int center_x, int icon_top)
@@ -702,11 +729,12 @@ static void commit_visual_layout(void)
 
     double width = total_width(FALSE);
     double left = ((double)g_dimensions.cx - width) * 0.5;
-    if (g_hovered >= 0 && !g_dragging && g_animate && g_hide_t < 0.05f) {
-        double candidate = g_pointer_x - map_base_pointer();
+    if (has_hover_anchor() && !g_dragging && g_animate && g_hide_t < 0.05f) {
+        double candidate = g_pointer_x - map_hover_position(g_pointer_base, FALSE, NULL);
         double limit = (double)g_dimensions.cx - width - 1.0;
         left = candidate < 1.0 ? 1.0 : (candidate > limit ? limit : candidate);
     }
+    g_layout_left = left;
 
     int tray_h = px(g_metrics.plate_h);
     int bottom_gap = px(g_metrics.bottom_gap);
@@ -1056,7 +1084,7 @@ void as_dock_view_set_items(const AsDockItem *dock_items, int count)
         g_open_with_hint = -1;
     }
     g_item_count = count;
-    g_hovered = -1;
+    clear_hover();
     g_press_item = -1;
 
     for (int i = 0; i < count; i++) {
@@ -1398,7 +1426,7 @@ void as_dock_view_set_external_drag(BOOL active)
         g_open_with_hint = -1;
         g_drop_notice[0] = 0;
         g_hovering = FALSE;
-        g_hovered = -1;
+        clear_hover();
         for (int i = 0; i < g_item_count; i++) g_target[i] = 1.0f;
         if (!g_animate) {
             for (int i = 0; i < g_item_count; i++) g_scale[i] = 1.0f;
@@ -1459,7 +1487,7 @@ void as_dock_view_move(HWND window, int x, int y)
             g_dragging = TRUE;
             g_drag_item = g_press_item;
             g_drag_removing = FALSE;
-            g_hovered = -1;
+            clear_hover();
             if (window) SetCapture(window);
             reset_mag_targets();
         }
@@ -1503,43 +1531,27 @@ void as_dock_view_move(HWND window, int x, int y)
     }
 
     /* Normal hover magnification (PRD A5) */
-    g_hovered = as_dock_view_hit(x, y);
+    int hit = g_hide_t > 0.5f ? -1 : as_window_hit_test(g_win, (POINT){ x, y }, NULL);
+    g_hovered = (hit >= 0 && hit < g_item_count) ? hit : -1;
+    g_hovering_separator = FALSE;
     g_pointer_x = (double)x;
     if (g_spot_enabled && !g_animate) step_spot(0.0f, NULL);
 
-    double base = (double)inset_px();
-    int hovered_slot = -1;
-    for (int slot = 0; slot < g_item_count; slot++) {
-        int idx = g_order[slot];
-        if (g_items[idx].separator_before) base += (double)px(k_trash_gap);
-        if (idx == g_hovered) {
-            hovered_slot = slot;
-            break;
-        }
-        base += width_at_slot(slot, TRUE);
-    }
-
-    if (hovered_slot >= 0) {
-        RECT cell = {0};
-        as_window_hit_test(g_win, (POINT){ x, y }, &cell);
-        int cell_w = cell.right - cell.left;
-        double bw = width_at_slot(hovered_slot, TRUE);
-        if (cell_w > 0) {
-            g_pointer_base = base + (double)(x - cell.left) * bw / (double)cell_w;
-        } else {
-            g_pointer_base = base + bw * 0.5;
-        }
+    if (g_hovered >= 0 || (g_mag_enabled && !g_external_drag && hit == AS_DOCK_HIT_TRAY)) {
+        BOOL on_separator;
+        g_pointer_base = map_hover_position(g_pointer_x - g_layout_left, TRUE, &on_separator);
+        g_hovering_separator = hit == AS_DOCK_HIT_TRAY && on_separator;
     }
 
     double span = (double)(g_mag_range + 1);
     double half_amp = (g_mag_max_scale - 1.0) * 0.5;
 
-    base = (double)inset_px();
+    double base = (double)inset_px();
     for (int slot = 0; slot < g_item_count; slot++) {
         int idx = g_order[slot];
         if (g_items[idx].separator_before) base += (double)px(k_trash_gap);
         double bw = width_at_slot(slot, TRUE);
-        if (g_hovered >= 0 && g_mag_enabled && half_amp > 0.001) {
+        if (has_hover_anchor() && g_mag_enabled && half_amp > 0.001) {
             double distance = fabs(g_pointer_base - base - bw * 0.5) /
                               (double)px(g_icon_size + k_spacing);
             g_target[idx] = distance < span
@@ -1605,7 +1617,7 @@ void as_dock_view_lbutton_up(HWND window, int x, int y, AsDockMouseResult *out_r
         commit_visual_layout();
         if (!as_dock_view_nchit(x, y)) {
             g_hovering = FALSE;
-            g_hovered = -1;
+            clear_hover();
         }
         return;
     }
@@ -1640,7 +1652,7 @@ void as_dock_view_cancel_drag(HWND window)
     if (window && GetCapture() == window) ReleaseCapture();
     for (int i = 0; i < g_item_count; i++) g_order[i] = i;
     g_hovering = FALSE;
-    g_hovered = -1;
+    clear_hover();
     commit_visual_layout();
 }
 
@@ -1649,7 +1661,7 @@ void as_dock_view_leave(HWND window)
     (void)window;
     if (!g_win || g_dragging) return;
     g_hovering = FALSE;
-    g_hovered = -1;
+    clear_hover();
     for (int i = 0; i < g_item_count; i++) g_target[i] = 1.0f;
 
     if (!g_animate) {
@@ -1770,7 +1782,7 @@ void as_dock_view_set_menu_open(BOOL open)
 {
     g_menu_open = open ? TRUE : FALSE;
     if (g_menu_open) {
-        g_hovered = -1;
+        clear_hover();
         reset_mag_targets();
     }
     commit_visual_layout();
@@ -1784,7 +1796,7 @@ void as_dock_view_set_hidden(BOOL hidden)
     }
     g_hidden_target = next;
     if (next) {
-        g_hovered = -1;
+        clear_hover();
         for (int i = 0; i < g_item_count; i++) g_target[i] = 1.0f;
     }
 
@@ -1817,6 +1829,26 @@ BOOL as_dock_view_can_autohide(void)
 {
     return g_auto_hide && !g_hovering && !g_dragging && !g_external_drag && !g_menu_open &&
         !g_pin_limit_notice && !as_dock_view_is_bouncing();
+}
+
+BOOL as_dock_view_item_screen_rect(HWND window, int item_index, RECT *out_rect)
+{
+    if (!g_win || !window || window != as_window_hwnd(g_win) || !out_rect ||
+        item_index < 0 || item_index >= g_item_count || g_hide_t > 0.5f || g_topmost_hidden ||
+        g_dimensions.cx <= 0 || g_dimensions.cy <= 0) {
+        return FALSE;
+    }
+
+    RECT rect = g_item_icon_rc[item_index];
+    RECT client = { 0, 0, g_dimensions.cx, g_dimensions.cy };
+    RECT visible;
+    if (!IntersectRect(&visible, &rect, &client)) return FALSE;
+
+    POINT origin = {0};
+    if (!ClientToScreen(window, &origin)) return FALSE;
+    OffsetRect(&rect, origin.x, origin.y);
+    *out_rect = rect;
+    return TRUE;
 }
 
 BOOL as_dock_view_item_menu_anchor(HWND window, int item_index, POINT *out_screen_pt)
@@ -1919,7 +1951,7 @@ BOOL as_dock_view_step(double dt_sec)
     BOOL moving = FALSE;
 
     /* 1. Hover magnification */
-    float tau = (g_hovered >= 0) ? 0.026f : 0.030f;
+    float tau = has_hover_anchor() ? 0.026f : 0.030f;
     for (int i = 0; i < g_item_count; i++) {
         g_scale[i] = as_anim_exp_follow(g_scale[i], g_target[i], dt, tau, g_animate, &moving);
     }
@@ -2122,6 +2154,50 @@ static BOOL selftest_running_pin_drop(void)
     return inserted && rejected;
 }
 
+static BOOL selftest_separator_hover(HWND window)
+{
+    if (g_item_count < 3) return FALSE;
+    AsDockItem *items = malloc(sizeof(*items) * (size_t)g_item_count);
+    if (!items) return FALSE;
+    const AsDockItem *original = g_items;
+    memcpy(items, original, sizeof(*items) * (size_t)g_item_count);
+    int next_slots[] = {1, g_item_count - 1};
+    for (size_t i = 0; i < ARRAYSIZE(next_slots); i++) {
+        items[g_order[next_slots[i]]].separator_before = TRUE;
+    }
+    g_items = items;
+    commit_visual_layout();
+
+    BOOL ok = TRUE;
+    int y = g_dimensions.cy - px(24);
+    for (size_t i = 0; i < ARRAYSIZE(next_slots) && ok; i++) {
+        int previous = g_order[next_slots[i] - 1];
+        int next = g_order[next_slots[i]];
+        int sides[] = {previous, next};
+        for (size_t d = 0; d < ARRAYSIZE(sides) && ok; d++) {
+            RECT icon = g_item_icon_rc[sides[d]];
+            int icon_x = (icon.left + icon.right) / 2;
+            ok = as_dock_view_hit(icon_x, y) == sides[d];
+            as_dock_view_move(window, icon_x, y);
+            for (int frame = 0; frame < 20 && g_animating; frame++) as_dock_view_step(0.016);
+
+            int gap_x = (g_item_icon_rc[previous].right + g_item_icon_rc[next].left) / 2;
+            as_dock_view_move(window, gap_x, y);
+            for (int frame = 0; frame < 20 && g_animating; frame++) as_dock_view_step(0.016);
+            ok = ok && as_dock_view_nchit(gap_x, y) && as_dock_view_hit(gap_x, y) < 0 && !g_tooltip_on &&
+                g_scale[previous] > 1.1f && g_scale[next] > 1.1f;
+
+            as_dock_view_leave(window);
+            for (int frame = 0; frame < 30 && g_animating; frame++) as_dock_view_step(0.016);
+            ok = ok && !g_animating && g_scale[previous] == 1.0f && g_scale[next] == 1.0f;
+        }
+    }
+    g_items = original;
+    free(items);
+    commit_visual_layout();
+    return ok;
+}
+
 BOOL as_dock_view_selftest(HWND window, const RECT *work)
 {
     if (!g_win || g_item_count < 2 || !work) return FALSE;
@@ -2153,6 +2229,10 @@ BOOL as_dock_view_selftest(HWND window, const RECT *work)
         if (!as_dock_view_nchit(hit_x, probe_y)) return FALSE;
         if (!selftest_badges(window)) return FALSE;
         if (!selftest_running_pin_drop()) return FALSE;
+        if (!selftest_separator_hover(window)) {
+            as_log_warn("SelfTest Dock separator hover failed at %u DPI", test_dpis[d]);
+            return FALSE;
+        }
     }
 
     /* 2. R-AC2 & A-AC5: Compositor-clock driven magnification & return to rest */
@@ -2287,12 +2367,15 @@ int as_dock_view_surface_selftest(HWND window, const RECT *work)
     BOOL orig_anim = g_animate;
     int rc = 0;
 
+    AsSurfaceEnv env;
+    as_surface_env_defaults(&env, dark);
+    AsSurfaceStyle base_style;
+    as_surface_style_defaults(&base_style, TRUE);
+    as_dock_view_set_surface(&base_style, &env);
     as_dock_view_layout(window, work, dpi, dark, FALSE);
     HRGN base_rgn = CreateRectRgn(0, 0, 0, 0);
     if (!base_rgn || GetWindowRgn(dock, base_rgn) == ERROR) rc = 181;
 
-    AsSurfaceEnv env;
-    as_surface_env_defaults(&env, dark);
     for (int i = 0; i < AS_MAT_COUNT && !rc; i++) {
         AsSurfaceStyle s;
         as_surface_style_defaults(&s, TRUE);
@@ -2425,4 +2508,6 @@ void as_dock_view_shutdown(void)
     g_animating = FALSE;
     g_fx_count = 0;
     g_dragging = FALSE;
+    g_dimensions = (SIZE){0};
+    clear_hover();
 }

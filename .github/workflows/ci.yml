@@ -1,0 +1,40 @@
+name: Native Windows CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.15.2
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+
+      - name: Run headless unit tests
+        shell: pwsh
+        run: zig build test --summary all
+
+      - name: Build native executable (ReleaseSafe)
+        shell: pwsh
+        run: zig build -Doptimize=ReleaseSafe --summary all
+
+      - name: Package portable ZIP archive
+        shell: pwsh
+        run: .\scripts\Package-Portable.ps1 -Optimize ReleaseSafe -SkipTests
+
+      - name: Upload portable archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AquaShell-win64-portable
+          path: |
+            dist/AquaShell-*-win64-portable.zip
+            dist/AquaShell-*-win64-portable.zip.sha256
+          if-no-files-found: error

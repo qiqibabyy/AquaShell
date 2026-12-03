@@ -59,6 +59,13 @@ typedef enum {
     AS_JUMP_LIST_FILES
 } AsJumpListMethod;
 
+typedef enum {
+    AS_DOCK_WINDOW_ANIMATION_SCALE = 0,
+    AS_DOCK_WINDOW_ANIMATION_GENIE,
+    AS_DOCK_WINDOW_ANIMATION_FADE,
+    AS_DOCK_WINDOW_ANIMATION_OFF
+} AsDockWindowAnimation;
+
 typedef struct {
     wchar_t id[260];
     wchar_t name[128];
@@ -79,6 +86,7 @@ typedef struct {
     BOOL hide_system_taskbar;
     BOOL restore_taskbar_on_exit;
     BOOL disable_animations;
+    BOOL quick_look;
     BOOL first_run_completed;
 } AsGeneralConfig;
 
@@ -95,6 +103,7 @@ typedef struct {
     BOOL show_recycle_bin;
     BOOL show_unpinned_running_apps;
     BOOL click_minimizes_if_frontmost;
+    AsDockWindowAnimation window_animation;
     BOOL jump_lists;
     AsJumpListMethod jump_list_method;
     int jump_list_max_per_category;

@@ -120,6 +120,7 @@ void as_config_init_defaults(AsConfig *cfg)
     cfg->general.restore_taskbar_on_exit = TRUE;
     cfg->general.disable_animations = FALSE;
     cfg->general.first_run_completed = FALSE;
+    cfg->general.quick_look = TRUE;
 
     cfg->appearance.linked = TRUE;
     as_surface_style_defaults(&cfg->appearance.menu_bar, FALSE);
@@ -148,7 +149,8 @@ void as_config_init_defaults(AsConfig *cfg)
     cfg->dock.badge_bounce = AS_BADGE_BOUNCE_ONCE;
     cfg->dock.show_recycle_bin = TRUE;
     cfg->dock.show_unpinned_running_apps = TRUE;
-    cfg->dock.click_minimizes_if_frontmost = FALSE;
+    cfg->dock.click_minimizes_if_frontmost = TRUE;
+    cfg->dock.window_animation = AS_DOCK_WINDOW_ANIMATION_SCALE;
     cfg->dock.badge_source_tray = TRUE;
     cfg->dock.badge_source_flash = TRUE;
     cfg->dock.badge_source_overlay = TRUE;
@@ -335,6 +337,9 @@ void as_config_normalize(AsConfig *cfg)
     if ((unsigned)cfg->dock.padding > AS_DOCK_PADDING_ROOMY) cfg->dock.padding = AS_DOCK_PADDING_STANDARD;
     if (cfg->dock.magnification_range < 1) cfg->dock.magnification_range = 1;
     if (cfg->dock.magnification_range > 3) cfg->dock.magnification_range = 3;
+    if ((unsigned)cfg->dock.window_animation > AS_DOCK_WINDOW_ANIMATION_OFF) {
+        cfg->dock.window_animation = AS_DOCK_WINDOW_ANIMATION_SCALE;
+    }
 
     copy_ascii(cfg->dock.position, sizeof(cfg->dock.position), "bottom");
     if ((unsigned)cfg->dock.jump_list_method > AS_JUMP_LIST_FILES) cfg->dock.jump_list_method = AS_JUMP_LIST_AUTO;
@@ -844,6 +849,7 @@ static BOOL parse_general_field(const char *key, JsonReader *r, void *ctx)
     if (ascii_icmp(key, "restoreTaskbarOnExit") == 0) return jr_parse_bool(r, &g->restore_taskbar_on_exit);
     if (ascii_icmp(key, "disableAnimations") == 0) return jr_parse_bool(r, &g->disable_animations);
     if (ascii_icmp(key, "firstRunCompleted") == 0) return jr_parse_bool(r, &g->first_run_completed);
+    if (ascii_icmp(key, "quickLook") == 0) return jr_parse_bool(r, &g->quick_look);
     return jr_skip_value(r);
 }
 
@@ -917,6 +923,7 @@ static BOOL parse_wide_string_array(JsonReader *r, wchar_t *items, size_t stride
 static const char *const k_tray_attention_styles[] = { "dot", "passthrough", "both", "off" };
 static const char *const k_badge_styles[] = { "auto", "dotOnly" };
 static const char *const k_badge_bounces[] = { "once", "untilActive", "off" };
+static const char *const k_dock_window_animations[] = { "scale", "genie", "fade", "off" };
 
 static int config_option_index(const char *value, const char *const *options, int count)
 {
@@ -980,6 +987,12 @@ static BOOL parse_dock_field(const char *key, JsonReader *r, void *ctx)
     if (ascii_icmp(key, "showRecycleBin") == 0) return jr_parse_bool(r, &d->show_recycle_bin);
     if (ascii_icmp(key, "showUnpinnedRunningApps") == 0) return jr_parse_bool(r, &d->show_unpinned_running_apps);
     if (ascii_icmp(key, "clickMinimizesIfFrontmost") == 0) return jr_parse_bool(r, &d->click_minimizes_if_frontmost);
+    if (ascii_icmp(key, "windowAnimation") == 0) {
+        if (!jr_parse_string_or_null_utf8(r, buf, sizeof(buf))) return FALSE;
+        d->window_animation = (AsDockWindowAnimation)config_option_index(
+            buf, k_dock_window_animations, ARRAYSIZE(k_dock_window_animations));
+        return TRUE;
+    }
     if (ascii_icmp(key, "notesPinMigrated") == 0) return jr_parse_bool(r, &d->notes_pin_migrated);
     if (ascii_icmp(key, "pinned") == 0) return parse_pinned_array(r, d);
     if (ascii_icmp(key, "badges") == 0) return jr_parse_bool(r, &d->badges);
@@ -1647,6 +1660,7 @@ size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t o
     jw_fmt(&w, "    \"hideSystemTaskbar\": %s,\r\n", cfg->general.hide_system_taskbar ? "true" : "false");
     jw_fmt(&w, "    \"restoreTaskbarOnExit\": %s,\r\n", cfg->general.restore_taskbar_on_exit ? "true" : "false");
     jw_fmt(&w, "    \"disableAnimations\": %s,\r\n", cfg->general.disable_animations ? "true" : "false");
+    jw_fmt(&w, "    \"quickLook\": %s,\r\n", cfg->general.quick_look ? "true" : "false");
     jw_fmt(&w, "    \"firstRunCompleted\": %s\r\n", cfg->general.first_run_completed ? "true" : "false");
     jw_cstr(&w, "  },\r\n");
 
@@ -1700,6 +1714,7 @@ size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t o
     jw_fmt(&w, "    \"showRecycleBin\": %s,\r\n", cfg->dock.show_recycle_bin ? "true" : "false");
     jw_fmt(&w, "    \"showUnpinnedRunningApps\": %s,\r\n", cfg->dock.show_unpinned_running_apps ? "true" : "false");
     jw_fmt(&w, "    \"clickMinimizesIfFrontmost\": %s,\r\n", cfg->dock.click_minimizes_if_frontmost ? "true" : "false");
+    jw_fmt(&w, "    \"windowAnimation\": \"%s\",\r\n", k_dock_window_animations[cfg->dock.window_animation]);
     jw_fmt(&w, "    \"notesPinMigrated\": %s,\r\n", cfg->dock.notes_pin_migrated ? "true" : "false");
     jw_fmt(&w, "    \"badgeSources\": { \"tray\": %s, \"flash\": %s, \"overlay\": %s, \"title\": %s },\r\n",
         cfg->dock.badge_source_tray ? "true" : "false", cfg->dock.badge_source_flash ? "true" : "false",

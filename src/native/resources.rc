@@ -1,11 +1,19 @@
 #include <winver.h>
 
+#ifndef AS_VERSION_CSV
+#define AS_VERSION_CSV 0,1,0,0
+#endif
+
+#ifndef AS_VERSION_FILE_STR
+#define AS_VERSION_FILE_STR "0.1.0.0"
+#endif
+
 1 ICON "../../assets/AquaShell.ico"
 101 RCDATA "../../assets/pinyin.bin"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     0,1,0,0
-PRODUCTVERSION  0,1,0,0
+FILEVERSION     AS_VERSION_CSV
+PRODUCTVERSION  AS_VERSION_CSV
 FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
 FILEFLAGS       0
 FILEOS          VOS_NT_WINDOWS32
@@ -18,12 +26,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "AquaShell (Open Source)"
             VALUE "FileDescription",  "AquaShell Native Shell"
-            VALUE "FileVersion",      "0.1.0.0"
+            VALUE "FileVersion",      AS_VERSION_FILE_STR
             VALUE "InternalName",     "AquaShell"
             VALUE "LegalCopyright",   "MIT License"
             VALUE "OriginalFilename", "AquaShell.exe"
             VALUE "ProductName",      "AquaShell"
-            VALUE "ProductVersion",   "0.1.0.0"
+            VALUE "ProductVersion",   AS_VERSION_FILE_STR
         END
     END
     BLOCK "VarFileInfo"

@@ -35,6 +35,8 @@ void as_menubar_hide_backdrop(void);
 BOOL as_menubar_backdrop_rect(RECT *out_screen_rect);
 void as_menubar_layout(RECT physical_rc, UINT dpi, BOOL dark, BOOL topmost);
 void as_menubar_set_topmost(BOOL topmost, BOOL hide_when_not_topmost);
+/* Keep the Menu Bar group immediately below an overlapping input window. */
+void as_menubar_yield_to(HWND window);
 void as_menubar_set_active_app(const wchar_t *name);
 const wchar_t *as_menubar_active_app(void);
 void as_menubar_set_hovered(int slot_id);

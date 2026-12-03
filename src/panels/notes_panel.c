@@ -3071,6 +3071,11 @@ BOOL as_notes_panel_open(HINSTANCE instance, BOOL dark, const char *id)
     return TRUE;
 }
 
+HWND as_notes_panel_window(void)
+{
+    return g_main && IsWindow(g_main->hwnd) ? g_main->hwnd : NULL;
+}
+
 void as_notes_panel_restore(HINSTANCE instance, BOOL dark)
 {
     g_instance = instance;

@@ -74,6 +74,7 @@ static UINT g_dpi = USER_DEFAULT_SCREEN_DPI;
 static BOOL g_dark;
 static BOOL g_show_seconds;
 static BOOL g_theme_loaded;
+static HWND g_overlap_target;
 static int g_bar_w;
 static int g_bar_h;
 static int g_hovered_slot = -1;
@@ -1129,6 +1130,44 @@ BOOL as_menubar_backdrop_rect(RECT *out_screen_rect)
     return as_rounded_backdrop_rect(&g_backdrop, out_screen_rect);
 }
 
+static BOOL window_topmost(HWND window)
+{
+    return (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+}
+
+static void stack_layer_behind(HWND layer, HWND front, BOOL topmost)
+{
+    if (!layer || !front) return;
+    const UINT flags = SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE;
+    if (window_topmost(layer) != topmost) {
+        SetWindowPos(layer, topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+    }
+    if (GetWindow(layer, GW_HWNDPREV) != front) SetWindowPos(layer, front, 0, 0, 0, 0, flags);
+}
+
+static void restack_menu_layers(HWND bar)
+{
+    BOOL topmost = window_topmost(bar);
+    HWND front = bar;
+    if (as_rounded_backdrop_rect(&g_backdrop, NULL)) {
+        stack_layer_behind(g_backdrop.hwnd, front, topmost);
+        front = g_backdrop.hwnd;
+    }
+    if (g_shadow) stack_layer_behind(as_window_hwnd(g_shadow), front, topmost);
+}
+
+void as_menubar_yield_to(HWND window)
+{
+    if (!g_win) return;
+    HWND bar = as_window_hwnd(g_win);
+    if (window == bar || (window && !IsWindow(window))) window = NULL;
+    g_overlap_target = window;
+    BOOL topmost = window == NULL;
+    if (window_topmost(bar) != topmost) as_window_set_topmost(g_win, topmost, FALSE);
+    if (window && !window_topmost(window)) stack_layer_behind(bar, window, FALSE);
+    restack_menu_layers(bar);
+}
+
 void as_menubar_layout(RECT physical_rc, UINT dpi, BOOL dark, BOOL topmost)
 {
     if (!g_win) return;
@@ -1147,15 +1186,23 @@ void as_menubar_layout(RECT physical_rc, UINT dpi, BOOL dark, BOOL topmost)
         g_composition_failed = FALSE;
     }
 
-    as_window_place_physical(g_win, physical_rc, topmost);
+    if (topmost) {
+        as_window_move_physical(g_win, physical_rc);
+        as_menubar_yield_to(g_overlap_target);
+    } else {
+        as_window_place_physical(g_win, physical_rc, FALSE);
+    }
     rebuild_menubar_visuals();
-    if (topmost) as_rounded_backdrop_restack(&g_backdrop, as_window_hwnd(g_win));
+    if (topmost) restack_menu_layers(as_window_hwnd(g_win));
 }
 
 void as_menubar_set_topmost(BOOL topmost, BOOL hide_when_not_topmost)
 {
     if (g_win) {
-        if (!topmost) as_menubar_hide_backdrop();
+        if (!topmost) {
+            g_overlap_target = NULL;
+            as_menubar_hide_backdrop();
+        }
         as_window_set_topmost(g_win, topmost, hide_when_not_topmost);
         if (topmost) as_rounded_backdrop_restack(&g_backdrop, as_window_hwnd(g_win));
     }

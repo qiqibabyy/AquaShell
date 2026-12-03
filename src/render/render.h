@@ -103,6 +103,7 @@ AsWindow *as_window_attach(HWND hwnd);
 void as_window_destroy(AsWindow *win);
 HWND as_window_hwnd(const AsWindow *win);
 void as_window_place_physical(AsWindow *win, RECT physical_rc, BOOL topmost);
+void as_window_move_physical(AsWindow *win, RECT physical_rc);
 void as_window_set_topmost(AsWindow *win, BOOL topmost, BOOL hide_when_not_topmost);
 BOOL as_window_set_acrylic(AsWindow *win, AsColor tint, BOOL dark_frame, AsCornerPreference corners);
 BOOL as_window_set_backdrop(AsWindow *win, const AsBackdropSpec *spec);
@@ -208,6 +209,8 @@ AsCanvas *as_canvas_create_ex(HWND hwnd, BOOL transparent);
 /* WIC-backed canvas for deterministic captures of the same drawing code. */
 AsCanvas *as_canvas_create_offscreen(int width_px, int height_px);
 BOOL      as_canvas_save_png(AsCanvas *canvas, const wchar_t *path);
+/* Copy an opaque offscreen canvas into a Win32 paint or print DC. */
+BOOL      as_canvas_blit(AsCanvas *canvas, HDC destination);
 /* Push an offscreen canvas of exactly the window's size to a WS_EX_LAYERED window (per-pixel alpha) */
 BOOL      as_canvas_present_layered(AsCanvas *canvas, HWND hwnd);
 void      as_canvas_destroy(AsCanvas *canvas);
@@ -237,6 +240,8 @@ void      as_canvas_draw_text(AsCanvas *canvas, float x, float y, float w, float
 AsBitmap *as_bitmap_blur(const AsBitmap *src, float sigma);
 void      as_canvas_draw_plate(AsCanvas *canvas, float x, float y, float w, float h, const AsPlateSpec *spec);
 void      as_canvas_draw_bitmap(AsCanvas *canvas, const AsBitmap *bmp, float x, float y, float w, float h);
+void      as_canvas_draw_pbgra(AsCanvas *canvas, const BYTE *pixels, UINT width, UINT height, UINT stride,
+              float x, float y, float w, float h);
 
 #ifdef __cplusplus
 }

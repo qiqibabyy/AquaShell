@@ -78,6 +78,7 @@ void as_dock_view_set_hidden(BOOL hidden);
 void as_dock_view_reveal(void);
 BOOL as_dock_view_is_hidden(void);
 BOOL as_dock_view_can_autohide(void);
+BOOL as_dock_view_item_screen_rect(HWND window, int item_index, RECT *out_rect);
 BOOL as_dock_view_item_menu_anchor(HWND window, int item_index, POINT *out_screen_pt);
 
 /* Compositor-clock animation tick & hit-testing */
