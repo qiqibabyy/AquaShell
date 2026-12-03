@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <float.h>
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -993,6 +994,8 @@ HRESULT decode_zip(const wchar_t *path, as_ql_content *out, const DecodeCancella
     return status;
 }
 
+#include "quick_look_office.inl"
+
 } // namespace
 
 BOOL as_ql_decode(const wchar_t *path, UINT width, UINT height, INT page_index, as_ql_content *out)
@@ -1033,6 +1036,21 @@ static BOOL decode_content(const wchar_t *path, UINT width, UINT height, INT pag
         height ? (height < kMaxPreviewSide ? height : kMaxPreviewSide) : kMaxPreviewSide,
     };
     const as_ql_kind kind = kind_for_path(path);
+    const OfficeFormat office = office_format(path);
+    if (office != OfficeFormat::none) {
+        const HRESULT status = decode_office(path, office, out, cancellation);
+        if (status == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+            *out = {};
+            return FALSE;
+        }
+        if (status == S_OK) out->kind = AS_QL_TEXT;
+        else if (status == S_FALSE) out->message = L"文档里没有可显示的文字";
+        else if (status == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)) out->message = L"旧版 Office 文档暂不支持预览内容，请用默认应用打开";
+        else if (status == HRESULT_FROM_WIN32(ERROR_FILE_ENCRYPTED)) out->message = L"文档受密码保护，请用默认应用打开";
+        else if (status == HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE)) out->message = L"文档较大，请用默认应用打开";
+        else out->message = L"无法读取文档内容，请用默认应用打开";
+        return TRUE;
+    }
     if (kind == AS_QL_ARCHIVE) {
         const HRESULT status = decode_zip(path, out, cancellation);
         if (status == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
