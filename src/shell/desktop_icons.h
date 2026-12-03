@@ -38,7 +38,8 @@ int as_desktop_icons_plan_left_avoidance(const AsDesktopIconPos *items, int coun
     AsDesktopIconPos *out_new_pos, BOOL *out_moved);
 
 int as_desktop_icons_plan_arrange_right(const AsDesktopIconPos *items, int count,
-    RECT work_bounds, int cell_w, int cell_h, int top_margin, int right_margin,
+    RECT mon_bounds, RECT work_bounds, BOOL include_all,
+    int cell_w, int cell_h, int top_margin, int right_margin,
     AsDesktopIconPos *out_new_pos, BOOL *out_moved);
 
 int as_desktop_icons_plan_place_new_right(const AsDesktopIconPos *items, int count,
@@ -61,9 +62,13 @@ AsDesktopIconsStatus as_desktop_icons_apply_left_avoidance(RECT mon_bounds, int 
     UINT dpi, int *out_moved);
 AsDesktopIconsStatus as_desktop_icons_restore_left_avoidance(int *out_restored);
 
-AsDesktopIconsStatus as_desktop_icons_arrange_right(RECT work_bounds, UINT dpi, int *out_moved);
+AsDesktopIconsStatus as_desktop_icons_arrange_right(RECT mon_bounds, RECT work_bounds, UINT dpi, int *out_moved);
+AsDesktopIconsStatus as_desktop_icons_sync_right_layout(RECT mon_bounds, RECT work_bounds, UINT dpi, int *out_moved);
 AsDesktopIconsStatus as_desktop_icons_restore_macos_backup(int *out_restored);
 BOOL as_desktop_icons_has_macos_backup(void);
+BOOL as_desktop_icons_display_sig_matches(const char *sig_utf8);
+BOOL as_desktop_icons_save_display_sig(const char *sig_utf8);
+void as_desktop_icons_clear_display_sig(void);
 
 /* Real-time desktop icon watcher & automatic right-side placement for newly created files */
 BOOL as_desktop_icons_watch_start(HWND notify_hwnd, UINT notify_msg);

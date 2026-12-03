@@ -188,7 +188,8 @@ static int compare_sort_icon(const void *a, const void *b)
 }
 
 int as_desktop_icons_plan_arrange_right(const AsDesktopIconPos *items, int count,
-    RECT work_bounds, int cell_w, int cell_h, int top_margin, int right_margin,
+    RECT mon_bounds, RECT work_bounds, BOOL include_all,
+    int cell_w, int cell_h, int top_margin, int right_margin,
     AsDesktopIconPos *out_new_pos, BOOL *out_moved)
 {
     if (!items || count <= 0 || !out_new_pos || !out_moved) return 0;
@@ -198,18 +199,41 @@ int as_desktop_icons_plan_arrange_right(const AsDesktopIconPos *items, int count
     if (top_margin < 0) top_margin = 0;
     if (right_margin < 0) right_margin = 0;
 
-    SortIcon list[AS_MAX_DESKTOP_ICONS];
+    int selected[AS_MAX_DESKTOP_ICONS];
     int list_n = 0;
+    int mid_x = mon_bounds.left + (mon_bounds.right - mon_bounds.left) / 2;
+    int right_half = 0;
     for (int i = 0; i < count; i++) {
         out_new_pos[i] = items[i];
         out_moved[i] = FALSE;
-        if (in_monitor_area(&items[i], work_bounds, cell_w, cell_h)) {
-            int rel_x = items[i].x - work_bounds.left;
-            if (rel_x < 0) rel_x = 0;
-            list[list_n++] = (SortIcon){ i, rel_x / cell_w, items[i].y, items[i].x };
+        if (include_all || in_monitor_area(&items[i], mon_bounds, cell_w, cell_h)) {
+            selected[list_n++] = i;
+            if (items[i].x + cell_w / 2 >= mid_x) right_half++;
         }
     }
     if (list_n == 0) return 0;
+
+    /* Preserve right-to-left column order when icons are already on the right (idempotent across relayouts
+       and screen-width shrinks); otherwise preserve Windows left-to-right column order. */
+    BOOL already_right = (right_half * 2 >= list_n);
+    int min_x = items[selected[0]].x;
+    int max_x = items[selected[0]].x;
+    for (int k = 1; k < list_n; k++) {
+        int ix = items[selected[k]].x;
+        if (ix < min_x) min_x = ix;
+        if (ix > max_x) max_x = ix;
+    }
+    SortIcon list[AS_MAX_DESKTOP_ICONS];
+    for (int k = 0; k < list_n; k++) {
+        int i = selected[k];
+        if (already_right) {
+            int dist_r = max_x - items[i].x;
+            list[k] = (SortIcon){ i, (dist_r + cell_w / 2) / cell_w, items[i].y, -items[i].x };
+        } else {
+            int rel_x = items[i].x - min_x;
+            list[k] = (SortIcon){ i, (rel_x + cell_w / 2) / cell_w, items[i].y, items[i].x };
+        }
+    }
 
     qsort(list, (size_t)list_n, sizeof(list[0]), compare_sort_icon);
 

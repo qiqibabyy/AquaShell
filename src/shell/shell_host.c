@@ -93,6 +93,7 @@ enum {
     k_timer_input_poll = 27,
     k_timer_notes_restore = 28,
     k_timer_desktop_icon_sync = 29,
+    k_timer_desktop_display_relayout = 30,
     k_input_poll_ms = 300,
     k_attention_tick_ms = 250,
     k_drop_open_with_delay_ms = 300,
@@ -256,6 +257,9 @@ static int g_desktop_avoid_safe_left;
 static HMONITOR g_desktop_avoid_mon;
 static int g_desktop_sync_retries;
 static int g_desktop_defer_retries;
+static char g_desktop_display_sig[128];
+static int g_desktop_display_pass;
+static int g_desktop_display_defer;
 static BOOL g_popup_open;
 static volatile LONG g_catalog_scan_busy;
 static volatile LONG g_file_index_busy;
@@ -2500,7 +2504,19 @@ static void queue_menubar_priority(void)
     }
 }
 
-static BOOL compute_desktop_icon_work_area(const AsConfig *cfg, RECT *out_work, UINT *out_dpi)
+static unsigned int hash_wide_fnv1a(const wchar_t *s)
+{
+    unsigned int h = 2166136261u;
+    if (!s) return h;
+    for (; *s; ++s) {
+        h ^= (unsigned int)(*s);
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static BOOL compute_desktop_icon_layout_ctx(const AsConfig *cfg, RECT *out_mon, RECT *out_work,
+    UINT *out_dpi, char *out_sig, size_t sig_cap)
 {
     AsMonitorDesc mon = {0};
     POINT zero = {0, 0};
@@ -2525,9 +2541,95 @@ static BOOL compute_desktop_icon_work_area(const AsConfig *cfg, RECT *out_work, 
             work.bottom = mon.bounds.bottom - res;
         }
     }
-    *out_work = work;
-    *out_dpi = dpi;
+    if (out_mon) *out_mon = mon.bounds;
+    if (out_work) *out_work = work;
+    if (out_dpi) *out_dpi = dpi;
+    if (out_sig && sig_cap > 0) {
+        unsigned int dev_hash = 0;
+        MONITORINFOEXW miex;
+        ZeroMemory(&miex, sizeof(miex));
+        miex.cbSize = sizeof(miex);
+        if (GetMonitorInfoW(mon.handle, (MONITORINFO *)&miex)) {
+            DISPLAY_DEVICEW dd;
+            ZeroMemory(&dd, sizeof(dd));
+            dd.cb = sizeof(dd);
+            if (EnumDisplayDevicesW(miex.szDevice, 0, &dd, 0) && dd.DeviceID[0]) {
+                dev_hash = hash_wide_fnv1a(dd.DeviceID);
+            } else {
+                dev_hash = hash_wide_fnv1a(miex.szDevice);
+            }
+        }
+        snprintf(out_sig, sig_cap, "%ld,%ld,%ld,%ld@%u_m%d_v%d,%d,%d,%d_d%08X",
+            (long)mon.bounds.left, (long)mon.bounds.top, (long)mon.bounds.right, (long)mon.bounds.bottom,
+            (unsigned)dpi,
+            GetSystemMetrics(SM_CMONITORS),
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            dev_hash);
+    }
     return TRUE;
+}
+
+static void schedule_desktop_display_relayout(void)
+{
+    if (g_self_test_mode || !g_menu) return;
+    const AsConfig *cfg = as_config_store_get();
+    AsDockPosition pos = as_dock_position_from_name(cfg->dock.position);
+    BOOL need = cfg->dock.auto_arrange_new_icons_right ||
+        (pos == AS_DOCK_POS_LEFT && !cfg->dock.auto_hide && cfg->dock.avoid_desktop_icons);
+    if (!need) return;
+    g_desktop_display_pass = 0;
+    g_desktop_display_defer = 0;
+    SetTimer(g_menu, k_timer_desktop_display_relayout, 600, NULL);
+}
+
+static void run_desktop_display_relayout_tick(void)
+{
+    if (!g_menu) return;
+    KillTimer(g_menu, k_timer_desktop_display_relayout);
+    if (g_self_test_mode) return;
+    const AsConfig *cfg = as_config_store_get();
+    RECT mon_bounds = {0}, work = {0};
+    UINT dpi = USER_DEFAULT_SCREEN_DPI;
+    char sig[128] = {0};
+    if (!compute_desktop_icon_layout_ctx(cfg, &mon_bounds, &work, &dpi, sig, sizeof(sig))) return;
+
+    if (cfg->dock.auto_arrange_new_icons_right) {
+        AsDesktopIconsStatus rc = as_desktop_icons_sync_right_layout(mon_bounds, work, dpi, NULL);
+        if (rc == AS_DESKTOP_ICONS_DEFERRED) {
+            if (g_desktop_display_defer < 60) {
+                g_desktop_display_defer++;
+                SetTimer(g_menu, k_timer_desktop_display_relayout, 500, NULL);
+            }
+            return;
+        }
+        g_desktop_display_defer = 0;
+        if (rc == AS_DESKTOP_ICONS_OK || rc == AS_DESKTOP_ICONS_NO_CHANGE) {
+            lstrcpynA(g_desktop_display_sig, sig, (int)sizeof(g_desktop_display_sig));
+            as_desktop_icons_save_display_sig(sig);
+        }
+        if (g_desktop_display_pass == 0) {
+            /* Second pass catches delayed Explorer per-topology desktop icon restores */
+            g_desktop_display_pass = 1;
+            SetTimer(g_menu, k_timer_desktop_display_relayout, 1100, NULL);
+        }
+        return;
+    }
+
+    AsDockPosition pos = as_dock_position_from_name(cfg->dock.position);
+    if (g_desktop_avoid_active && pos == AS_DOCK_POS_LEFT && !cfg->dock.auto_hide && cfg->dock.avoid_desktop_icons) {
+        AsMonitorDesc mon = {0};
+        if (as_monitor_get_desc(g_desktop_avoid_mon, &mon) && mon.valid) {
+            as_desktop_icons_apply_left_avoidance(mon.bounds, g_desktop_avoid_safe_left, g_dock_dpi, NULL);
+            as_desktop_icons_watch_resync_known();
+        }
+        if (g_desktop_display_pass == 0) {
+            g_desktop_display_pass = 1;
+            SetTimer(g_menu, k_timer_desktop_display_relayout, 1100, NULL);
+        }
+    }
 }
 
 static void sync_desktop_icon_watcher(const AsConfig *cfg)
@@ -2540,10 +2642,24 @@ static void sync_desktop_icon_watcher(const AsConfig *cfg)
         if (!as_desktop_icons_watch_is_active()) {
             as_desktop_icons_watch_start(g_menu, k_msg_desktop_icons);
         }
+        if (cfg->dock.auto_arrange_new_icons_right) {
+            char sig[128] = {0};
+            if (compute_desktop_icon_layout_ctx(cfg, NULL, NULL, NULL, sig, sizeof(sig))) {
+                BOOL sig_changed = (g_desktop_display_sig[0] == 0)
+                    ? !as_desktop_icons_display_sig_matches(sig)
+                    : (strcmp(g_desktop_display_sig, sig) != 0);
+                lstrcpynA(g_desktop_display_sig, sig, (int)sizeof(g_desktop_display_sig));
+                if (sig_changed) {
+                    schedule_desktop_display_relayout();
+                }
+            }
+        }
     } else if (as_desktop_icons_watch_is_active()) {
         KillTimer(g_menu, k_timer_desktop_icon_sync);
+        KillTimer(g_menu, k_timer_desktop_display_relayout);
         g_desktop_sync_retries = 0;
         g_desktop_defer_retries = 0;
+        g_desktop_display_sig[0] = 0;
         as_desktop_icons_watch_stop();
     }
 }
@@ -2557,7 +2673,7 @@ static void run_desktop_icon_sync_tick(void)
     if (cfg->dock.auto_arrange_new_icons_right) {
         RECT work = {0};
         UINT dpi = USER_DEFAULT_SCREEN_DPI;
-        if (!compute_desktop_icon_work_area(cfg, &work, &dpi)) return;
+        if (!compute_desktop_icon_layout_ctx(cfg, NULL, &work, &dpi, NULL, 0)) return;
         AsDesktopIconsStatus rc = as_desktop_icons_place_new_right(work, dpi, NULL);
         if (rc == AS_DESKTOP_ICONS_DEFERRED) {
             if (g_desktop_defer_retries < 60) {
@@ -3499,6 +3615,7 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             evaluate_fullscreen_immediate();
             if (!is_all_bars_fullscreen()) position_bars();
             as_taskbar_on_taskbar_created();
+            schedule_desktop_display_relayout();
         }
         return 0;
     case WM_DPICHANGED:
@@ -3654,6 +3771,10 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             } else {
                 KillTimer(g_menu, k_timer_tray_drag_poll);
             }
+            return 0;
+        }
+        if (window == g_menu && wparam == k_timer_desktop_display_relayout) {
+            run_desktop_display_relayout_tick();
             return 0;
         }
         if (window == g_menu && wparam == k_timer_desktop_icon_sync) {

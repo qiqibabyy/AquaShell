@@ -577,17 +577,51 @@ test "desktop icon planners avoid left dock without collisions, arrange right ma
     try testing.expect(restored_moved[0] != 0 and restored_pos[0].x == 20);
     try testing.expect(restored_moved[1] == 0 and restored_pos[1].x == 900);
 
-    // macOS right-side arrangement packs primary monitor icons at right edge, leaving secondary monitor untouched
-    const work = c.RECT{ .left = 0, .top = 36, .right = 1920, .bottom = 1080 };
+    // macOS right-side arrangement packs primary monitor icons at right edge (including icons under left Dock),
+    // leaving secondary monitor untouched in multi-monitor mode
+    const work = c.RECT{ .left = 130, .top = 36, .right = 1920, .bottom = 1080 };
     var right_pos: [4]c.AsDesktopIconPos = undefined;
     var right_moved: [4]c.BOOL = undefined;
-    const n_right = c.as_desktop_icons_plan_arrange_right(&items, 4, work, 80, 100, 16, 16, &right_pos, &right_moved);
+    const n_right = c.as_desktop_icons_plan_arrange_right(&items, 4, mon, work, 0, 80, 100, 16, 16, &right_pos, &right_moved);
     try testing.expectEqual(@as(c_int, 3), n_right);
     try testing.expectEqual(@as(c_int, 1920 - 16 - 80), right_pos[0].x);
     try testing.expectEqual(@as(c_int, 36 + 16), right_pos[0].y);
     try testing.expectEqual(@as(c_int, 36 + 16 + 100), right_pos[1].y);
     try testing.expectEqual(@as(c_int, 36 + 16 + 200), right_pos[2].y);
     try testing.expect(right_moved[3] == 0 and right_pos[3].x == -500);
+
+    // Multi-column idempotency: re-running arrange_right on already right-aligned columns must NOT flip-flop columns
+    var two_cols: [4]c.AsDesktopIconPos = std.mem.zeroes([4]c.AsDesktopIconPos);
+    support.setWide(&two_cols[0].id, "C:\\Users\\Alice\\Desktop\\Col0Row0");
+    two_cols[0].x = 1920 - 16 - 80;
+    two_cols[0].y = 56;
+    support.setWide(&two_cols[1].id, "C:\\Users\\Alice\\Desktop\\Col0Row1");
+    two_cols[1].x = 1920 - 16 - 80;
+    two_cols[1].y = 156;
+    support.setWide(&two_cols[2].id, "C:\\Users\\Alice\\Desktop\\Col1Row0");
+    two_cols[2].x = 1920 - 16 - 160;
+    two_cols[2].y = 56;
+    support.setWide(&two_cols[3].id, "C:\\Users\\Alice\\Desktop\\Col1Row1");
+    two_cols[3].x = 1920 - 16 - 160;
+    two_cols[3].y = 156;
+    const two_row_work = c.RECT{ .left = 0, .top = 40, .right = 1920, .bottom = 260 };
+    var idemp_pos: [4]c.AsDesktopIconPos = undefined;
+    var idemp_moved: [4]c.BOOL = undefined;
+    const n_idemp = c.as_desktop_icons_plan_arrange_right(&two_cols, 4, mon, two_row_work, 1, 80, 100, 16, 16, &idemp_pos, &idemp_moved);
+    try testing.expectEqual(@as(c_int, 0), n_idemp);
+    try testing.expectEqual(two_cols[0].x, idemp_pos[0].x);
+    try testing.expectEqual(two_cols[2].x, idemp_pos[2].x);
+
+    // Resolution shrink in single-monitor mode (include_all=1): brings offscreen icons back onto right edge cleanly
+    const shrunk_mon = c.RECT{ .left = 0, .top = 0, .right = 1440, .bottom = 900 };
+    const shrunk_work = c.RECT{ .left = 0, .top = 36, .right = 1440, .bottom = 900 };
+    const n_shrunk = c.as_desktop_icons_plan_arrange_right(&two_cols, 4, shrunk_mon, shrunk_work, 1, 80, 100, 16, 16, &idemp_pos, &idemp_moved);
+    try testing.expectEqual(@as(c_int, 4), n_shrunk);
+    try testing.expectEqual(@as(c_int, 1440 - 16 - 80), idemp_pos[0].x);
+    try testing.expectEqual(@as(c_int, 36 + 16), idemp_pos[0].y);
+    try testing.expectEqual(@as(c_int, 36 + 16 + 100), idemp_pos[1].y);
+    try testing.expectEqual(@as(c_int, 36 + 16 + 200), idemp_pos[2].y);
+    try testing.expectEqual(@as(c_int, 36 + 16 + 300), idemp_pos[3].y);
 
     // Placing newly created icons on the right skips occupied slots, wraps columns, and preserves existing left icons
     const small_work = c.RECT{ .left = 0, .top = 40, .right = 1920, .bottom = 260 }; // 2 rows per column (cell_h=100, top_margin=16)

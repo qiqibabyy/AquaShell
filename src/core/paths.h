@@ -15,6 +15,7 @@ BOOL as_paths_config_file_ensure(wchar_t *buf, size_t cap, BOOL ensure_dir);
 BOOL as_paths_taskbar_state_file(wchar_t *buf, size_t cap, BOOL ensure_dir);
 BOOL as_paths_desktop_icon_shift_file(wchar_t *buf, size_t cap, BOOL ensure_dir);
 BOOL as_paths_desktop_icon_backup_file(wchar_t *buf, size_t cap, BOOL ensure_dir);
+BOOL as_paths_desktop_icon_display_file(wchar_t *buf, size_t cap, BOOL ensure_dir);
 BOOL as_paths_native_taskbar_journal(wchar_t *buf, size_t cap, BOOL ensure_dir);
 BOOL as_paths_wpf_taskbar_journal(wchar_t *buf, size_t cap);
 BOOL as_paths_log_dir(wchar_t *buf, size_t cap, BOOL ensure_dir);

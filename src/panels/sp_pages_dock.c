@@ -103,7 +103,7 @@ static void handle_desktop_icon_action(SpState *st, BOOL restore)
         else if (dpos == AS_DOCK_POS_RIGHT && work.right > mon.bounds.right - res) work.right = mon.bounds.right - res;
         else if (dpos == AS_DOCK_POS_BOTTOM && work.bottom > mon.bounds.bottom - res) work.bottom = mon.bounds.bottom - res;
     }
-    rc = as_desktop_icons_arrange_right(work, dpi, &count);
+    rc = as_desktop_icons_arrange_right(mon.bounds, work, dpi, &count);
     if (rc == AS_DESKTOP_ICONS_OK) {
         if (!st->cfg.dock.auto_arrange_new_icons_right) {
             st->cfg.dock.auto_arrange_new_icons_right = TRUE;

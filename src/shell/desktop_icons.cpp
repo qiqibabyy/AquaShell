@@ -86,8 +86,9 @@ static BOOL open_desktop_view(DesktopView &out)
     HWND view_hwnd = nullptr;
     if (SUCCEEDED(shell_view->GetWindow(&view_hwnd)) && view_hwnd) {
         out.view_hwnd = view_hwnd;
+        HWND list = FindWindowExW(view_hwnd, nullptr, L"SysListView32", nullptr);
         POINT pt = {0, 0};
-        if (ClientToScreen(view_hwnd, &pt)) out.origin = pt;
+        if (ClientToScreen(list ? list : view_hwnd, &pt)) out.origin = pt;
     }
 
     hr = shell_view->QueryInterface(IID_IFolderView2, reinterpret_cast<void **>(&out.view));
@@ -426,15 +427,37 @@ extern "C" AsDesktopIconsStatus as_desktop_icons_restore_left_avoidance(int *out
     return restore_from_file(path, FALSE, out_restored);
 }
 
-extern "C" AsDesktopIconsStatus as_desktop_icons_arrange_right(RECT work_bounds, UINT dpi, int *out_moved)
+static BOOL all_moves_within_snap_tolerance(const AsDesktopIconPos *before, const AsDesktopIconPos *after,
+    const BOOL *moved, int count, int cell_w, int cell_h)
+{
+    int tol_x = cell_w / 3;
+    int tol_y = cell_h / 3;
+    if (tol_x < 16) tol_x = 16;
+    if (tol_y < 16) tol_y = 16;
+    for (int i = 0; i < count; ++i) {
+        if (!moved[i]) continue;
+        int dx = before[i].x - after[i].x;
+        int dy = before[i].y - after[i].y;
+        if (dx < 0) dx = -dx;
+        if (dy < 0) dy = -dy;
+        if (dx > tol_x || dy > tol_y) return FALSE;
+    }
+    return TRUE;
+}
+
+static AsDesktopIconsStatus arrange_right_internal(RECT mon_bounds, RECT work_bounds, UINT dpi,
+    BOOL save_backup, int *out_moved)
 {
     if (out_moved) *out_moved = 0;
-    /* Restore any temporary left-avoidance shift first so the macOS backup captures original coords */
-    as_desktop_icons_restore_left_avoidance(nullptr);
+    if (save_backup) {
+        /* Restore any temporary left-avoidance shift first so the macOS backup captures original coords */
+        as_desktop_icons_restore_left_avoidance(nullptr);
+    }
 
     DesktopView dv;
     if (!open_desktop_view(dv)) return AS_DESKTOP_ICONS_UNAVAILABLE;
     if (is_auto_arrange_enabled(dv.view)) return AS_DESKTOP_ICONS_AUTO_ARRANGE;
+    if (!save_backup && is_desktop_inline_editing(dv.view_hwnd)) return AS_DESKTOP_ICONS_DEFERRED;
 
     DesktopSnapshot *snap = snapshot_alloc();
     if (!snap || !capture_snapshot(dv, *snap) || snap->count == 0) {
@@ -444,50 +467,87 @@ extern "C" AsDesktopIconsStatus as_desktop_icons_arrange_right(RECT work_bounds,
 
     int cell_w = 0, cell_h = 0;
     get_grid_spacing(dv.view, dpi, &cell_w, &cell_h);
-    int top_margin = as_dpi_scale(16, dpi ? dpi : USER_DEFAULT_SCREEN_DPI);
-    int right_margin = as_dpi_scale(16, dpi ? dpi : USER_DEFAULT_SCREEN_DPI);
+    UINT eff_dpi = dpi ? dpi : USER_DEFAULT_SCREEN_DPI;
+    int top_margin = as_dpi_scale(16, eff_dpi);
+    int right_margin = as_dpi_scale(16, eff_dpi);
 
+    BOOL single_mon = (GetSystemMetrics(SM_CMONITORS) <= 1);
+    AsDesktopIconPos *plan_in = (AsDesktopIconPos *)calloc((size_t)snap->count, sizeof(*plan_in));
     AsDesktopIconPos *next_pos = (AsDesktopIconPos *)calloc((size_t)snap->count, sizeof(*next_pos));
     BOOL *moved = (BOOL *)calloc((size_t)snap->count, sizeof(*moved));
-    if (!next_pos || !moved) {
+    if (!plan_in || !next_pos || !moved) {
+        free(plan_in);
         free(next_pos);
         free(moved);
         snapshot_free(snap);
         return AS_DESKTOP_ICONS_UNAVAILABLE;
     }
 
-    int moved_n = as_desktop_icons_plan_arrange_right(snap->pos, snap->count,
-        work_bounds, cell_w, cell_h, top_margin, right_margin, next_pos, moved);
-    if (moved_n <= 0) {
+    memcpy(plan_in, snap->pos, (size_t)snap->count * sizeof(*plan_in));
+    if (!single_mon) {
+        /* Rescue icons stranded off every active monitor (e.g. after resolution shrink) back to primary */
+        for (int i = 0; i < snap->count; ++i) {
+            POINT pt = { plan_in[i].x + cell_w / 2, plan_in[i].y + cell_h / 2 };
+            if (!MonitorFromPoint(pt, MONITOR_DEFAULTTONULL)) {
+                plan_in[i].x = mon_bounds.right - right_margin - cell_w;
+                plan_in[i].y = work_bounds.top + top_margin;
+            }
+        }
+    }
+
+    int moved_n = as_desktop_icons_plan_arrange_right(plan_in, snap->count,
+        mon_bounds, work_bounds, single_mon, cell_w, cell_h, top_margin, right_margin, next_pos, moved);
+    if (moved_n <= 0 || (!save_backup && all_moves_within_snap_tolerance(snap->pos, next_pos, moved, snap->count, cell_w, cell_h))) {
+        known_rebuild(*snap);
+        free(plan_in);
         free(next_pos);
         free(moved);
         snapshot_free(snap);
         return AS_DESKTOP_ICONS_NO_CHANGE;
     }
 
-    wchar_t path[AS_PATH_CAP];
-    AsDesktopIconShift *records = (AsDesktopIconShift *)calloc(AS_MAX_DESKTOP_ICONS, sizeof(*records));
+    wchar_t path[AS_PATH_CAP] = {0};
+    AsDesktopIconShift *records = nullptr;
     int rec_count = 0;
-    if (records && as_paths_desktop_icon_backup_file(path, ARRAYSIZE(path), TRUE)) {
-        rec_count = load_shift_file(path, records, AS_MAX_DESKTOP_ICONS);
-        rec_count = merge_shift_records(records, rec_count, AS_MAX_DESKTOP_ICONS,
-            snap->pos, next_pos, moved, snap->count);
+    if (save_backup) {
+        records = (AsDesktopIconShift *)calloc(AS_MAX_DESKTOP_ICONS, sizeof(*records));
+        if (records && as_paths_desktop_icon_backup_file(path, ARRAYSIZE(path), TRUE)) {
+            rec_count = load_shift_file(path, records, AS_MAX_DESKTOP_ICONS);
+            rec_count = merge_shift_records(records, rec_count, AS_MAX_DESKTOP_ICONS,
+                snap->pos, next_pos, moved, snap->count);
+        }
     }
 
     BOOL ok = apply_positions(dv, *snap, next_pos, moved);
-    if (ok && records && rec_count > 0 && path[0]) {
+    if (ok && save_backup && records && rec_count > 0 && path[0]) {
         save_shift_file(path, records, rec_count);
     }
     if (ok) {
+        known_rebuild(*snap);
         if (out_moved) *out_moved = moved_n;
-        as_log_info("Desktop icons: arranged %d icon(s) on right side (macOS style)", moved_n);
+        as_log_info("Desktop icons: %s %d icon(s) on right side (macOS style, monitors=%d, origin=%ld,%ld)",
+            save_backup ? "arranged" : "re-synced", moved_n, GetSystemMetrics(SM_CMONITORS),
+            (long)dv.origin.x, (long)dv.origin.y);
     }
 
     free(records);
+    free(plan_in);
     free(next_pos);
     free(moved);
     snapshot_free(snap);
     return ok ? AS_DESKTOP_ICONS_OK : AS_DESKTOP_ICONS_UNAVAILABLE;
+}
+
+extern "C" AsDesktopIconsStatus as_desktop_icons_arrange_right(RECT mon_bounds, RECT work_bounds,
+    UINT dpi, int *out_moved)
+{
+    return arrange_right_internal(mon_bounds, work_bounds, dpi, TRUE, out_moved);
+}
+
+extern "C" AsDesktopIconsStatus as_desktop_icons_sync_right_layout(RECT mon_bounds, RECT work_bounds,
+    UINT dpi, int *out_moved)
+{
+    return arrange_right_internal(mon_bounds, work_bounds, dpi, FALSE, out_moved);
 }
 
 extern "C" AsDesktopIconsStatus as_desktop_icons_restore_macos_backup(int *out_restored)
@@ -496,7 +556,11 @@ extern "C" AsDesktopIconsStatus as_desktop_icons_restore_macos_backup(int *out_r
     if (!as_paths_desktop_icon_backup_file(path, ARRAYSIZE(path), FALSE)) {
         return AS_DESKTOP_ICONS_NO_BACKUP;
     }
-    return restore_from_file(path, TRUE, out_restored);
+    AsDesktopIconsStatus rc = restore_from_file(path, TRUE, out_restored);
+    if (rc == AS_DESKTOP_ICONS_OK || rc == AS_DESKTOP_ICONS_NO_CHANGE) {
+        as_desktop_icons_clear_display_sig();
+    }
+    return rc;
 }
 
 extern "C" BOOL as_desktop_icons_has_macos_backup(void)
@@ -504,6 +568,47 @@ extern "C" BOOL as_desktop_icons_has_macos_backup(void)
     wchar_t path[AS_PATH_CAP];
     if (!as_paths_desktop_icon_backup_file(path, ARRAYSIZE(path), FALSE)) return FALSE;
     return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+
+extern "C" BOOL as_desktop_icons_display_sig_matches(const char *sig_utf8)
+{
+    if (!sig_utf8 || !sig_utf8[0]) return FALSE;
+    wchar_t path[AS_PATH_CAP];
+    if (!as_paths_desktop_icon_display_file(path, ARRAYSIZE(path), FALSE)) return FALSE;
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    char buf[256] = {0};
+    DWORD rd = 0;
+    BOOL ok = ReadFile(h, buf, sizeof(buf) - 1, &rd, nullptr) && rd > 0;
+    CloseHandle(h);
+    if (!ok) return FALSE;
+    while (rd > 0 && (buf[rd - 1] == '\r' || buf[rd - 1] == '\n' || buf[rd - 1] == ' ')) {
+        buf[--rd] = 0;
+    }
+    return strcmp(buf, sig_utf8) == 0;
+}
+
+extern "C" BOOL as_desktop_icons_save_display_sig(const char *sig_utf8)
+{
+    if (!sig_utf8 || !sig_utf8[0]) return FALSE;
+    wchar_t path[AS_PATH_CAP];
+    if (!as_paths_desktop_icon_display_file(path, ARRAYSIZE(path), TRUE)) return FALSE;
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    DWORD len = (DWORD)strlen(sig_utf8);
+    DWORD wr = 0;
+    BOOL ok = WriteFile(h, sig_utf8, len, &wr, nullptr) && wr == len;
+    CloseHandle(h);
+    return ok;
+}
+
+extern "C" void as_desktop_icons_clear_display_sig(void)
+{
+    wchar_t path[AS_PATH_CAP];
+    if (as_paths_desktop_icon_display_file(path, ARRAYSIZE(path), FALSE)) {
+        DeleteFileW(path);
+    }
 }
 
 extern "C" BOOL as_desktop_icons_watch_resync_known(void)
