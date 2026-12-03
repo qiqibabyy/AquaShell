@@ -208,6 +208,9 @@ static UINT g_attention_seen_gen;
 static void configure_attention(void);
 static BOOL g_window_debounce_armed;
 static BOOL g_dock_refresh_deferred;
+static BOOL g_foreground_refresh_deferred;
+static BOOL g_menubar_overlap_deferred;
+static BOOL g_attention_deferred;
 static HANDLE g_config_watch_handle = INVALID_HANDLE_VALUE;
 static UINT g_bar_notification;
 static UINT g_taskbar_created;
@@ -1138,6 +1141,22 @@ static LRESULT handle_launchpad_dock_request(HWND sender, const COPYDATASTRUCT *
 
     AsLaunchpadDockRequest req;
     memcpy(&req, copy->lpData, sizeof(req));
+    if (req.action == AS_LP_DOCK_LAUNCH) {
+        AsLaunchpadItem *it = &req.item;
+        it->target[ARRAYSIZE(it->target) - 1] = 0;
+        it->args[ARRAYSIZE(it->args) - 1] = 0;
+        it->working_dir[ARRAYSIZE(it->working_dir) - 1] = 0;
+        it->desktop_shortcut[ARRAYSIZE(it->desktop_shortcut) - 1] = 0;
+        BOOL ok;
+        if (it->desktop_shortcut[0]) {
+            ok = as_launcher_open_file_async(g_menu, k_msg_launch_result, it->desktop_shortcut);
+        } else {
+            ok = it->target[0] && as_launcher_open_async(g_menu, k_msg_launch_result, NULL,
+                it->target, it->args, it->working_dir);
+        }
+        if (!ok) as_log_warn("Launchpad launch could not be started by the shell host");
+        return ok ? 1 : 0;
+    }
     POINT pt = req.screen;
     if (g_dock && !g_dock_fullscreen) ScreenToClient(g_dock, &pt);
     if (req.action == AS_LP_DOCK_PREVIEW) {
@@ -2980,6 +2999,23 @@ static void post_attention_changed(void)
     g_attention_posted = PostMessageW(g_menu, k_msg_attention_changed, 0, 0);
 }
 
+static void flush_deferred_after_transition(void)
+{
+    if (as_dock_transition_active() || !g_menu) return;
+    if (g_foreground_refresh_deferred) {
+        g_foreground_refresh_deferred = FALSE;
+        PostMessageW(g_menu, k_msg_foreground_changed, 0, 0);
+    }
+    if (g_menubar_overlap_deferred) {
+        g_menubar_overlap_deferred = FALSE;
+        queue_menubar_priority();
+    }
+    if (g_attention_deferred) {
+        g_attention_deferred = FALSE;
+        post_attention_changed();
+    }
+}
+
 static void ensure_attention_timer(void)
 {
     if (!g_menu) return;
@@ -3494,15 +3530,21 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             return 0;
         }
         if (window == g_menu && wparam == k_timer_input_poll) {
-            poll_input_label();
+            if (!as_dock_transition_active()) poll_input_label();
             return 0;
         }
         if (window == g_menu && wparam == k_timer_taskbar_suppress) {
-            as_taskbar_suppress_tick();
-            as_tray_host_keep_first();
+            if (!as_dock_transition_active()) {
+                as_taskbar_suppress_tick();
+                as_tray_host_keep_first();
+            }
             return 0;
         }
         if (window == g_menu && wparam == k_timer_ui_tick) {
+            if (as_dock_transition_active()) {
+                as_watchdog_heartbeat();
+                return 0;
+            }
             sync_menubar_priority();
             as_tray_host_tick();
             if (g_scan_ticks % 3 == 0) verify_work_area();
@@ -3567,9 +3609,20 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
         }
         return 0;
     case k_msg_attention_changed:
-        if (window == g_menu) on_attention_changed(FALSE);
+        if (window == g_menu) {
+            if (as_dock_transition_active()) {
+                g_attention_posted = FALSE;
+                g_attention_deferred = TRUE;
+            } else {
+                on_attention_changed(FALSE);
+            }
+        }
         return 0;
     case k_msg_foreground_changed:
+        if (as_dock_transition_active()) {
+            g_foreground_refresh_deferred = TRUE;
+            return 0;
+        }
         sync_menubar_priority();
         refresh_foreground_app();
         attention_check_foreground();
@@ -3577,20 +3630,32 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
         evaluate_fullscreen_immediate();
         return 0;
     case k_msg_windows_dirty:
-        queue_menubar_priority();
-        if (as_dock_transition_active()) g_dock_refresh_deferred = TRUE;
-        else arm_dock_window_refresh(k_window_debounce_ms);
+        if (as_dock_transition_active()) {
+            g_dock_refresh_deferred = TRUE;
+            g_menubar_overlap_deferred = TRUE;
+        } else {
+            queue_menubar_priority();
+            arm_dock_window_refresh(k_window_debounce_ms);
+        }
         if (is_any_bar_fullscreen()) {
             queue_fullscreen_check();
         }
         return 0;
     case k_msg_fullscreen_check:
         g_fullscreen_check_queued = FALSE;
+        if (as_dock_transition_active()) {
+            g_foreground_refresh_deferred = TRUE;
+            return 0;
+        }
         evaluate_fullscreen_immediate();
         sync_menubar_priority();
         return 0;
     case k_msg_menubar_overlap:
         g_menubar_overlap_queued = FALSE;
+        if (as_dock_transition_active()) {
+            g_menubar_overlap_deferred = TRUE;
+            return 0;
+        }
         sync_menubar_priority();
         return 0;
     case k_msg_launch_result: {
@@ -3981,6 +4046,9 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
     g_popup_open = FALSE;
     g_bounce_count = 0;
     g_dock_refresh_deferred = FALSE;
+    g_foreground_refresh_deferred = FALSE;
+    g_menubar_overlap_deferred = FALSE;
+    g_attention_deferred = FALSE;
     memset(&g_click_state, 0, sizeof(g_click_state));
 
     if (!as_render_init()) {
@@ -4309,13 +4377,17 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
                 double now_sec = as_render_qpc_seconds();
                 double dt_sec = now_sec - last_frame_sec;
                 last_frame_sec = now_sec;
-                if (do_dock) as_dock_view_step(dt_sec);
-                if (do_menu) as_menubar_step(dt_sec);
                 if (do_transition) {
                     as_dock_transition_step(now_sec);
-                    if (!as_dock_transition_active()) arm_autohide_if_needed();
+                    if (!as_dock_transition_active()) {
+                        flush_deferred_after_transition();
+                        arm_autohide_if_needed();
+                    }
                 }
+                if (do_dock) as_dock_view_step(dt_sec);
+                if (do_menu) as_menubar_step(dt_sec);
             }
+            flush_deferred_after_transition();
             schedule_deferred_dock_refresh();
         }
     }

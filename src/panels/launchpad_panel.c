@@ -1349,7 +1349,15 @@ static void lp_execute_pending_launch(const AsLaunchpadItem *it)
     sei.lpParameters = !owned && it->args[0] ? it->args : NULL;
     sei.lpDirectory = !owned && it->working_dir[0] ? it->working_dir : NULL;
     sei.nShow = SW_SHOWNORMAL;
-    ShellExecuteExW(&sei);
+    HRESULT com_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    BOOL ok = ShellExecuteExW(&sei);
+    DWORD err = ok ? 0 : GetLastError();
+    char file8[300];
+    WideCharToMultiByte(CP_UTF8, 0, sei.lpFile, -1, file8, (int)sizeof(file8), NULL, NULL);
+    file8[sizeof(file8) - 1] = 0;
+    if (ok) as_log_info("Launchpad launch ok: %s (hinst=%p)", file8, (void *)sei.hInstApp);
+    else as_log_warn("Launchpad launch failed: %s (err=%lu hinst=%p)", file8, err, (void *)sei.hInstApp);
+    if (SUCCEEDED(com_hr)) CoUninitialize();
 }
 
 static void lp_close_now(LpState *st, BOOL restore_focus)
@@ -1369,6 +1377,17 @@ static void lp_launch_app(LpState *st, int app_index)
     if (!st || app_index < 0 || app_index >= st->app_count) return;
     st->pending_launch = st->items[app_index];
     st->has_pending_launch = TRUE;
+    as_log_info("Launchpad: launch requested for item %d", app_index);
+    /* This process exits as soon as the panel closes, so let the long-lived
+       shell host start the app; launch here only if the host cannot. */
+    HWND core = FindWindowW(L"AquaShell.MenuBar", NULL);
+    DWORD core_pid = 0;
+    if (core) GetWindowThreadProcessId(core, &core_pid);
+    if (core_pid) AllowSetForegroundWindow(core_pid);
+    POINT none = { 0, 0 };
+    if (lp_send_dock_request(st, AS_LP_DOCK_LAUNCH, app_index, none) != 0) {
+        st->has_pending_launch = FALSE;
+    }
     lp_record_recent_app(st->items[app_index].target);
     lp_close_now(st, FALSE);
 }

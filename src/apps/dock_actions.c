@@ -23,7 +23,9 @@ BOOL as_window_activate(HWND hwnd)
     }
 
     if (IsIconic(hwnd)) {
-        ShowWindowAsync(hwnd, SW_RESTORE);
+        /* Same route as as_window_minimize: some apps (Flutter window_manager, e.g. FlClash)
+           ignore ShowWindow(SW_RESTORE) but restore on the system-menu command. */
+        PostMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
     }
     if (SetForegroundWindow(hwnd)) return TRUE;
 

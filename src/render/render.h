@@ -78,6 +78,8 @@ AsRenderStats as_render_get_stats(void);
 
 double as_render_qpc_seconds(void);
 void as_render_wait_frame(DWORD max_wait_ms);
+BOOL as_render_get_gpu_handles(void **out_d3d_device, void **out_d3d_context,
+    void **out_dxgi_device, void **out_dcomp_device);
 
 /* WIC + Shell image decoding & PNG caching */
 AsBitmap *as_bitmap_load_file(const wchar_t *path);

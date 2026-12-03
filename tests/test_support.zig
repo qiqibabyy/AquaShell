@@ -15,6 +15,7 @@ pub const c = @cImport({
     @cInclude("shell/monitors.h");
     @cInclude("shell/virtual_desktop.h");
     @cInclude("shell/tray_layout.h");
+    @cInclude("shell/tray_import.h");
     @cInclude("apps/attention.h");
     @cInclude("apps/shortcut_reader.h");
     @cInclude("apps/app_catalog.h");

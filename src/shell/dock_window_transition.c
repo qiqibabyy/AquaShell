@@ -3,19 +3,25 @@
 #include "../apps/dock_actions.h"
 #include "../core/log.h"
 #include "../render/render.h"
+#include "../render/transition_gpu.h"
 #include <dwmapi.h>
 #include <math.h>
 
 enum { k_preview_width = 560, k_preview_height = 360, k_recent_windows = 8 };
 static const wchar_t k_overlay_class[] = L"AquaShell.DockWindowTransition";
-static const double k_restore_handoff_sec = 0.045;
+static const double k_minimize_action_sec = 0.010;
+static const float k_restore_action_progress = 0.86f;
+static const double k_restore_handoff_sec = 0.095;
+static const double k_hard_timeout_margin_sec = 0.160;
 
 typedef struct {
     HWND target;
     DWORD target_pid;
     DWORD target_thread;
-    HTHUMBNAIL thumbnails[AS_DOCK_GENIE_BANDS];
-    RECT sources[AS_DOCK_GENIE_BANDS];
+    AsTransitionTexture *texture;
+    BOOL owns_texture;
+    BOOL captured_live;
+    BOOL dwm_transitions_suppressed;
     RECT window;
     RECT icon;
     RECT overlay_bounds;
@@ -23,6 +29,7 @@ typedef struct {
     double start_sec;
     double duration_sec;
     BOOL action_sent;
+    BOOL activated;
     BOOL outline_visible;
     AsDockTransitionKind kind;
     AsDockWindowAnimation style;
@@ -34,13 +41,14 @@ typedef struct {
     DWORD thread;
     RECT frame;
     RECT normal;
+    AsTransitionTexture *texture;
 } RecentWindow;
 
 static DockTransition g_transition;
 static HWND g_overlay;
+static AsTransitionGpu *g_gpu;
 static AsWindow *g_visual_window;
 static AsVisual *g_outline;
-static AsVisual *g_title_bar;
 static AsVisual *g_funnel[AS_DOCK_GENIE_BANDS];
 static RecentWindow g_recent[k_recent_windows];
 static unsigned g_recent_next;
@@ -54,8 +62,51 @@ static BOOL bounds_visible(const RECT *rc)
 static BOOL source_is_current(const DockTransition *transition)
 {
     DWORD pid = 0;
-    return transition->target && GetWindowThreadProcessId(transition->target, &pid) == transition->target_thread &&
+    return transition->target &&
+        GetWindowThreadProcessId(transition->target, &pid) == transition->target_thread &&
         pid == transition->target_pid;
+}
+
+static BOOL system_dark_preference(void)
+{
+    const AsConfig *cfg = as_config_store_get();
+    if (!cfg) return TRUE;
+    return cfg->general.theme != AS_THEME_LIGHT;
+}
+
+static BOOL capture_allowed(HWND target)
+{
+    DWORD affinity = WDA_NONE;
+    if (GetWindowDisplayAffinity(target, &affinity)) return affinity == WDA_NONE;
+    if (GetLastError() == ERROR_ACCESS_DENIED) return FALSE;
+    return TRUE;
+}
+
+static RecentWindow *find_recent(HWND target, DWORD pid, DWORD thread)
+{
+    for (size_t i = 0; i < ARRAYSIZE(g_recent); i++) {
+        if (g_recent[i].hwnd == target && g_recent[i].pid == pid && g_recent[i].thread == thread) {
+            return &g_recent[i];
+        }
+    }
+    return NULL;
+}
+
+static void clear_recent_slot(RecentWindow *slot)
+{
+    if (!slot) return;
+    if (slot->texture) {
+        as_transition_tex_destroy(slot->texture);
+        slot->texture = NULL;
+    }
+    *slot = (RecentWindow){0};
+}
+
+static void clear_all_recent(void)
+{
+    for (size_t i = 0; i < ARRAYSIZE(g_recent); i++) {
+        clear_recent_slot(&g_recent[i]);
+    }
 }
 
 static BOOL window_bounds(HWND target, DWORD pid, DWORD thread, RECT *rc)
@@ -68,26 +119,28 @@ static BOOL window_bounds(HWND target, DWORD pid, DWORD thread, RECT *rc)
 
     WINDOWPLACEMENT placement = { .length = sizeof(placement) };
     if (!GetWindowPlacement(target, &placement)) return FALSE;
-    for (size_t i = 0; i < ARRAYSIZE(g_recent); i++) {
-        const RecentWindow *recent = &g_recent[i];
-        if (recent->hwnd == target && recent->pid == pid && recent->thread == thread &&
-            EqualRect(&recent->normal, &placement.rcNormalPosition) && bounds_visible(&recent->frame)) {
-            *rc = recent->frame;
-            return TRUE;
-        }
+    RecentWindow *recent = find_recent(target, pid, thread);
+    if (recent && EqualRect(&recent->normal, &placement.rcNormalPosition) && bounds_visible(&recent->frame)) {
+        *rc = recent->frame;
+        return TRUE;
+    }
+
+    MONITORINFO mi = { .cbSize = sizeof(mi) };
+    HMONITOR monitor = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
+    if (!GetMonitorInfoW(monitor, &mi)) return FALSE;
+    if ((placement.flags & WPF_RESTORETOMAXIMIZED) != 0) {
+        *rc = mi.rcWork;
+        return bounds_visible(rc);
     }
 
     *rc = placement.rcNormalPosition;
     if (!(GetWindowLongPtrW(target, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) {
-        MONITORINFO mi = { .cbSize = sizeof(mi) };
-        HMONITOR monitor = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
-        if (!GetMonitorInfoW(monitor, &mi)) return FALSE;
         OffsetRect(rc, mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top);
     }
     return bounds_visible(rc);
 }
 
-static void remember_window_bounds(const DockTransition *transition)
+static void remember_window_snapshot(DockTransition *transition)
 {
     WINDOWPLACEMENT placement = { .length = sizeof(placement) };
     if (!GetWindowPlacement(transition->target, &placement)) return;
@@ -99,8 +152,44 @@ static void remember_window_bounds(const DockTransition *transition)
         }
     }
     if (!slot) slot = &g_recent[g_recent_next++ % k_recent_windows];
-    *slot = (RecentWindow){ transition->target, transition->target_pid, transition->target_thread,
-        transition->window, placement.rcNormalPosition };
+    clear_recent_slot(slot);
+    slot->hwnd = transition->target;
+    slot->pid = transition->target_pid;
+    slot->thread = transition->target_thread;
+    slot->frame = transition->window;
+    slot->normal = placement.rcNormalPosition;
+    if (transition->captured_live && transition->texture && transition->owns_texture) {
+        /* Transfer texture ownership to cache so subsequent restore starts in 0 ms. */
+        slot->texture = transition->texture;
+        transition->owns_texture = FALSE;
+    }
+}
+
+static AsTransitionTexture *take_cached_texture(HWND target, DWORD pid, DWORD thread)
+{
+    RecentWindow *slot = find_recent(target, pid, thread);
+    if (!slot || !slot->texture) return NULL;
+    AsTransitionTexture *tex = slot->texture;
+    slot->texture = NULL;
+    return tex;
+}
+
+static void set_target_dwm_transitions(DockTransition *transition, BOOL suppress)
+{
+    if (!transition->target || !source_is_current(transition)) return;
+    if (suppress) {
+        if (transition->dwm_transitions_suppressed) return;
+        BOOL disable = TRUE;
+        if (SUCCEEDED(DwmSetWindowAttribute(transition->target,
+                DWMWA_TRANSITIONS_FORCEDISABLED, &disable, sizeof(disable)))) {
+            transition->dwm_transitions_suppressed = TRUE;
+        }
+    } else if (transition->dwm_transitions_suppressed) {
+        BOOL disable = FALSE;
+        DwmSetWindowAttribute(transition->target,
+            DWMWA_TRANSITIONS_FORCEDISABLED, &disable, sizeof(disable));
+        transition->dwm_transitions_suppressed = FALSE;
+    }
 }
 
 static LRESULT CALLBACK overlay_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
@@ -122,77 +211,32 @@ static HWND create_overlay(void)
         k_overlay_class, L"", WS_POPUP | WS_DISABLED, 0, 0, 1, 1, NULL, NULL, module, NULL);
 }
 
-static BOOL thumbnail_allowed(HWND target)
-{
-    DWORD affinity = WDA_NONE;
-    if (GetWindowDisplayAffinity(target, &affinity)) return affinity == WDA_NONE;
-    if (GetLastError() == ERROR_ACCESS_DENIED) return FALSE;
-    return !(GetWindowLongPtrW(target, GWL_EXSTYLE) & WS_EX_LAYERED);
-}
-
-static void drop_thumbnails(DockTransition *transition)
-{
-    for (int i = 0; i < AS_DOCK_GENIE_BANDS; i++) {
-        if (!transition->thumbnails[i]) continue;
-        DwmUnregisterThumbnail(transition->thumbnails[i]);
-        transition->thumbnails[i] = NULL;
-    }
-}
-
-static void try_thumbnails(DockTransition *transition, int count)
-{
-    if (!thumbnail_allowed(transition->target)) return;
-    if (FAILED(DwmRegisterThumbnail(g_overlay, transition->target, &transition->thumbnails[0]))) return;
-    SIZE size = {0};
-    if (FAILED(DwmQueryThumbnailSourceSize(transition->thumbnails[0], &size)) || size.cx <= 0 || size.cy < count) {
-        drop_thumbnails(transition);
-        return;
-    }
-    for (int i = 1; i < count; i++) {
-        if (FAILED(DwmRegisterThumbnail(g_overlay, transition->target, &transition->thumbnails[i]))) {
-            drop_thumbnails(transition);
-            return;
-        }
-        if (transition->thumbnails[i] == transition->thumbnails[0]) {
-            transition->thumbnails[i] = NULL;
-            drop_thumbnails(transition);
-            return;
-        }
-    }
-    for (int i = 0; i < count; i++) {
-        transition->sources[i] = (RECT){ 0, size.cy * i / count, size.cx, size.cy * (i + 1) / count };
-    }
-}
-
-static BOOL paint_funnel(DockTransition *transition, const AsDockMotionFrame *frame)
-{
-    for (int i = 0; i < frame->count; i++) {
-        if (!g_funnel[i]) {
-            AsVisual *strip = as_visual_create(g_visual_window);
-            if (!strip || !as_visual_render_round_rect_in_canvas(strip, 24, 12, 0, 0, 24, 12, 0,
-                    as_rgba(49, 57, 72, 215), as_rgba(218, 229, 241, 150), 0.45f)) {
-                if (strip) as_visual_destroy(g_visual_window, strip);
-                return FALSE;
-            }
-            g_funnel[i] = strip;
-        }
-        RECT rc = frame->band[i];
-        as_visual_set_visible(g_funnel[i], !IsRectEmpty(&rc));
-        as_visual_set_opacity(g_funnel[i], (float)frame->opacity / 255.0f);
-        as_visual_set_transform(g_funnel[i],
-            (float)(rc.left - transition->overlay_bounds.left), (float)(rc.top - transition->overlay_bounds.top),
-            (float)(rc.right - rc.left) / 24.0f, (float)(rc.bottom - rc.top) / 12.0f);
-    }
-    return as_window_commit(g_visual_window);
-}
-
-static BOOL paint_outline(DockTransition *transition, const AsDockMotionFrame *frame)
+/* Fallback DirectComposition outline when GPU shader pipeline is unavailable. */
+static BOOL paint_fallback_outline(DockTransition *transition, const AsDockMotionFrame *frame)
 {
     if (!g_visual_window) g_visual_window = as_window_attach(g_overlay);
     if (!g_visual_window) return FALSE;
     if (frame->count > 1) {
+        for (int i = 0; i < frame->count; i++) {
+            if (!g_funnel[i]) {
+                AsVisual *strip = as_visual_create(g_visual_window);
+                if (!strip || !as_visual_render_round_rect_in_canvas(strip, 24, 12, 0, 0, 24, 12, 0,
+                        as_rgba(49, 57, 72, 215), as_rgba(218, 229, 241, 150), 0.45f)) {
+                    if (strip) as_visual_destroy(g_visual_window, strip);
+                    return FALSE;
+                }
+                g_funnel[i] = strip;
+            }
+            RECT rc = frame->band[i];
+            as_visual_set_visible(g_funnel[i], !IsRectEmpty(&rc));
+            as_visual_set_opacity(g_funnel[i], (float)frame->opacity / 255.0f);
+            as_visual_set_transform(g_funnel[i],
+                (float)(rc.left - transition->overlay_bounds.left),
+                (float)(rc.top - transition->overlay_bounds.top),
+                (float)(rc.right - rc.left) / 24.0f, (float)(rc.bottom - rc.top) / 12.0f);
+        }
         transition->outline_visible = TRUE;
-        return paint_funnel(transition, frame);
+        return as_window_commit(g_visual_window);
     }
     if (!g_outline) {
         AsVisual *outline = as_visual_create(g_visual_window);
@@ -204,87 +248,37 @@ static BOOL paint_outline(DockTransition *transition, const AsDockMotionFrame *f
             return FALSE;
         }
         g_outline = outline;
-        AsVisual *title_bar = as_visual_create(g_visual_window);
-        if (title_bar && as_visual_render_round_rect_in_canvas(title_bar, k_preview_width, k_preview_height,
-                20.0f, 19.0f, k_preview_width - 40.0f, 21.0f, 7.0f,
-                as_rgba(205, 220, 237, 64), as_rgba(0, 0, 0, 0), 0.0f)) {
-            g_title_bar = title_bar;
-        } else if (title_bar) {
-            as_visual_destroy(g_visual_window, title_bar);
-        }
     }
 
     RECT box = frame->band[0];
-    float x = (float)(box.left - transition->overlay_bounds.left);
-    float y = (float)(box.top - transition->overlay_bounds.top);
-    float scale_x = (float)(box.right - box.left) / k_preview_width;
-    float scale_y = (float)(box.bottom - box.top) / k_preview_height;
-    for (int i = 0; i < 2; i++) {
-        AsVisual *visual = i == 0 ? g_outline : g_title_bar;
-        if (!visual) continue;
-        as_visual_set_transform(visual, x, y, scale_x, scale_y);
-        as_visual_set_opacity(visual, (float)frame->opacity / 255.0f);
-        if (!transition->outline_visible) as_visual_set_visible(visual, TRUE);
-    }
+    as_visual_set_transform(g_outline,
+        (float)(box.left - transition->overlay_bounds.left),
+        (float)(box.top - transition->overlay_bounds.top),
+        (float)(box.right - box.left) / k_preview_width,
+        (float)(box.bottom - box.top) / k_preview_height);
+    as_visual_set_opacity(g_outline, (float)frame->opacity / 255.0f);
+    if (!transition->outline_visible) as_visual_set_visible(g_outline, TRUE);
     transition->outline_visible = TRUE;
     return as_window_commit(g_visual_window);
 }
 
-/* DWM can preserve the source aspect ratio. Center-crop each strip to fill
- * its destination so the funnel bands meet without visible empty space. */
-static RECT fit_band_source(RECT source, RECT destination)
-{
-    LONG sw = source.right - source.left, sh = source.bottom - source.top;
-    LONG dw = destination.right - destination.left, dh = destination.bottom - destination.top;
-    if ((LONGLONG)sw * dh > (LONGLONG)sh * dw) {
-        LONG width = (LONG)((LONGLONG)sh * dw / dh);
-        if (width < 1) width = 1;
-        source.left += (sw - width) / 2;
-        source.right = source.left + width;
-    } else {
-        LONG height = (LONG)((LONGLONG)sw * dh / dw);
-        if (height < 1) height = 1;
-        source.top += (sh - height) / 2;
-        source.bottom = source.top + height;
-    }
-    return source;
-}
-
-static BOOL update_thumbnails(const DockTransition *transition, const AsDockMotionFrame *frame)
-{
-    for (int i = 0; i < frame->count; i++) {
-        RECT rc = frame->band[i];
-        if (frame->opacity == transition->last_frame.opacity && EqualRect(&rc, &transition->last_frame.band[i])) {
-            continue;
-        }
-        OffsetRect(&rc, -transition->overlay_bounds.left, -transition->overlay_bounds.top);
-        DWM_THUMBNAIL_PROPERTIES props = {
-            .dwFlags = DWM_TNP_OPACITY | DWM_TNP_VISIBLE,
-            .rcDestination = rc,
-            .rcSource = transition->sources[i],
-            .opacity = frame->opacity,
-            .fVisible = frame->opacity != 0 && !IsRectEmpty(&rc)
-        };
-        if (props.fVisible) props.dwFlags |= DWM_TNP_RECTDESTINATION;
-        if (transition->style == AS_DOCK_WINDOW_ANIMATION_GENIE && props.fVisible) {
-            props.dwFlags |= DWM_TNP_RECTSOURCE;
-            props.rcSource = fit_band_source(props.rcSource, rc);
-        }
-        if (FAILED(DwmUpdateThumbnailProperties(transition->thumbnails[i], &props))) return FALSE;
-    }
-    return TRUE;
-}
-
 static BOOL present_frame(DockTransition *transition, float progress)
 {
-    AsDockMotionFrame frame = as_dock_motion_frame(transition->window, transition->icon, transition->style,
-        transition->kind == AS_DOCK_TRANSITION_MINIMIZE, transition->kind == AS_DOCK_TRANSITION_OPEN, progress);
-    if (transition->thumbnails[0]) {
-        if (!update_thumbnails(transition, &frame)) {
-            drop_thumbnails(transition);
+    BOOL minimizing = transition->kind == AS_DOCK_TRANSITION_MINIMIZE;
+    BOOL cold_open = transition->kind == AS_DOCK_TRANSITION_OPEN;
+    AsDockMotionFrame frame = as_dock_motion_frame(transition->window, transition->icon,
+        transition->style, minimizing, cold_open, progress);
+
+    if (g_gpu && transition->texture) {
+        AsTransitionMesh mesh = as_dock_motion_mesh(transition->window, transition->icon,
+            transition->overlay_bounds, transition->style, minimizing, cold_open, progress);
+        if (as_transition_gpu_render(g_gpu, transition->texture, &mesh)) {
+            transition->last_frame = frame;
+            return TRUE;
         }
     }
-    if (!transition->thumbnails[0] && !paint_outline(transition, &frame)) return FALSE;
+
+    if (!paint_fallback_outline(transition, &frame)) return FALSE;
     transition->last_frame = frame;
     return TRUE;
 }
@@ -294,27 +288,100 @@ static void send_window_action(DockTransition *transition)
     if (transition->action_sent || !source_is_current(transition)) return;
     transition->action_sent = TRUE;
     if (transition->kind == AS_DOCK_TRANSITION_MINIMIZE) {
-        if (!IsIconic(transition->target)) as_window_minimize(transition->target);
+        if (!IsIconic(transition->target)) {
+            set_target_dwm_transitions(transition, TRUE);
+            as_window_minimize(transition->target);
+        }
     } else if (transition->kind == AS_DOCK_TRANSITION_RESTORE) {
         HWND target = transition->target;
         if (!IsIconic(target)) return;
-        int command = (GetWindowLongPtrW(target, GWL_EXSTYLE) & WS_EX_NOACTIVATE) ? SW_SHOWNOACTIVATE : SW_RESTORE;
-        ShowWindowAsync(target, command);
+        set_target_dwm_transitions(transition, TRUE);
+        if (GetWindowLongPtrW(target, GWL_EXSTYLE) & WS_EX_NOACTIVATE) {
+            ShowWindowAsync(target, SW_SHOWNOACTIVATE);
+        } else {
+            /* Some apps (FlClash) ignore ShowWindow(SW_RESTORE); SC_RESTORE matches as_window_minimize */
+            PostMessageW(target, WM_SYSCOMMAND, SC_RESTORE, 0);
+        }
     }
+}
+
+static void activate_restored_window_if_needed(DockTransition *transition)
+{
+    if (transition->activated || transition->kind != AS_DOCK_TRANSITION_RESTORE) return;
+    if (!source_is_current(transition)) return;
+    transition->activated = TRUE;
+    if (GetWindowLongPtrW(transition->target, GWL_EXSTYLE) & WS_EX_NOACTIVATE) return;
+    as_window_activate(transition->target);
 }
 
 static void hide_overlay(DockTransition *transition)
 {
-    ShowWindow(g_overlay, SW_HIDE);
-    drop_thumbnails(transition);
-    if (transition->outline_visible) {
+    if (g_gpu) as_transition_gpu_clear(g_gpu);
+    if (g_overlay) ShowWindow(g_overlay, SW_HIDE);
+    if (transition->outline_visible && g_visual_window) {
         if (g_outline) as_visual_set_visible(g_outline, FALSE);
-        if (g_title_bar) as_visual_set_visible(g_title_bar, FALSE);
         for (int i = 0; i < AS_DOCK_GENIE_BANDS; i++) {
             if (g_funnel[i]) as_visual_set_visible(g_funnel[i], FALSE);
         }
         as_window_commit(g_visual_window);
     }
+}
+
+static void release_transition_texture(DockTransition *transition)
+{
+    if (transition->texture && transition->owns_texture) {
+        as_transition_tex_destroy(transition->texture);
+    }
+    transition->texture = NULL;
+    transition->owns_texture = FALSE;
+}
+
+static double transition_duration(AsDockWindowAnimation style, AsDockTransitionKind kind)
+{
+    if (style == AS_DOCK_WINDOW_ANIMATION_FADE) {
+        if (kind == AS_DOCK_TRANSITION_MINIMIZE) return 0.180;
+        if (kind == AS_DOCK_TRANSITION_RESTORE) return 0.195;
+        return 0.175;
+    }
+    if (style == AS_DOCK_WINDOW_ANIMATION_GENIE) {
+        if (kind == AS_DOCK_TRANSITION_MINIMIZE) return 0.310;
+        if (kind == AS_DOCK_TRANSITION_RESTORE) return 0.320;
+        return 0.240;
+    }
+    if (kind == AS_DOCK_TRANSITION_MINIMIZE) return 0.235;
+    if (kind == AS_DOCK_TRANSITION_RESTORE) return 0.255;
+    return 0.210;
+}
+
+static void prepare_texture(DockTransition *next)
+{
+    BOOL allowed = capture_allowed(next->target);
+    if (next->kind == AS_DOCK_TRANSITION_RESTORE) {
+        if (allowed) {
+            AsTransitionTexture *cached = take_cached_texture(next->target, next->target_pid, next->target_thread);
+            if (cached) {
+                next->texture = cached;
+                next->owns_texture = TRUE;
+                next->captured_live = TRUE;
+                return;
+            }
+        }
+    } else if (allowed && !IsIconic(next->target)) {
+        AsTransitionTexture *shot = as_transition_tex_capture(next->target, next->window,
+            next->kind == AS_DOCK_TRANSITION_MINIMIZE);
+        if (shot) {
+            next->texture = shot;
+            next->owns_texture = TRUE;
+            next->captured_live = TRUE;
+            return;
+        }
+    }
+
+    int w = next->window.right - next->window.left;
+    int h = next->window.bottom - next->window.top;
+    next->texture = as_transition_tex_placeholder(w, h, system_dark_preference());
+    next->owns_texture = (next->texture != NULL);
+    next->captured_live = FALSE;
 }
 
 BOOL as_dock_transition_begin(HWND target, RECT dock_icon, AsDockTransitionKind kind, AsDockWindowAnimation style)
@@ -338,31 +405,48 @@ BOOL as_dock_transition_begin(HWND target, RECT dock_icon, AsDockTransitionKind 
     }
 
     next.overlay_bounds = next.window;
-    next.duration_sec = 0.170;
+    next.duration_sec = transition_duration(style, kind);
     if (style == AS_DOCK_WINDOW_ANIMATION_FADE) {
-        next.duration_sec = 0.135;
+        /* Extra margin for the subtle vertical drift so the window never clips. */
+        InflateRect(&next.overlay_bounds, 4, 24);
     } else {
         UnionRect(&next.overlay_bounds, &next.window, &dock_icon);
-        if (style == AS_DOCK_WINDOW_ANIMATION_GENIE) next.duration_sec = 0.230;
+        InflateRect(&next.overlay_bounds, 4, 4);
     }
+
     if (!g_overlay) g_overlay = create_overlay();
     if (!g_overlay) return FALSE;
+    if (!g_gpu) g_gpu = as_transition_gpu_create(g_overlay);
+
     RECT bounds = next.overlay_bounds;
-    /* Size the host once. Per-frame changes are confined to its compositor content. */
+    int overlay_w = bounds.right - bounds.left;
+    int overlay_h = bounds.bottom - bounds.top;
+    if (overlay_w <= 0 || overlay_h <= 0) return FALSE;
+
+    /* Capture before showing the overlay so screen fallback sees the real window. */
+    if (g_gpu) prepare_texture(&next);
+
+    /* Size the host once. Per-frame changes stay strictly inside the GPU swap chain. */
     if (!SetWindowPos(g_overlay, HWND_TOPMOST, bounds.left, bounds.top,
-            bounds.right - bounds.left, bounds.bottom - bounds.top, SWP_NOACTIVATE | SWP_NOOWNERZORDER)) return FALSE;
-    if (!(kind == AS_DOCK_TRANSITION_OPEN && style == AS_DOCK_WINDOW_ANIMATION_FADE)) {
-        int count = style == AS_DOCK_WINDOW_ANIMATION_GENIE ? AS_DOCK_GENIE_BANDS : 1;
-        try_thumbnails(&next, count);
+            overlay_w, overlay_h, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW)) {
+        release_transition_texture(&next);
+        return FALSE;
     }
+    if (g_gpu && !as_transition_gpu_resize(g_gpu, overlay_w, overlay_h)) {
+        as_transition_gpu_destroy(g_gpu);
+        g_gpu = NULL;
+        release_transition_texture(&next);
+    }
+
     if (!present_frame(&next, 0.0f)) {
         hide_overlay(&next);
+        release_transition_texture(&next);
         return FALSE;
     }
 
     ShowWindow(g_overlay, SW_SHOWNOACTIVATE);
     next.start_sec = as_render_qpc_seconds();
-    if (kind == AS_DOCK_TRANSITION_MINIMIZE) remember_window_bounds(&next);
+    if (kind == AS_DOCK_TRANSITION_MINIMIZE) remember_window_snapshot(&next);
     g_transition = next;
     return TRUE;
 }
@@ -382,7 +466,13 @@ void as_dock_transition_step(double now_sec)
     }
 
     double elapsed = now_sec - transition->start_sec;
-    float progress = (float)fmin(1.0, fmax(0.0, elapsed / transition->duration_sec));
+    if (elapsed < 0.0) elapsed = 0.0;
+    if (elapsed >= transition->duration_sec + k_hard_timeout_margin_sec) {
+        as_dock_transition_finish();
+        return;
+    }
+
+    float progress = (float)fmin(1.0, elapsed / transition->duration_sec);
     if (progress >= 1.0f) {
         send_window_action(transition);
         if (transition->kind == AS_DOCK_TRANSITION_RESTORE && IsIconic(transition->target) &&
@@ -392,15 +482,16 @@ void as_dock_transition_step(double now_sec)
         as_dock_transition_finish();
         return;
     }
+
     if (!present_frame(transition, progress)) {
         as_dock_transition_finish();
         return;
     }
 
-    /* Hand off during the effect so Windows can apply the state change in parallel. */
+    /* Minimize hands off once frame 0 is on screen; restore hands off near full coverage. */
     if (!transition->action_sent &&
-        ((transition->kind == AS_DOCK_TRANSITION_MINIMIZE && elapsed >= 0.012) ||
-         (transition->kind == AS_DOCK_TRANSITION_RESTORE && progress >= 0.35f))) {
+        ((transition->kind == AS_DOCK_TRANSITION_MINIMIZE && elapsed >= k_minimize_action_sec) ||
+         (transition->kind == AS_DOCK_TRANSITION_RESTORE && progress >= k_restore_action_progress))) {
         send_window_action(transition);
     }
 }
@@ -410,17 +501,22 @@ void as_dock_transition_finish(void)
     if (!g_transition.target) return;
     DockTransition previous = g_transition;
     g_transition = (DockTransition){0};
-    hide_overlay(&previous);
     send_window_action(&previous);
+    activate_restored_window_if_needed(&previous);
+    set_target_dwm_transitions(&previous, FALSE);
+    hide_overlay(&previous);
+    release_transition_texture(&previous);
 }
 
 void as_dock_transition_shutdown(void)
 {
     as_dock_transition_finish();
+    clear_all_recent();
+    as_transition_gpu_destroy(g_gpu);
+    g_gpu = NULL;
     as_window_destroy(g_visual_window);
     g_visual_window = NULL;
     g_outline = NULL;
-    g_title_bar = NULL;
     for (int i = 0; i < AS_DOCK_GENIE_BANDS; i++) g_funnel[i] = NULL;
     if (g_overlay) DestroyWindow(g_overlay);
     g_overlay = NULL;
@@ -451,8 +547,8 @@ static BOOL measure_transition_frames(DockTransition *transition)
         total += elapsed;
         if (elapsed > longest) longest = elapsed;
     }
-    as_log_info("Dock transition frame submit (style=%d, thumbnails=%d): average %.3f ms, max %.3f ms",
-        (int)transition->style, transition->thumbnails[0] != NULL, total / (frames - 1), longest);
+    as_log_info("Dock transition frame submit (style=%d, gpu=%d, live=%d): average %.3f ms, max %.3f ms",
+        (int)transition->style, g_gpu != NULL, transition->captured_live, total / (frames - 1), longest);
     return TRUE;
 }
 
@@ -471,7 +567,15 @@ static BOOL selftest_motion_shapes(RECT window, RECT icon)
         if (funnel.band[i].top != funnel.band[i - 1].bottom) return FALSE;
     }
     const RECT *last = &funnel.band[funnel.count - 1];
-    return last->right - last->left < funnel.band[0].right - funnel.band[0].left;
+    if (!(last->right - last->left < funnel.band[0].right - funnel.band[0].left)) return FALSE;
+
+    RECT origin = { window.left, window.top, icon.right, icon.bottom };
+    AsTransitionMesh genie_mid = as_dock_motion_mesh(window, icon, origin,
+        AS_DOCK_WINDOW_ANIMATION_GENIE, TRUE, FALSE, 0.45f);
+    if (genie_mid.row_count != AS_DOCK_GENIE_MESH_ROWS + 1) return FALSE;
+    float top_w = genie_mid.rows[0].right - genie_mid.rows[0].left;
+    float bot_w = genie_mid.rows[genie_mid.row_count - 1].right - genie_mid.rows[genie_mid.row_count - 1].left;
+    return bot_w < top_w && genie_mid.opacity > 0.9f;
 }
 
 BOOL as_dock_transition_selftest(HINSTANCE instance)
@@ -520,7 +624,7 @@ BOOL as_dock_transition_selftest(HINSTANCE instance)
     stage = "minimizing";
     if (!as_dock_transition_begin(fixture, icon, AS_DOCK_TRANSITION_MINIMIZE, AS_DOCK_WINDOW_ANIMATION_SCALE)) goto done;
     if (overlay != g_overlay) goto done;
-    as_dock_transition_step(g_transition.start_sec + 0.008);
+    as_dock_transition_step(g_transition.start_sec + 0.005);
     if (g_transition.action_sent || IsIconic(fixture)) goto done;
     as_dock_transition_step(g_transition.start_sec + 0.05);
     drain_fixture_messages(fixture);
@@ -531,7 +635,10 @@ BOOL as_dock_transition_selftest(HINSTANCE instance)
     stage = "restoring";
     if (!as_dock_transition_begin(fixture, icon, AS_DOCK_TRANSITION_RESTORE, AS_DOCK_WINDOW_ANIMATION_SCALE)) goto done;
     if (!EqualRect(&g_transition.last_frame.band[0], &icon) || !IsIconic(fixture)) goto done;
-    as_dock_transition_step(g_transition.start_sec + g_transition.duration_sec * 0.4);
+    /* Before handoff threshold, real window stays hidden behind the expanding GPU texture. */
+    as_dock_transition_step(g_transition.start_sec + g_transition.duration_sec * 0.40);
+    if (g_transition.action_sent || !IsIconic(fixture)) goto done;
+    as_dock_transition_step(g_transition.start_sec + g_transition.duration_sec * 0.90);
     drain_fixture_messages(fixture);
     if (!g_transition.action_sent || IsIconic(fixture) ||
         GetForegroundWindow() == fixture || !as_dock_transition_active()) goto done;
@@ -559,7 +666,7 @@ BOOL as_dock_transition_selftest(HINSTANCE instance)
     stage = "protected window";
     if (SetWindowDisplayAffinity(fixture, WDA_EXCLUDEFROMCAPTURE)) {
         if (!as_dock_transition_begin(fixture, icon, AS_DOCK_TRANSITION_OPEN, AS_DOCK_WINDOW_ANIMATION_GENIE) ||
-            g_transition.thumbnails[0] || !g_transition.outline_visible || !g_funnel[AS_DOCK_GENIE_BANDS - 1]) goto done;
+            g_transition.captured_live || (!g_transition.texture && !g_transition.outline_visible)) goto done;
         as_dock_transition_finish();
         SetWindowDisplayAffinity(fixture, WDA_NONE);
     }
@@ -575,7 +682,7 @@ BOOL as_dock_transition_selftest(HINSTANCE instance)
 done:
     as_dock_transition_shutdown();
     if (fixture) DestroyWindow(fixture);
-    if (ok) as_log_info("SelfTest Dock window transition: styles, fixed host, minimize, async restore and handoff, destroyed source");
+    if (ok) as_log_info("SelfTest Dock window transition: GPU mesh, cached restore, handoff, protected & cleanup");
     else as_log_warn("SelfTest Dock window transition failed during %s", stage);
     return ok;
 }

@@ -17,7 +17,8 @@ typedef enum {
     AS_LP_DOCK_REMOVE,
     AS_LP_DOCK_PREVIEW,
     AS_LP_DOCK_DROP,
-    AS_LP_DOCK_CANCEL
+    AS_LP_DOCK_CANCEL,
+    AS_LP_DOCK_LAUNCH      /* shell host launches the item (it outlives the Launchpad process) */
 } AsLaunchpadDockAction;
 
 enum { AS_LP_DOCK_FAILED = 0, AS_LP_DOCK_AVAILABLE, AS_LP_DOCK_PINNED };

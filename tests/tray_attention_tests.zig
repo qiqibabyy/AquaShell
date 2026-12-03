@@ -659,3 +659,75 @@ test "config JSON round-trip preserves badge sources, title apps, aliases, and t
     try testing.expectEqual(@as(c_int, 0), reparsed.dock.badge_title_app_count);
     try testing.expectEqual(@as(c_int, 0), reparsed.dock.badge_alias_count);
 }
+
+test "tray import learns Explorer's record signature from a known icon and extracts records" {
+    const prefix: usize = c.AS_TRAY_IMPORT_PREFIX;
+    const rec_len: usize = c.AS_TRAY_IMPORT_RECORD;
+    var buf = [_]u8{0} ** 2048;
+    const sig = [3]u64{ 0x7FFFFD6D9770, 0x7FFFFD6D9738, 0x7FFFFD6D9650 };
+
+    const Rec = struct { hwnd: u64, uid: u32, ver: u32, cb: u32, view: u64, icon: u64, guid_byte: u8 };
+    const recs = [_]Rec{
+        .{ .hwnd = 0x1021E, .uid = 1, .ver = 0, .cb = 0x8000, .view = 0x5A873460, .icon = 0x60545, .guid_byte = 0 },
+        .{ .hwnd = 0x20478, .uid = 1051, .ver = 3, .cb = 0xB00, .view = 0x5A6C4460, .icon = 0x80447, .guid_byte = 0 },
+        .{ .hwnd = 0x1049A, .uid = 0, .ver = 4, .cb = 0xB86, .view = 0, .icon = 0x104A6, .guid_byte = 0xD3 },
+    };
+    // Records at 8-aligned offsets 64, 512 and 1024; a decoy hwnd match without a signature at 1536.
+    const offs = [_]usize{ 64, 512, 1024 };
+    for (recs, offs) |r, at| {
+        for (sig, 0..) |s, k| std.mem.writeInt(u64, buf[at + k * 8 ..][0..8], s, .little);
+        const o = at + prefix;
+        std.mem.writeInt(u64, buf[o..][0..8], r.hwnd, .little);
+        std.mem.writeInt(u32, buf[o + c.AS_TRAY_IMPORT_OFF_UID ..][0..4], r.uid, .little);
+        buf[o + c.AS_TRAY_IMPORT_OFF_GUID] = r.guid_byte;
+        std.mem.writeInt(u32, buf[o + c.AS_TRAY_IMPORT_OFF_VERSION ..][0..4], r.ver, .little);
+        std.mem.writeInt(u32, buf[o + c.AS_TRAY_IMPORT_OFF_CALLBACK ..][0..4], r.cb, .little);
+        std.mem.writeInt(u64, buf[o + c.AS_TRAY_IMPORT_OFF_VIEW ..][0..8], r.view, .little);
+        std.mem.writeInt(u64, buf[o + c.AS_TRAY_IMPORT_OFF_ICON ..][0..8], r.icon, .little);
+    }
+    std.mem.writeInt(u64, buf[1536 + prefix ..][0..8], 0x1021E, .little);
+    try testing.expect(1536 + prefix + rec_len <= buf.len);
+
+    // Wrong callback message: the record is not accepted as the anchor
+    var anchor = std.mem.zeroes(c.AsTrayImportAnchor);
+    anchor.hwnd = 0x1021E;
+    anchor.uid = 1;
+    anchor.version = 0;
+    anchor.callback = 0x8001;
+    var learned = std.mem.zeroes(c.AsTrayImportSig);
+    try testing.expectEqual(@as(c.BOOL, 0), c.as_tray_import_learn(&buf, buf.len, &anchor, 1, &learned));
+
+    anchor.callback = 0x8000;
+    try testing.expect(c.as_tray_import_learn(&buf, buf.len, &anchor, 1, &learned) != 0);
+    try testing.expectEqual(sig[0], learned.v[0]);
+    try testing.expectEqual(sig[2], learned.v[2]);
+
+    var out: [8]c.AsTrayImportRecord = undefined;
+    const n = c.as_tray_import_extract(&buf, buf.len, &learned, &out, 0, out.len);
+    try testing.expectEqual(@as(c_int, 3), n);
+    try testing.expectEqual(@as(u64, 0x20478), out[1].hwnd);
+    try testing.expectEqual(@as(c_uint, 1051), out[1].uid);
+    try testing.expectEqual(@as(c_uint, 3), out[1].version);
+    try testing.expectEqual(@as(c_uint, 0xB00), out[1].callback);
+    try testing.expectEqual(@as(u64, 0x80447), out[1].icon);
+    try testing.expect(out[1].shown != 0 and out[1].has_guid == 0);
+    try testing.expect(out[2].shown == 0 and out[2].has_guid != 0);
+
+    // Capacity is respected
+    try testing.expectEqual(@as(c_int, 2), c.as_tray_import_extract(&buf, buf.len, &learned, &out, 0, 2));
+}
+
+test "tray import resolves Explorer's known-folder exe paths" {
+    var out: [260]u16 = std.mem.zeroes([260]u16);
+    c.as_tray_import_resolve_path(L("{6D809377-6AF0-444B-8957-A3773F02200E}\\NVIDIA Corporation\\NvContainer\\nvcontainer.exe"), &out, out.len);
+    const got = std.mem.sliceTo(&out, 0);
+    try testing.expect(got.len > 0 and got[0] != '{');
+    try testing.expect(std.mem.endsWith(u16, got, L("\\NVIDIA Corporation\\NvContainer\\nvcontainer.exe")));
+
+    c.as_tray_import_resolve_path(L("D:\\Mem Reduct\\memreduct.exe"), &out, out.len);
+    try testing.expectEqualSlices(u16, L("D:\\Mem Reduct\\memreduct.exe"), std.mem.sliceTo(&out, 0));
+
+    // Unknown folder id is kept as text
+    c.as_tray_import_resolve_path(L("{00000000-0000-0000-0000-000000000000}\\x.exe"), &out, out.len);
+    try testing.expectEqualSlices(u16, L("{00000000-0000-0000-0000-000000000000}\\x.exe"), std.mem.sliceTo(&out, 0));
+}

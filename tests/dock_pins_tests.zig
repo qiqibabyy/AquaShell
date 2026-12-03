@@ -678,3 +678,35 @@ test "dock window motion GENIE pinches lower bands mid-flight and FADE keeps win
     try testing.expectEqual(win, fade_min_1.band[0]);
     try testing.expectEqual(@as(u8, 0), fade_min_1.opacity);
 }
+
+test "dock window GPU mesh GENIE forms smooth S-curve funnel and SCALE/FADE hit exact endpoints" {
+    const win = c.RECT{ .left = 100, .top = 80, .right = 900, .bottom = 680 };
+    const icon = c.RECT{ .left = 476, .top = 980, .right = 524, .bottom = 1028 };
+    const origin = c.RECT{ .left = 100, .top = 80, .right = 900, .bottom = 1028 };
+
+    const g0 = c.as_dock_motion_mesh(win, icon, origin, c.AS_DOCK_WINDOW_ANIMATION_GENIE, 1, 0, 0.0);
+    const gmid = c.as_dock_motion_mesh(win, icon, origin, c.AS_DOCK_WINDOW_ANIMATION_GENIE, 1, 0, 0.45);
+    const g1 = c.as_dock_motion_mesh(win, icon, origin, c.AS_DOCK_WINDOW_ANIMATION_GENIE, 1, 0, 1.0);
+    try testing.expectEqual(@as(c_int, c.AS_DOCK_GENIE_MESH_ROWS + 1), g0.row_count);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), g0.rows[0].left, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 800.0), g0.rows[0].right, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), g0.opacity, 0.001);
+    const top_w = gmid.rows[0].right - gmid.rows[0].left;
+    const mid_w = gmid.rows[c.AS_DOCK_GENIE_MESH_ROWS / 2].right - gmid.rows[c.AS_DOCK_GENIE_MESH_ROWS / 2].left;
+    const bot_w = gmid.rows[c.AS_DOCK_GENIE_MESH_ROWS].right - gmid.rows[c.AS_DOCK_GENIE_MESH_ROWS].left;
+    try testing.expect(bot_w < mid_w and mid_w < top_w);
+    try testing.expectApproxEqAbs(@as(f32, 376.0), g1.rows[0].left, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 424.0), g1.rows[0].right, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), g1.opacity, 0.001);
+
+    const s_end = c.as_dock_motion_mesh(win, icon, origin, c.AS_DOCK_WINDOW_ANIMATION_SCALE, 0, 0, 1.0);
+    try testing.expectEqual(@as(c_int, 2), s_end.row_count);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), s_end.rows[0].left, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 800.0), s_end.rows[0].right, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), s_end.opacity, 0.001);
+
+    const f_mid = c.as_dock_motion_mesh(win, icon, origin, c.AS_DOCK_WINDOW_ANIMATION_FADE, 1, 0, 0.5);
+    try testing.expectEqual(@as(c_int, 2), f_mid.row_count);
+    try testing.expect(f_mid.opacity > 0.0 and f_mid.opacity < 1.0);
+    try testing.expect((f_mid.rows[0].right - f_mid.rows[0].left) < 800.0);
+}

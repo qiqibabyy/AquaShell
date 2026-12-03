@@ -1,7 +1,9 @@
 #include "tray_host.h"
 #include "monitors.h"
 #include "taskband_relay.h"
+#include "tray_import.h"
 #include "../apps/attention.h"
+#include "../apps/shortcut_reader.h"
 #include "../apps/window_scan.h"
 #include "../core/log.h"
 #include "../ui/tray_drag.h"
@@ -95,6 +97,9 @@ static HWINEVENTHOOK g_show_hook;
 static DWORD g_reassert_count;
 static int g_startup_rounds;   /* extra TaskbarCreated rounds still to send */
 static int g_bypass_depth;     /* >0 while AquaShell's own SHAppBarMessage must reach Explorer */
+static volatile LONG g_import_busy;
+static DWORD g_import_gen = 1; /* bumped on stop so a late scan result is dropped */
+static const UINT k_msg_import_done = WM_APP + 0x51;
 
 static AsTrayIcon g_icons[AS_TRAY_MAX_ICONS];
 static int g_icon_count;
@@ -573,6 +578,36 @@ BOOL as_tray_host_update_selftest(void)
 }
 
 
+static AsTrayIcon *create_entry(HWND owner, UINT uid, BOOL use_guid, const GUID *guid,
+    const wchar_t *exe_hint)
+{
+    if (g_icon_count >= AS_TRAY_MAX_ICONS) return NULL;
+    AsTrayIcon *e = &g_icons[g_icon_count++];
+    memset(e, 0, sizeof(*e));
+    e->serial = g_next_serial++;
+    e->owner = owner;
+    e->uid = uid;
+    e->has_guid = use_guid;
+    if (use_guid && guid) e->guid = *guid;
+    GetWindowThreadProcessId(owner, &e->pid);
+    exe_path_for_pid(e->pid, e->exe_path, ARRAYSIZE(e->exe_path));
+    /* Elevated or protected owners cannot be queried; Explorer knew the path */
+    if (!e->exe_path[0] && exe_hint && exe_hint[0]) {
+        wcsncpy(e->exe_path, exe_hint, ARRAYSIZE(e->exe_path) - 1);
+        e->exe_path[ARRAYSIZE(e->exe_path) - 1] = 0;
+    }
+    as_apps_tray_owner_aumid(owner, e->pid, e->aumid, ARRAYSIZE(e->aumid));
+    const wchar_t *existing[AS_TRAY_MAX_ICONS];
+    int existing_n = g_icon_count - 1;
+    for (int k = 0; k < existing_n; k++) existing[k] = g_icons[k].key;
+    wchar_t base_key[160];
+    as_tray_make_base_key(e->exe_path, e->has_guid, &e->guid, e->uid,
+        base_key, ARRAYSIZE(base_key));
+    as_tray_disambiguate_key(base_key, existing, existing_n,
+        e->key, ARRAYSIZE(e->key));
+    return e;
+}
+
 static LRESULT handle_notify_copydata(const COPYDATASTRUCT *cds)
 {
     if (!cds->lpData || cds->cbData < 8 + offsetof(AsNotifyIconData32, szTip)) return FALSE;
@@ -599,27 +634,8 @@ static LRESULT handle_notify_copydata(const COPYDATASTRUCT *cds)
     switch (message) {
     case NIM_ADD: {
         if (idx < 0) {
-            if (g_icon_count >= AS_TRAY_MAX_ICONS) break;
-            AsTrayIcon *e = &g_icons[g_icon_count++];
-            memset(e, 0, sizeof(*e));
-            e->serial = g_next_serial++;
-            e->owner = owner;
-            e->uid = nid.uID;
-            e->has_guid = use_guid;
-            if (use_guid) e->guid = nid.guidItem;
-            GetWindowThreadProcessId(owner, &e->pid);
-            exe_path_for_pid(e->pid, e->exe_path, ARRAYSIZE(e->exe_path));
-            as_apps_tray_owner_aumid(owner, e->pid, e->aumid, ARRAYSIZE(e->aumid));
-            {
-                const wchar_t *existing[AS_TRAY_MAX_ICONS];
-                int existing_n = g_icon_count - 1;
-                for (int k = 0; k < existing_n; k++) existing[k] = g_icons[k].key;
-                wchar_t base_key[160];
-                as_tray_make_base_key(e->exe_path, e->has_guid, &e->guid, e->uid,
-                    base_key, ARRAYSIZE(base_key));
-                as_tray_disambiguate_key(base_key, existing, existing_n,
-                    e->key, ARRAYSIZE(e->key));
-            }
+            AsTrayIcon *e = create_entry(owner, nid.uID, use_guid, &nid.guidItem, NULL);
+            if (!e) break;
             apply_fields(e, &nid, nid_bytes);
             char tip8[192];
             char exe8[96];
@@ -969,8 +985,126 @@ void as_tray_host_log_icons(const char *reason)
     }
 }
 
+/* ---------------------------------------------------------------------- */
+/* Icons Explorer already holds (registered before AquaShell started)      */
+
+typedef struct {
+    HWND tray;
+    DWORD gen;
+    DWORD explorer_pid;
+    int anchor_count;
+    AsTrayImportAnchor anchors[AS_TRAY_MAX_ICONS];
+    int count;
+    AsTrayImportRecord records[AS_TRAY_IMPORT_MAX];
+    ULONGLONG ms;
+} AsTrayImportJob;
+
+static DWORD WINAPI import_thread(LPVOID param)
+{
+    AsTrayImportJob *job = (AsTrayImportJob *)param;
+    ULONGLONG t0 = GetTickCount64();
+    job->count = as_tray_import_scan(job->explorer_pid, job->anchors, job->anchor_count,
+        job->records, AS_TRAY_IMPORT_MAX);
+    job->ms = GetTickCount64() - t0;
+    if (!PostMessageW(job->tray, k_msg_import_done, (WPARAM)job->gen, (LPARAM)job)) {
+        free(job);
+        InterlockedExchange(&g_import_busy, 0);
+    }
+    return 0;
+}
+
+static void start_import(void)
+{
+    if (!g_tray || InterlockedCompareExchange(&g_import_busy, 1, 0) != 0) return;
+    HWND explorer = find_explorer_tray();
+    DWORD explorer_pid = 0;
+    if (explorer) GetWindowThreadProcessId(explorer, &explorer_pid);
+    AsTrayImportJob *job = explorer_pid ? (AsTrayImportJob *)calloc(1, sizeof(*job)) : NULL;
+    if (!job) { InterlockedExchange(&g_import_busy, 0); return; }
+    job->tray = g_tray;
+    job->gen = g_import_gen;
+    job->explorer_pid = explorer_pid;
+    for (int i = 0; i < g_icon_count && job->anchor_count < AS_TRAY_MAX_ICONS; i++) {
+        const AsTrayIcon *e = &g_icons[i];
+        if (!e->callback_msg || !IsWindow(e->owner) || e->pid == explorer_pid) continue;
+        AsTrayImportAnchor *a = &job->anchors[job->anchor_count++];
+        a->hwnd = (UINT64)(UINT_PTR)e->owner;
+        a->uid = e->uid;
+        a->has_guid = e->has_guid;
+        a->guid = e->guid;
+        a->version = e->version;
+        a->callback = e->callback_msg;
+    }
+    HANDLE th = job->anchor_count ? CreateThread(NULL, 0, import_thread, job, 0, NULL) : NULL;
+    if (!th) {
+        free(job);
+        InterlockedExchange(&g_import_busy, 0);
+        return;
+    }
+    SetThreadPriority(th, THREAD_PRIORITY_BELOW_NORMAL);
+    CloseHandle(th);
+}
+
+static void on_import_done(DWORD gen, AsTrayImportJob *job)
+{
+    InterlockedExchange(&g_import_busy, 0);
+    if (!job) return;
+    if (!g_tray || gen != g_import_gen) { free(job); return; }
+    if (job->count < 0) {
+        as_log_warn("tray: import from Explorer unavailable (%s, anchors=%d, %llu ms)",
+            job->count == -1 ? "cannot open Explorer" : "record layout not recognised",
+            job->anchor_count, (unsigned long long)job->ms);
+        free(job);
+        return;
+    }
+    int added = 0;
+    for (int i = 0; i < job->count; i++) {
+        const AsTrayImportRecord *r = &job->records[i];
+        HWND owner = (HWND)(UINT_PTR)r->hwnd;
+        if (!IsWindow(owner) || find_entry(owner, r->uid, r->has_guid, &r->guid) >= 0) continue;
+        AsTrayIcon *e = create_entry(owner, r->uid, r->has_guid, &r->guid, r->exe);
+        if (!e) break;
+        e->version = r->version;
+        HICON fallback = NULL;
+        HICON probe = r->icon && r->icon <= 0xFFFFFFFFull ? CopyIcon((HICON)(UINT_PTR)r->icon) : NULL;
+        if (probe) DestroyIcon(probe);
+        if (!probe && e->exe_path[0]) ExtractIconExW(e->exe_path, 0, NULL, &fallback, 1);
+        AsNotifyIconData32 nid;
+        memset(&nid, 0, sizeof(nid));
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = (DWORD)r->hwnd;
+        nid.uID = r->uid;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | (r->has_guid ? NIF_GUID : 0);
+        nid.uCallbackMessage = r->callback;
+        nid.hIcon = (DWORD)(probe ? r->icon : (UINT64)(UINT_PTR)fallback);
+        nid.guidItem = r->guid;
+        if (e->exe_path[0]) as_shortcut_friendly_exe_name(e->exe_path, nid.szTip, ARRAYSIZE(nid.szTip));
+        apply_fields(e, &nid, sizeof(nid));
+        if (fallback) DestroyIcon(fallback);
+        char exe8[96];
+        char key8[192];
+        to_utf8(as_tray_exe_basename(e->exe_path), exe8, sizeof(exe8));
+        to_utf8(e->key, key8, sizeof(key8));
+        as_log_info("tray: import #%lu key=%s exe=%s pid=%lu uid=%u ver=%u cb=0x%X icon=%d",
+            (unsigned long)e->serial, key8, exe8, (unsigned long)e->pid, e->uid, e->version,
+            e->callback_msg, e->icon ? 1 : 0);
+        added++;
+    }
+    as_log_info("tray: import from Explorer: found=%d added=%d anchors=%d in %llu ms",
+        job->count, added, job->anchor_count, (unsigned long long)job->ms);
+    free(job);
+    if (added) {
+        rebuild_order_tables();
+        post_changed();
+    }
+}
+
 static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (msg == k_msg_import_done) {
+        on_import_done((DWORD)wp, (AsTrayImportJob *)lp);
+        return 0;
+    }
     if (g_wm_taskbar_created && msg == g_wm_taskbar_created) {
         if (GetTickCount64() >= g_ignore_tbc_until) {
             /* Explorer restarted: its new tray may now be first in Z-order. */
@@ -1004,6 +1138,9 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             /* Some apps ignore a TaskbarCreated that arrives soon after a previous
                one (e.g. right after an AquaShell restart), so ask a few times. */
             purge_dead_owners();
+            /* Pick up icons Explorer holds that never came to us: apps that
+               registered before AquaShell started and ignore TaskbarCreated. */
+            start_import();
             if (g_startup_rounds > 0) {
                 g_startup_rounds--;
                 ensure_first_in_zorder();
@@ -1121,6 +1258,7 @@ void as_tray_host_stop(void)
     if (g_show_hook) { UnhookWinEvent(g_show_hook); g_show_hook = NULL; }
     HWND tray = g_tray;
     g_tray = NULL;
+    g_import_gen++;
     g_tray_notify = NULL;
     RemovePropW(tray, L"AquaShell.TrayHost");
     as_taskband_relay_stop(tray);

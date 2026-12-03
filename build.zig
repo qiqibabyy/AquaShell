@@ -98,6 +98,7 @@ pub fn build(b: *std.Build) void {
             "src/shell/dock_window_transition.c",
             "src/shell/tray_layout.c",
             "src/shell/tray_host.c",
+            "src/shell/tray_import.c",
             "src/shell/taskband_relay.c",
             "src/apps/attention.c",
             "src/apps/shortcut_reader.c",
@@ -163,6 +164,7 @@ pub fn build(b: *std.Build) void {
     app_mod.addCSourceFiles(.{
         .files = &.{
             "src/render/render_backend.cpp",
+            "src/render/transition_gpu.cpp",
             "src/render/host_backdrop.cpp",
             "src/render/tsf_input.cpp",
             "src/shell/virtual_desktop.cpp",
@@ -284,6 +286,7 @@ pub fn build(b: *std.Build) void {
             "src/shell/hotkeys.c",
             "src/shell/monitors.c",
             "src/shell/tray_layout.c",
+            "src/shell/tray_import.c",
             "src/apps/attention.c",
             "src/apps/shortcut_reader.c",
             "src/apps/app_catalog.c",

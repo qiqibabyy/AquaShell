@@ -1,5 +1,6 @@
 #include "../native/win32_common.h"
 #include "render.h"
+#include "transition_gpu.h"
 #include "../core/log.h"
 
 #include <d3d11.h>
@@ -254,6 +255,7 @@ extern "C" BOOL as_render_init(void)
 
 extern "C" void as_render_shutdown(void)
 {
+    as_transition_gpu_release_pipeline();
     safe_release(g_rc.noise_bmp);
     safe_release(g_rc.dcomp_device);
     safe_release(g_rc.d2d_context);
@@ -343,6 +345,20 @@ extern "C" void as_render_wait_frame(DWORD max_wait_ms)
     if (FAILED(DwmFlush())) {
         Sleep(8);
     }
+}
+
+extern "C" BOOL as_render_get_gpu_handles(void **out_d3d_device, void **out_d3d_context,
+    void **out_dxgi_device, void **out_dcomp_device)
+{
+    if (!g_rc.initialized || !g_rc.d3d_device || !g_rc.d3d_context ||
+        !g_rc.dxgi_device || !g_rc.dcomp_device) {
+        return FALSE;
+    }
+    if (out_d3d_device) *out_d3d_device = g_rc.d3d_device;
+    if (out_d3d_context) *out_d3d_context = g_rc.d3d_context;
+    if (out_dxgi_device) *out_dxgi_device = g_rc.dxgi_device;
+    if (out_dcomp_device) *out_dcomp_device = g_rc.dcomp_device;
+    return TRUE;
 }
 
 /* --- WIC Bitmap Decoding --- */
