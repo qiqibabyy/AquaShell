@@ -29,6 +29,15 @@ static inline float as_dock_motion_clamp01(float value)
     return value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
 }
 
+static inline BOOL as_dock_motion_is_horizontal(float wl, float wt, float wr, float wb,
+    float il, float it, float ir, float ib)
+{
+    float wcx = (wl + wr) * 0.5f, wcy = (wt + wb) * 0.5f;
+    float icx = (il + ir) * 0.5f, icy = (it + ib) * 0.5f;
+    BOOL icon_on_side = (ir <= wl + (wr - wl) * 0.25f) || (il >= wr - (wr - wl) * 0.25f);
+    return icon_on_side && (fabsf(icx - wcx) >= fabsf(icy - wcy) * 0.5f || (icy >= wt && icy <= wb));
+}
+
 static inline AsDockMotionFrame as_dock_motion_frame(RECT window, RECT icon,
     AsDockWindowAnimation style, BOOL minimizing, BOOL cold_open, float progress)
 {
@@ -93,6 +102,7 @@ static inline AsTransitionMesh as_dock_motion_mesh(RECT window, RECT icon, RECT 
     float ir = (float)(icon.right - overlay_origin.left);
     float ib = (float)(icon.bottom - overlay_origin.top);
 
+    BOOL horizontal = as_dock_motion_is_horizontal(wl, wt, wr, wb, il, it, ir, ib);
     mesh.border_alpha = 0.14f;
 
     if (style == AS_DOCK_WINDOW_ANIMATION_FADE) {
@@ -105,12 +115,18 @@ static inline AsTransitionMesh as_dock_motion_mesh(RECT window, RECT icon, RECT 
         float cy = (wt + wb) * 0.5f;
         float half_w = (wr - wl) * 0.5f * scale;
         float half_h = (wb - wt) * 0.5f * scale;
-        float dir = ((it + ib) >= (wt + wb)) ? 1.0f : -1.0f;
-        float drift_y = dir * 14.0f * away;
+        float drift_x = 0.0f, drift_y = 0.0f;
+        if (horizontal) {
+            float dir = ((il + ir) >= (wl + wr)) ? 1.0f : -1.0f;
+            drift_x = dir * 14.0f * away;
+        } else {
+            float dir = ((it + ib) >= (wt + wb)) ? 1.0f : -1.0f;
+            drift_y = dir * 14.0f * away;
+        }
 
         mesh.row_count = 2;
-        mesh.rows[0] = (AsTransitionRow){ cx - half_w, cx + half_w, cy - half_h + drift_y, 0.0f };
-        mesh.rows[1] = (AsTransitionRow){ cx - half_w, cx + half_w, cy + half_h + drift_y, 1.0f };
+        mesh.rows[0] = (AsTransitionRow){ cx - half_w + drift_x, cx + half_w + drift_x, cy - half_h + drift_y, 0.0f };
+        mesh.rows[1] = (AsTransitionRow){ cx - half_w + drift_x, cx + half_w + drift_x, cy + half_h + drift_y, 1.0f };
         mesh.corner_radius = 10.0f;
         if (cold_open) {
             /* Gentle bloom-out over the newly shown window. */
@@ -163,34 +179,63 @@ static inline AsTransitionMesh as_dock_motion_mesh(RECT window, RECT icon, RECT 
     float tail = as_dock_motion_clamp01((u - 0.78f) / 0.22f);
     float tail_blend = tail * tail * (3.0f - 2.0f * tail);
 
-    BOOL icon_below = ((it + ib) >= (wt + wb));
-    float cur_top = icon_below
-        ? as_dock_motion_lerpf(wt, it, slide_trail)
-        : as_dock_motion_lerpf(wt, it, slide_lead);
-    float cur_bot = icon_below
-        ? as_dock_motion_lerpf(wb, ib, slide_lead)
-        : as_dock_motion_lerpf(wb, ib, slide_trail);
-
-    float channel_span = icon_below
-        ? fmaxf(1.0f, ib - wt)
-        : fmaxf(1.0f, wb - it);
-
     mesh.row_count = AS_DOCK_GENIE_MESH_ROWS + 1;
     const float k_pi = 3.14159265358979f;
-    for (int i = 0; i < mesh.row_count; i++) {
-        float v = (float)i / (float)AS_DOCK_GENIE_MESH_ROWS;
-        float y = as_dock_motion_lerpf(cur_top, cur_bot, v);
-        float s = icon_below
-            ? as_dock_motion_clamp01((y - wt) / channel_span)
-            : as_dock_motion_clamp01((wb - y) / channel_span);
-        float s_curve = 0.5f * (1.0f - cosf(k_pi * s));
-        float w = as_dock_motion_lerpf(s_curve * pinch, 1.0f, tail_blend);
-        mesh.rows[i] = (AsTransitionRow){
-            as_dock_motion_lerpf(wl, il, w),
-            as_dock_motion_lerpf(wr, ir, w),
-            y,
-            v
-        };
+    if (horizontal) {
+        mesh.horizontal = TRUE;
+        BOOL icon_right = ((il + ir) >= (wl + wr));
+        float cur_left = icon_right
+            ? as_dock_motion_lerpf(wl, il, slide_trail)
+            : as_dock_motion_lerpf(wl, il, slide_lead);
+        float cur_right = icon_right
+            ? as_dock_motion_lerpf(wr, ir, slide_lead)
+            : as_dock_motion_lerpf(wr, ir, slide_trail);
+        float channel_span = icon_right
+            ? fmaxf(1.0f, ir - wl)
+            : fmaxf(1.0f, wr - il);
+        for (int i = 0; i < mesh.row_count; i++) {
+            float u_tex = (float)i / (float)AS_DOCK_GENIE_MESH_ROWS;
+            float x = as_dock_motion_lerpf(cur_left, cur_right, u_tex);
+            float s = icon_right
+                ? as_dock_motion_clamp01((x - wl) / channel_span)
+                : as_dock_motion_clamp01((wr - x) / channel_span);
+            float s_curve = 0.5f * (1.0f - cosf(k_pi * s));
+            float w = as_dock_motion_lerpf(s_curve * pinch, 1.0f, tail_blend);
+            mesh.rows[i] = (AsTransitionRow){
+                as_dock_motion_lerpf(wt, it, w),
+                as_dock_motion_lerpf(wb, ib, w),
+                x,
+                u_tex
+            };
+        }
+    } else {
+        BOOL icon_below = ((it + ib) >= (wt + wb));
+        float cur_top = icon_below
+            ? as_dock_motion_lerpf(wt, it, slide_trail)
+            : as_dock_motion_lerpf(wt, it, slide_lead);
+        float cur_bot = icon_below
+            ? as_dock_motion_lerpf(wb, ib, slide_lead)
+            : as_dock_motion_lerpf(wb, ib, slide_trail);
+
+        float channel_span = icon_below
+            ? fmaxf(1.0f, ib - wt)
+            : fmaxf(1.0f, wb - it);
+
+        for (int i = 0; i < mesh.row_count; i++) {
+            float v = (float)i / (float)AS_DOCK_GENIE_MESH_ROWS;
+            float y = as_dock_motion_lerpf(cur_top, cur_bot, v);
+            float s = icon_below
+                ? as_dock_motion_clamp01((y - wt) / channel_span)
+                : as_dock_motion_clamp01((wb - y) / channel_span);
+            float s_curve = 0.5f * (1.0f - cosf(k_pi * s));
+            float w = as_dock_motion_lerpf(s_curve * pinch, 1.0f, tail_blend);
+            mesh.rows[i] = (AsTransitionRow){
+                as_dock_motion_lerpf(wl, il, w),
+                as_dock_motion_lerpf(wr, ir, w),
+                y,
+                v
+            };
+        }
     }
 
     mesh.corner_radius = as_dock_motion_lerpf(10.0f, 14.0f, u);

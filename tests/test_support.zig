@@ -10,6 +10,7 @@ pub const c = @cImport({
     @cInclude("core/recovery.h");
     @cInclude("render/anim.h");
     @cInclude("shell/dock_window_motion.h");
+    @cInclude("shell/desktop_icons.h");
     @cInclude("shell/fullscreen.h");
     @cInclude("shell/hotkeys.h");
     @cInclude("shell/monitors.h");

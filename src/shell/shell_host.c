@@ -2,6 +2,7 @@
 #include "shell_messages.h"
 #include "shell_selftest.h"
 #include "appbar.h"
+#include "desktop_icons.h"
 #include "dock_window_transition.h"
 #include "fullscreen.h"
 #include "menubar_overlap.h"
@@ -91,6 +92,7 @@ enum {
     k_timer_performance_end = 26,
     k_timer_input_poll = 27,
     k_timer_notes_restore = 28,
+    k_timer_desktop_icon_sync = 29,
     k_input_poll_ms = 300,
     k_attention_tick_ms = 250,
     k_drop_open_with_delay_ms = 300,
@@ -118,7 +120,8 @@ enum {
     k_msg_surface_luma = AS_MSG_SHELL_SURFACE_LUMA,
     k_msg_quick_state = AS_MSG_SHELL_QUICK_STATE,
     k_msg_open_note = AS_MSG_SHELL_OPEN_NOTE,
-    k_msg_menubar_overlap = AS_MSG_SHELL_MENUBAR_OVERLAP
+    k_msg_menubar_overlap = AS_MSG_SHELL_MENUBAR_OVERLAP,
+    k_msg_desktop_icons = AS_MSG_SHELL_DESKTOP_ICONS
 };
 
 #ifndef WM_DWMCOLORIZATIONCOLORCHANGED
@@ -170,6 +173,9 @@ enum {
     k_cmd_notes = 236,
     k_cmd_quick_note = 237,
     k_cmd_pin_notes = 238,
+    k_cmd_dock_pos_bottom = 239,
+    k_cmd_dock_pos_left = 250,
+    k_cmd_dock_pos_right = 251,
     k_cmd_settings_page_base = 240,
     k_cmd_input_layout_base = 300,
     k_cmd_jump_base = 400
@@ -244,6 +250,12 @@ static AsJumpList *g_dock_jumps;
 static AsFrontAppInfo g_front_menu_ctx;
 static HMONITOR g_menubar_monitor;
 static HMONITOR g_dock_monitor;
+static BOOL g_desktop_avoid_active;
+static BOOL g_desktop_avoid_checked_boot;
+static int g_desktop_avoid_safe_left;
+static HMONITOR g_desktop_avoid_mon;
+static int g_desktop_sync_retries;
+static int g_desktop_defer_retries;
 static BOOL g_popup_open;
 static volatile LONG g_catalog_scan_busy;
 static volatile LONG g_file_index_busy;
@@ -545,6 +557,7 @@ static void shutdown_clean_guard(void)
     as_config_store_flush();
     g_reserve_bars = FALSE;
     as_appbar_remove_all();
+    if (!g_self_test_mode) { as_desktop_icons_watch_stop(); as_desktop_icons_restore_left_avoidance(NULL); }
     as_taskbar_release_on_exit();
 }
 
@@ -1004,7 +1017,10 @@ static void on_dock_drag_over(POINT client_pt, const AsPinCandidate *items, int 
     BOOL outside = FALSE;
     int zone_idx = as_dock_view_zone_drop_index(client_pt, files_zone, &outside);
     as_dock_view_set_drop_gap(files_zone, zone_idx);
-    as_dock_view_set_drop_notice(files_zone && outside ? L"\u6587\u6863\u4F1A\u653E\u5728\u53F3\u4FA7" : NULL);
+    BOOL dock_left = as_dock_position_is_vertical(as_dock_position_from_name(cfg->dock.position)) != 0;
+    as_dock_view_set_drop_notice(files_zone && outside
+        ? (dock_left ? L"\u6587\u6863\u4F1A\u653E\u5728\u4E0B\u65B9" : L"\u6587\u6863\u4F1A\u653E\u5728\u53F3\u4FA7")
+        : NULL);
     out->action = AS_DOCK_DROP_PIN;
 }
 
@@ -1472,6 +1488,20 @@ static void on_popup_menu_select(int command_id, void *ctx)
     case k_cmd_dock_settings:
         as_panel_open_settings(g_dock, "dock");
         break;
+    case k_cmd_dock_pos_bottom:
+    case k_cmd_dock_pos_left:
+    case k_cmd_dock_pos_right: {
+        const char *target_pos = (command_id == k_cmd_dock_pos_left) ? "left"
+            : (command_id == k_cmd_dock_pos_right ? "right" : "bottom");
+        AsConfig *edit = as_config_store_begin_edit();
+        if (edit && _stricmp(edit->dock.position, target_pos) != 0) {
+            strncpy(edit->dock.position, target_pos, sizeof(edit->dock.position) - 1);
+            edit->dock.position[sizeof(edit->dock.position) - 1] = 0;
+            as_config_store_commit_edit(TRUE);
+            if (!is_all_bars_fullscreen()) position_bars();
+        }
+        break;
+    }
     case k_cmd_shell_settings:
         as_panel_open_settings(g_menu, "general");
         break;
@@ -1645,11 +1675,17 @@ static void show_dock_context_menu(int dock_index, POINT fallback_screen)
     ++g_jump_token;
     AsMenuEntry entries[AS_MAX_POPUP_MENU_ITEMS];
     AsMenuEntry options[3];
-    enum { k_submenu_options = 1 };
+    AsMenuEntry pos_items[3];
+    enum { k_submenu_options = 1, k_submenu_position = 2 };
     int option_count = 0;
+    int pos_count = 0;
     int count = 0;
+    AsDockPosition dock_pos = as_dock_position_from_name(as_config_store_get()->dock.position);
     memset(&g_menu_ctx, 0, sizeof(g_menu_ctx));
     g_menu_ctx.dock_index = dock_index;
+    add_menu_item(pos_items, &pos_count, ARRAYSIZE(pos_items), L"\u5E95\u90E8", k_cmd_dock_pos_bottom, TRUE, dock_pos == AS_DOCK_POS_BOTTOM, FALSE);
+    add_menu_item(pos_items, &pos_count, ARRAYSIZE(pos_items), L"\u5DE6\u4FA7", k_cmd_dock_pos_left, TRUE, dock_pos == AS_DOCK_POS_LEFT, FALSE);
+    add_menu_item(pos_items, &pos_count, ARRAYSIZE(pos_items), L"\u53F3\u4FA7", k_cmd_dock_pos_right, TRUE, dock_pos == AS_DOCK_POS_RIGHT, FALSE);
 
     POINT anchor = fallback_screen;
 
@@ -1747,10 +1783,14 @@ static void show_dock_context_menu(int dock_index, POINT fallback_screen)
         if (!item->is_file_zone) {
             add_menu_sep(entries, &count, ARRAYSIZE(entries));
             add_dock_notes_pin_entry(entries, &count);
+            add_menu_item(entries, &count, ARRAYSIZE(entries), L"\u5C4F\u5E55\u4E0A\u7684\u4F4D\u7F6E", 0, TRUE, FALSE, FALSE);
+            entries[count - 1].submenu_id = k_submenu_position;
             add_menu_item(entries, &count, ARRAYSIZE(entries), L"Dock \x8BBE\x7F6E\x2026", k_cmd_dock_settings, TRUE, FALSE, FALSE);
         }
     } else {
         add_dock_notes_pin_entry(entries, &count);
+        add_menu_item(entries, &count, ARRAYSIZE(entries), L"\u5C4F\u5E55\u4E0A\u7684\u4F4D\u7F6E", 0, TRUE, FALSE, FALSE);
+        entries[count - 1].submenu_id = k_submenu_position;
         add_menu_item(entries, &count, ARRAYSIZE(entries), L"Dock \x8BBE\x7F6E\x2026", k_cmd_dock_settings, TRUE, FALSE, FALSE);
         add_menu_sep(entries, &count, ARRAYSIZE(entries));
         add_menu_item(entries, &count, ARRAYSIZE(entries), L"\x9000\x51FA AquaShell", k_cmd_quit_shell, TRUE, FALSE, TRUE);
@@ -1779,9 +1819,14 @@ static void show_dock_context_menu(int dock_index, POINT fallback_screen)
     if (g_dock_jumps) count = compose_dock_menu(entries, g_dock_jumps);
     g_popup_open = TRUE;
     as_dock_view_set_menu_open(TRUE);
-    const AsMenuSubmenu submenu = { k_submenu_options, options, option_count };
-    if (!as_popup_menu_show_with_submenus(g_instance, g_dock, entries, count, &submenu, 1, anchor,
-            TRUE, (dock_index >= 0), g_dock_dpi, g_dark,
+    AsMenuSubmenu submenus[2];
+    int submenu_count = 0;
+    if (option_count > 0) submenus[submenu_count++] = (AsMenuSubmenu){ k_submenu_options, options, option_count };
+    submenus[submenu_count++] = (AsMenuSubmenu){ k_submenu_position, pos_items, pos_count };
+    AsPopupAlignX align_x = (dock_pos == AS_DOCK_POS_RIGHT) ? AS_POPUP_ALIGN_RIGHT
+        : ((dock_pos == AS_DOCK_POS_BOTTOM && dock_index >= 0) ? AS_POPUP_ALIGN_CENTER : AS_POPUP_ALIGN_LEFT);
+    if (!as_popup_menu_show_with_submenus_ex(g_instance, g_dock, entries, count, submenus, submenu_count, anchor,
+            dock_pos == AS_DOCK_POS_BOTTOM, align_x, g_dock_dpi, g_dark,
             on_popup_menu_select, on_dock_menu_dismiss, NULL)) {
         g_popup_open = FALSE;
         as_dock_view_set_menu_open(FALSE);
@@ -2455,6 +2500,103 @@ static void queue_menubar_priority(void)
     }
 }
 
+static BOOL compute_desktop_icon_work_area(const AsConfig *cfg, RECT *out_work, UINT *out_dpi)
+{
+    AsMonitorDesc mon = {0};
+    POINT zero = {0, 0};
+    if (!as_monitor_resolve(AS_MONITOR_PRIMARY, zero, NULL, &mon)) return FALSE;
+    UINT dpi = mon.dpi ? mon.dpi : USER_DEFAULT_SCREEN_DPI;
+    RECT work = mon.bounds;
+    if (cfg->menu_bar.enabled) {
+        int menu_h = as_dpi_scale(effective_menu_height(cfg) + (cfg->menu_bar.floating ? 8 : 0), dpi);
+        if (work.top < mon.bounds.top + menu_h) work.top = mon.bounds.top + menu_h;
+    }
+    if (!as_taskbar_is_hidden() && mon.work.bottom < work.bottom) {
+        work.bottom = mon.work.bottom;
+    }
+    if (!cfg->dock.auto_hide && (g_dock_monitor == mon.handle || cfg->dock.monitor == AS_MONITOR_PRIMARY)) {
+        int res = as_dpi_scale(dock_reserve_dp(cfg), dpi);
+        AsDockPosition pos = as_dock_position_from_name(cfg->dock.position);
+        if (pos == AS_DOCK_POS_LEFT && work.left < mon.bounds.left + res) {
+            work.left = mon.bounds.left + res;
+        } else if (pos == AS_DOCK_POS_RIGHT && work.right > mon.bounds.right - res) {
+            work.right = mon.bounds.right - res;
+        } else if (pos == AS_DOCK_POS_BOTTOM && work.bottom > mon.bounds.bottom - res) {
+            work.bottom = mon.bounds.bottom - res;
+        }
+    }
+    *out_work = work;
+    *out_dpi = dpi;
+    return TRUE;
+}
+
+static void sync_desktop_icon_watcher(const AsConfig *cfg)
+{
+    if (g_self_test_mode || !g_menu) return;
+    AsDockPosition pos = as_dock_position_from_name(cfg->dock.position);
+    BOOL need_watch = cfg->dock.auto_arrange_new_icons_right ||
+        (pos == AS_DOCK_POS_LEFT && !cfg->dock.auto_hide && cfg->dock.avoid_desktop_icons);
+    if (need_watch) {
+        if (!as_desktop_icons_watch_is_active()) {
+            as_desktop_icons_watch_start(g_menu, k_msg_desktop_icons);
+        }
+    } else if (as_desktop_icons_watch_is_active()) {
+        KillTimer(g_menu, k_timer_desktop_icon_sync);
+        g_desktop_sync_retries = 0;
+        g_desktop_defer_retries = 0;
+        as_desktop_icons_watch_stop();
+    }
+}
+
+static void run_desktop_icon_sync_tick(void)
+{
+    if (!g_menu) return;
+    KillTimer(g_menu, k_timer_desktop_icon_sync);
+    if (g_self_test_mode) return;
+    const AsConfig *cfg = as_config_store_get();
+    if (cfg->dock.auto_arrange_new_icons_right) {
+        RECT work = {0};
+        UINT dpi = USER_DEFAULT_SCREEN_DPI;
+        if (!compute_desktop_icon_work_area(cfg, &work, &dpi)) return;
+        AsDesktopIconsStatus rc = as_desktop_icons_place_new_right(work, dpi, NULL);
+        if (rc == AS_DESKTOP_ICONS_DEFERRED) {
+            if (g_desktop_defer_retries < 60) {
+                g_desktop_defer_retries++;
+                SetTimer(g_menu, k_timer_desktop_icon_sync, 500, NULL);
+            }
+            return;
+        }
+        g_desktop_defer_retries = 0;
+        if (rc == AS_DESKTOP_ICONS_OK) {
+            g_desktop_sync_retries = 0;
+            return;
+        }
+        if (rc == AS_DESKTOP_ICONS_NO_CHANGE && g_desktop_sync_retries > 0) {
+            g_desktop_sync_retries--;
+            SetTimer(g_menu, k_timer_desktop_icon_sync, 500, NULL);
+        } else {
+            g_desktop_sync_retries = 0;
+        }
+        return;
+    }
+
+    AsDockPosition pos = as_dock_position_from_name(cfg->dock.position);
+    if (g_desktop_avoid_active && pos == AS_DOCK_POS_LEFT && !cfg->dock.auto_hide && cfg->dock.avoid_desktop_icons) {
+        AsMonitorDesc mon = {0};
+        if (as_monitor_get_desc(g_desktop_avoid_mon, &mon) && mon.valid) {
+            AsDesktopIconsStatus rc = as_desktop_icons_apply_left_avoidance(
+                mon.bounds, g_desktop_avoid_safe_left, g_dock_dpi, NULL);
+            as_desktop_icons_watch_resync_known();
+            if (rc == AS_DESKTOP_ICONS_NO_CHANGE && g_desktop_sync_retries > 0) {
+                g_desktop_sync_retries--;
+                SetTimer(g_menu, k_timer_desktop_icon_sync, 500, NULL);
+                return;
+            }
+        }
+        g_desktop_sync_retries = 0;
+    }
+}
+
 static void position_bars(void)
 {
     if (!g_menu || !g_dock) return;
@@ -2487,7 +2629,12 @@ static void position_bars(void)
     as_surface_parse_hex_color(cfg->appearance.accent_color, &accent);
     as_render_set_ui_accent(accent);
 
+    AsDockPosition dock_pos = as_dock_position_from_name(cfg->dock.position);
+    BOOL dock_left = (dock_pos == AS_DOCK_POS_LEFT);
+    BOOL dock_right = (dock_pos == AS_DOCK_POS_RIGHT);
+    BOOL dock_vert = (dock_left || dock_right);
     as_menubar_configure_from_config(&cfg->menu_bar);
+    as_dock_view_set_position(dock_pos);
     as_dock_view_configure(
         effective_dock_size(cfg),
         cfg->dock.magnification_enabled,
@@ -2504,12 +2651,14 @@ static void position_bars(void)
     int menu_gap = cfg->menu_bar.floating ? menu_px(8) : 0;
     as_menubar_set_floating(cfg->menu_bar.floating);
     int dock_reserve_px = dock_px(dock_reserve_dp(cfg));
+    BOOL same_mon_menu = cfg->menu_bar.enabled && !g_menu_fullscreen && g_menubar_monitor == g_dock_monitor;
+    int menu_bottom_px = menu_desc.bounds.top + menu_h_px + menu_gap;
 
     RECT menu_rect = menu_desc.work;
     RECT dock_rect = as_taskbar_is_hidden() ? dock_desc.bounds : dock_desc.work;
 
     if (g_reserve_bars) {
-        BOOL top_ok = TRUE, bottom_ok = TRUE;
+        BOOL top_ok = TRUE, dock_ok = TRUE;
         if (!g_menu_fullscreen) {
             if (cfg->menu_bar.enabled) {
                 if (menu_mon_changed) as_appbar_remove_window(g_menu);
@@ -2519,11 +2668,22 @@ static void position_bars(void)
             }
         }
 
-        /* PRD 2.3 #2: When Dock auto-hide is enabled, do NOT reserve bottom work area */
+        /* PRD 2.3 #2: When Dock auto-hide is enabled, do NOT reserve work area */
         if (!g_dock_fullscreen) {
             if (!cfg->dock.auto_hide) {
                 if (dock_mon_changed) as_appbar_remove_window(g_dock);
-                dock_rect = as_appbar_reserve(g_dock, g_bar_notification, ABE_BOTTOM, dock_desc.bounds, dock_reserve_px, &bottom_ok);
+                RECT reserve_bounds = dock_desc.bounds;
+                if (dock_vert) {
+                    if (same_mon_menu && reserve_bounds.top < menu_bottom_px) {
+                        reserve_bounds.top = menu_bottom_px;
+                    }
+                    if (!as_taskbar_is_hidden() && dock_desc.work.bottom < reserve_bounds.bottom) {
+                        reserve_bounds.bottom = dock_desc.work.bottom;
+                    }
+                }
+                UINT dock_edge = dock_left ? ABE_LEFT : (dock_right ? ABE_RIGHT : ABE_BOTTOM);
+                dock_rect = as_appbar_reserve(g_dock, g_bar_notification, dock_edge,
+                    reserve_bounds, dock_reserve_px, &dock_ok);
             } else {
                 as_appbar_remove_window(g_dock);
                 dock_rect = as_taskbar_is_hidden() ? dock_desc.bounds : dock_desc.work;
@@ -2531,7 +2691,7 @@ static void position_bars(void)
         }
 
         if (!g_menu_fullscreen && !g_dock_fullscreen &&
-            cfg->menu_bar.enabled && !cfg->dock.auto_hide && !top_ok && !bottom_ok) {
+            cfg->menu_bar.enabled && !cfg->dock.auto_hide && !top_ok && !dock_ok) {
             g_reserve_bars = FALSE;
         }
     }
@@ -2574,10 +2734,38 @@ static void position_bars(void)
         if (!animate || cfg->dock.window_animation == AS_DOCK_WINDOW_ANIMATION_OFF) as_dock_transition_finish();
         as_menubar_set_animations_enabled(animate);
         dock_rect = as_monitor_clamp_rect(dock_rect, dock_desc.bounds);
+        if (dock_vert) {
+            if (same_mon_menu && dock_rect.top < menu_bottom_px) dock_rect.top = menu_bottom_px;
+            if (!as_taskbar_is_hidden() && dock_desc.work.bottom < dock_rect.bottom) {
+                dock_rect.bottom = dock_desc.work.bottom;
+            }
+            if (dock_left) dock_rect.right = dock_desc.bounds.right;
+            else dock_rect.left = dock_desc.bounds.left;
+        }
         RECT dock_band = dock_rect;
-        dock_band.top = dock_band.bottom - dock_reserve_px;
+        if (dock_left) dock_band.right = dock_band.left + dock_reserve_px;
+        else if (dock_right) dock_band.left = dock_band.right - dock_reserve_px;
+        else dock_band.top = dock_band.bottom - dock_reserve_px;
         update_dock_surface(cfg, dock_band, FALSE);
         as_dock_view_layout(g_dock, &dock_rect, g_dock_dpi, g_dark, animate);
+
+        if (!g_self_test_mode) {
+            if (dock_left && !cfg->dock.auto_hide && cfg->dock.avoid_desktop_icons) {
+                int safe_left = dock_desc.bounds.left + dock_reserve_px + dock_px(12);
+                if (!g_desktop_avoid_active || g_desktop_avoid_safe_left != safe_left || g_desktop_avoid_mon != dock_desc.handle) {
+                    as_desktop_icons_apply_left_avoidance(dock_desc.bounds, safe_left, g_dock_dpi, NULL);
+                    g_desktop_avoid_active = TRUE;
+                    g_desktop_avoid_safe_left = safe_left;
+                    g_desktop_avoid_mon = dock_desc.handle;
+                }
+                g_desktop_avoid_checked_boot = TRUE;
+            } else if (g_desktop_avoid_active || !g_desktop_avoid_checked_boot) {
+                as_desktop_icons_restore_left_avoidance(NULL);
+                g_desktop_avoid_active = FALSE;
+                g_desktop_avoid_checked_boot = TRUE;
+            }
+            sync_desktop_icon_watcher(cfg);
+        }
 
         if (cfg->dock.auto_hide) {
             arm_autohide_if_needed();
@@ -2672,9 +2860,16 @@ static void verify_work_area(void)
     if (!cfg->dock.auto_hide && !g_dock_fullscreen && g_dock_monitor) {
         memset(&mi, 0, sizeof(mi));
         mi.cbSize = sizeof(mi);
-        if (GetMonitorInfoW(g_dock_monitor, &mi) &&
-            mi.rcWork.bottom > mi.rcMonitor.bottom - dock_px(dock_reserve_dp(cfg)) + 1) {
-            bad = TRUE;
+        AsDockPosition dpos = as_dock_position_from_name(cfg->dock.position);
+        if (GetMonitorInfoW(g_dock_monitor, &mi)) {
+            int res_px = dock_px(dock_reserve_dp(cfg));
+            if (dpos == AS_DOCK_POS_LEFT) {
+                if (mi.rcWork.left < mi.rcMonitor.left + res_px - 1) bad = TRUE;
+            } else if (dpos == AS_DOCK_POS_RIGHT) {
+                if (mi.rcWork.right > mi.rcMonitor.right - res_px + 1) bad = TRUE;
+            } else {
+                if (mi.rcWork.bottom > mi.rcMonitor.bottom - res_px + 1) bad = TRUE;
+            }
         }
     }
     if (!bad) return;
@@ -3461,6 +3656,10 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             }
             return 0;
         }
+        if (window == g_menu && wparam == k_timer_desktop_icon_sync) {
+            run_desktop_icon_sync_tick();
+            return 0;
+        }
         if (window == g_menu && wparam == k_timer_notes_restore) {
             KillTimer(g_menu, k_timer_notes_restore);
             as_notes_panel_restore(g_instance, g_dark);
@@ -3657,6 +3856,13 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             return 0;
         }
         sync_menubar_priority();
+        return 0;
+    case k_msg_desktop_icons:
+        if (window == g_menu && !g_self_test_mode && as_desktop_icons_watch_on_notify(wparam, lparam)) {
+            g_desktop_sync_retries = 2;
+            g_desktop_defer_retries = 0;
+            SetTimer(g_menu, k_timer_desktop_icon_sync, 350, NULL);
+        }
         return 0;
     case k_msg_launch_result: {
         BOOL ok = (wparam != 0);

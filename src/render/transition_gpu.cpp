@@ -54,7 +54,7 @@ struct Constants {
     float opacity;
     float corner_radius;
     float border_alpha;
-    float pad0;
+    float horizontal;
     float pad1;
 };
 
@@ -65,7 +65,8 @@ static const char k_hlsl_source[] =
     "    float opacity;\n"
     "    float corner_radius;\n"
     "    float border_alpha;\n"
-    "    float2 pad;\n"
+    "    float horizontal;\n"
+    "    float pad1;\n"
     "};\n"
     "struct VSIn {\n"
     "    float2 pos : POSITION;\n"
@@ -91,8 +92,9 @@ static const char k_hlsl_source[] =
     "    float4 src = tex0.Sample(samp0, i.uv);\n"
     "    float rw = max(i.row_w, 1.0);\n"
     "    float mh = max(mesh_h, 1.0);\n"
-    "    float2 half_sz = float2(rw * 0.5, mh * 0.5);\n"
-    "    float2 p = float2((i.uv.x - 0.5) * rw, (i.uv.y - 0.5) * mh);\n"
+    "    float2 sz = horizontal > 0.5 ? float2(mh, rw) : float2(rw, mh);\n"
+    "    float2 half_sz = sz * 0.5;\n"
+    "    float2 p = (i.uv - 0.5) * sz;\n"
     "    float r = min(corner_radius, min(half_sz.x, half_sz.y));\n"
     "    float2 q = abs(p) - (half_sz - float2(r, r));\n"
     "    float sdf = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;\n"
@@ -587,18 +589,23 @@ extern "C" BOOL as_transition_gpu_render(AsTransitionGpu *gpu, const AsTransitio
 
     if (mesh->opacity > 0.002f) {
         Vertex verts[(AS_TRANSITION_MAX_ROWS + 1) * 2];
-        float min_y = mesh->rows[0].y;
-        float max_y = mesh->rows[0].y;
+        float min_axis = mesh->rows[0].y;
+        float max_axis = mesh->rows[0].y;
         for (int r = 0; r < rows; r++) {
-            float l = mesh->rows[r].left;
-            float ri = mesh->rows[r].right;
-            float y = mesh->rows[r].y;
-            float v = mesh->rows[r].v;
-            float rw = fabsf(ri - l);
-            if (y < min_y) min_y = y;
-            if (y > max_y) max_y = y;
-            verts[r * 2 + 0] = Vertex{ l,  y, 0.0f, v, rw };
-            verts[r * 2 + 1] = Vertex{ ri, y, 1.0f, v, rw };
+            float a = mesh->rows[r].left;
+            float b = mesh->rows[r].right;
+            float axis = mesh->rows[r].y;
+            float t = mesh->rows[r].v;
+            float span = fabsf(b - a);
+            if (axis < min_axis) min_axis = axis;
+            if (axis > max_axis) max_axis = axis;
+            if (mesh->horizontal) {
+                verts[r * 2 + 0] = Vertex{ axis, a, t, 0.0f, span };
+                verts[r * 2 + 1] = Vertex{ axis, b, t, 1.0f, span };
+            } else {
+                verts[r * 2 + 0] = Vertex{ a, axis, 0.0f, t, span };
+                verts[r * 2 + 1] = Vertex{ b, axis, 1.0f, t, span };
+            }
         }
 
         D3D11_BOX box = { 0, 0, 0, (UINT)(sizeof(Vertex) * (size_t)rows * 2), 1, 1 };
@@ -607,10 +614,11 @@ extern "C" BOOL as_transition_gpu_render(AsTransitionGpu *gpu, const AsTransitio
         Constants cb = {};
         cb.viewport_w = (float)gpu->width;
         cb.viewport_h = (float)gpu->height;
-        cb.mesh_h = fmaxf(1.0f, max_y - min_y);
+        cb.mesh_h = fmaxf(1.0f, max_axis - min_axis);
         cb.opacity = mesh->opacity;
         cb.corner_radius = mesh->corner_radius;
         cb.border_alpha = mesh->border_alpha;
+        cb.horizontal = mesh->horizontal ? 1.0f : 0.0f;
         ctx->UpdateSubresource(g_pipe.cb, 0, nullptr, &cb, 0, 0);
 
         D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)gpu->width, (float)gpu->height, 0.0f, 1.0f };

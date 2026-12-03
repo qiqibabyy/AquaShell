@@ -409,7 +409,13 @@ static int run_a1_dock_drop_selftest(const AsShellSelftestHost *host)
     /* The first drag starts at the auto-hide hot strip and must reveal the Dock */
     RECT client = {0};
     GetClientRect(host->dock_hwnd, &client);
+    AsDockPosition dock_pos = as_dock_view_get_position();
     POINT hot = { (client.right - client.left) / 2, client.bottom - 1 };
+    if (dock_pos == AS_DOCK_POS_LEFT) {
+        hot = (POINT){ 1, (client.bottom - client.top) / 2 };
+    } else if (dock_pos == AS_DOCK_POS_RIGHT) {
+        hot = (POINT){ client.right - 1, (client.bottom - client.top) / 2 };
+    }
     ClientToScreen(host->dock_hwnd, &hot);
     as_dock_view_set_hidden(TRUE);
     as_dock_view_step(1.0);

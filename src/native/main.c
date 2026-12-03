@@ -9,6 +9,7 @@
 #include "../core/recovery.h"
 #include "../core/watchdog.h"
 #include "../shell/appbar.h"
+#include "../shell/desktop_icons.h"
 #include "../shell/instance.h"
 #include "../shell/shell_host.h"
 #include "../panels/control_center.h"
@@ -154,6 +155,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
     if (cli.recover) {
         as_instance_signal_quit();
         as_instance_wait_exit_briefly(2000);
+        as_desktop_icons_restore_left_avoidance(NULL);
         return as_recovery_run_cli(cli.restart_explorer) ? 0 : 1;
     }
 

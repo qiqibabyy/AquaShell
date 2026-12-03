@@ -48,7 +48,8 @@ typedef enum {
     AS_MSG_SHELL_QUICK_STATE        = WM_APP + 24,
     AS_MSG_SHELL_SETTINGS_MENU      = WM_APP + 25, /* Control Center -> menu bar settings menu; wParam/lParam = fallback x/y */
     AS_MSG_SHELL_OPEN_NOTE          = WM_APP + 26,
-    AS_MSG_SHELL_MENUBAR_OVERLAP    = WM_APP + 27
+    AS_MSG_SHELL_MENUBAR_OVERLAP    = WM_APP + 27,
+    AS_MSG_SHELL_DESKTOP_ICONS      = WM_APP + 28
 } AsShellMessage;
 
 #ifdef __cplusplus

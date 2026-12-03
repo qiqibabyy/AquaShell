@@ -140,6 +140,8 @@ void as_config_init_defaults(AsConfig *cfg)
         cfg->menu_bar.tray_attention_style = AS_TRAY_ATTENTION_DOT;
     }
     copy_ascii(cfg->dock.position, sizeof(cfg->dock.position), "bottom");
+    cfg->dock.avoid_desktop_icons = TRUE;
+    cfg->dock.auto_arrange_new_icons_right = FALSE;
     cfg->dock.monitor = AS_MONITOR_PRIMARY;
     cfg->dock.show_running_indicator = TRUE;
     cfg->dock.jump_lists = TRUE;
@@ -341,7 +343,8 @@ void as_config_normalize(AsConfig *cfg)
         cfg->dock.window_animation = AS_DOCK_WINDOW_ANIMATION_SCALE;
     }
 
-    copy_ascii(cfg->dock.position, sizeof(cfg->dock.position), "bottom");
+    copy_ascii(cfg->dock.position, sizeof(cfg->dock.position),
+        as_dock_position_name(as_dock_position_from_name(cfg->dock.position)));
     if ((unsigned)cfg->dock.jump_list_method > AS_JUMP_LIST_FILES) cfg->dock.jump_list_method = AS_JUMP_LIST_AUTO;
     if (cfg->dock.jump_list_max_per_category < 1 || cfg->dock.jump_list_max_per_category > 10) {
         cfg->dock.jump_list_max_per_category = 10;
@@ -978,6 +981,8 @@ static BOOL parse_dock_field(const char *key, JsonReader *r, void *ctx)
         return TRUE;
     }
     if (ascii_icmp(key, "position") == 0) return jr_parse_string_or_null_utf8(r, d->position, sizeof(d->position));
+    if (ascii_icmp(key, "avoidDesktopIcons") == 0) return jr_parse_bool(r, &d->avoid_desktop_icons);
+    if (ascii_icmp(key, "autoArrangeNewIconsRight") == 0) return jr_parse_bool(r, &d->auto_arrange_new_icons_right);
     if (ascii_icmp(key, "monitor") == 0) {
         if (!jr_parse_string_or_null_utf8(r, buf, sizeof(buf))) return FALSE;
         d->monitor = parse_monitor_str(buf);
@@ -1702,6 +1707,8 @@ size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t o
     jw_fmt(&w, "    \"padding\": \"%s\",\r\n", as_dock_padding_name(cfg->dock.padding));
     jw_fmt(&w, "    \"autoHide\": %s,\r\n", cfg->dock.auto_hide ? "true" : "false");
     jw_cstr(&w, "    \"position\": "); jw_escaped_utf8(&w, cfg->dock.position); jw_cstr(&w, ",\r\n");
+    jw_fmt(&w, "    \"avoidDesktopIcons\": %s,\r\n", cfg->dock.avoid_desktop_icons ? "true" : "false");
+    jw_fmt(&w, "    \"autoArrangeNewIconsRight\": %s,\r\n", cfg->dock.auto_arrange_new_icons_right ? "true" : "false");
     jw_cstr(&w, "    \"monitor\": "); jw_escaped_utf8(&w, monitor_to_str(cfg->dock.monitor)); jw_cstr(&w, ",\r\n");
     jw_fmt(&w, "    \"showRunningIndicator\": %s,\r\n", cfg->dock.show_running_indicator ? "true" : "false");
     jw_fmt(&w, "    \"jumpLists\": %s,\r\n", cfg->dock.jump_lists ? "true" : "false");

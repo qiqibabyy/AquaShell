@@ -98,6 +98,8 @@ typedef struct {
     AsDockPadding padding;
     BOOL auto_hide;
     char position[16];
+    BOOL avoid_desktop_icons;
+    BOOL auto_arrange_new_icons_right;
     AsMonitorMode monitor;
     BOOL show_running_indicator;
     BOOL show_recycle_bin;

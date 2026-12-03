@@ -80,6 +80,22 @@ BOOL as_paths_taskbar_state_file(wchar_t *buf, size_t cap, BOOL ensure_dir)
     return written > 0 && (size_t)written < cap;
 }
 
+BOOL as_paths_desktop_icon_shift_file(wchar_t *buf, size_t cap, BOOL ensure_dir)
+{
+    wchar_t dir[AS_PATH_CAP];
+    if (!as_paths_local_dir(dir, ARRAYSIZE(dir), ensure_dir)) return FALSE;
+    int written = swprintf(buf, cap, L"%ls\\desktop-icon-shift.json", dir);
+    return written > 0 && (size_t)written < cap;
+}
+
+BOOL as_paths_desktop_icon_backup_file(wchar_t *buf, size_t cap, BOOL ensure_dir)
+{
+    wchar_t dir[AS_PATH_CAP];
+    if (!as_paths_local_dir(dir, ARRAYSIZE(dir), ensure_dir)) return FALSE;
+    int written = swprintf(buf, cap, L"%ls\\desktop-icon-macos-backup.json", dir);
+    return written > 0 && (size_t)written < cap;
+}
+
 BOOL as_paths_native_taskbar_journal(wchar_t *buf, size_t cap, BOOL ensure_dir)
 {
     wchar_t dir[AS_PATH_CAP];

@@ -54,7 +54,8 @@ static AsPopupSelectCallback g_on_select;
 static AsPopupDismissCallback g_on_dismiss;
 static void *g_ctx;
 static POINT g_anchor;
-static BOOL g_above, g_center_x;
+static BOOL g_above;
+static AsPopupAlignX g_align_x;
 
 static int px(int logical) { return as_dpi_scale(logical, g_dpi); }
 
@@ -270,7 +271,7 @@ static void move_selection(Popup *p, int delta)
 }
 
 static BOOL create_popup(Popup *p, HWND owner, const AsMenuEntry *entries, int count,
-    POINT anchor, BOOL above, BOOL center_x, const RECT *parent_row);
+    POINT anchor, BOOL above, AsPopupAlignX align_x, const RECT *parent_row);
 
 static void open_submenu(int i, BOOL via_keyboard)
 {
@@ -283,7 +284,7 @@ static void open_submenu(int i, BOOL via_keyboard)
         RECT row = p->rows[i].rc;
         MapWindowPoints(p->hwnd, NULL, (POINT *)&row, 2);
         if (!create_popup(&g_child, p->hwnd, sub->entries, sub->count,
-                (POINT){ row.right, row.top }, FALSE, FALSE, &row)) {
+                (POINT){ row.right, row.top }, FALSE, AS_POPUP_ALIGN_LEFT, &row)) {
             free_popup(&g_child);
             return;
         }
@@ -455,7 +456,7 @@ static LRESULT CALLBACK popup_wnd_proc(HWND hwnd, UINT message, WPARAM wp, LPARA
 }
 
 static BOOL create_popup(Popup *p, HWND owner, const AsMenuEntry *entries, int count,
-    POINT anchor, BOOL above, BOOL center_x, const RECT *parent_row)
+    POINT anchor, BOOL above, AsPopupAlignX align_x, const RECT *parent_row)
 {
     p->hovered = -1;
     p->padding = px(6);
@@ -509,7 +510,8 @@ static BOOL create_popup(Popup *p, HWND owner, const AsMenuEntry *entries, int c
         tail += p->rows[--p->last_first].height;
     }
 
-    int left = center_x ? anchor.x - p->width / 2 : anchor.x;
+    int left = align_x == AS_POPUP_ALIGN_CENTER ? (anchor.x - p->width / 2)
+        : (align_x == AS_POPUP_ALIGN_RIGHT ? (anchor.x - p->width) : anchor.x);
     int top = above ? anchor.y - p->height : anchor.y;
     int margin = px(6);
     if (parent_row) {
@@ -550,9 +552,9 @@ static BOOL create_popup(Popup *p, HWND owner, const AsMenuEntry *entries, int c
     return update_rows(p);
 }
 
-BOOL as_popup_menu_show_with_submenus(HINSTANCE instance, HWND owner,
+BOOL as_popup_menu_show_with_submenus_ex(HINSTANCE instance, HWND owner,
     const AsMenuEntry *entries, int count, const AsMenuSubmenu *submenus, int submenu_count,
-    POINT anchor, BOOL above, BOOL center_x, UINT dpi, BOOL dark,
+    POINT anchor, BOOL above, AsPopupAlignX align_x, UINT dpi, BOOL dark,
     AsPopupSelectCallback select, AsPopupDismissCallback dismiss, void *ctx)
 {
     as_popup_menu_close();
@@ -584,20 +586,30 @@ BOOL as_popup_menu_show_with_submenus(HINSTANCE instance, HWND owner,
         g_submenus[g_submenu_count++] = (AsMenuSubmenu){ sub->id, copy, n };
     }
 
-    if (!create_popup(&g_root, owner, entries, count, anchor, above, center_x, NULL)) {
+    if (!create_popup(&g_root, owner, entries, count, anchor, above, align_x, NULL)) {
         destroy_menu(FALSE, 0);
         return FALSE;
     }
     g_keyboard = &g_root;
     g_anchor = anchor;
     g_above = above;
-    g_center_x = center_x;
+    g_align_x = align_x;
     g_on_select = select;
     g_on_dismiss = dismiss;
     g_ctx = ctx;
     ShowWindow(g_root.hwnd, SW_SHOW);
     SetForegroundWindow(g_root.hwnd);
     return TRUE;
+}
+
+BOOL as_popup_menu_show_with_submenus(HINSTANCE instance, HWND owner,
+    const AsMenuEntry *entries, int count, const AsMenuSubmenu *submenus, int submenu_count,
+    POINT anchor, BOOL above, BOOL center_x, UINT dpi, BOOL dark,
+    AsPopupSelectCallback select, AsPopupDismissCallback dismiss, void *ctx)
+{
+    return as_popup_menu_show_with_submenus_ex(instance, owner, entries, count, submenus, submenu_count,
+        anchor, above, center_x ? AS_POPUP_ALIGN_CENTER : AS_POPUP_ALIGN_LEFT, dpi, dark,
+        select, dismiss, ctx);
 }
 
 BOOL as_popup_menu_show(HINSTANCE instance, HWND owner, const AsMenuEntry *entries, int count,
@@ -622,7 +634,7 @@ BOOL as_popup_menu_replace_entries(const AsMenuEntry *entries, int count)
     SetWindowLongPtrW(old->hwnd, GWLP_USERDATA, (LONG_PTR)old);
     HWND owner = GetWindow(old->hwnd, GW_OWNER);
     memset(&g_root, 0, sizeof(g_root));
-    if (!create_popup(&g_root, owner, entries, count, g_anchor, g_above, g_center_x, NULL)) {
+    if (!create_popup(&g_root, owner, entries, count, g_anchor, g_above, g_align_x, NULL)) {
         free_popup(&g_root);
         g_root = *old;
         SetWindowLongPtrW(old->hwnd, GWLP_USERDATA, (LONG_PTR)&g_root);

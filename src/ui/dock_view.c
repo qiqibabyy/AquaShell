@@ -117,6 +117,7 @@ static int g_last_tray_w;
 static int g_last_tray_h;
 
 /* Dock size and material (A3) */
+static AsDockPosition g_position = AS_DOCK_POS_BOTTOM;
 static AsDockPadding g_padding = AS_DOCK_PADDING_STANDARD;
 static AsDockMetrics g_metrics = { 10, 8, 68, 12, 4, 72, 168 };
 static AsSurfaceStyle g_style;
@@ -171,6 +172,21 @@ static int g_fx_count;
 
 /* Cached per-item drawn rects (indexed by item index) */
 static RECT g_item_icon_rc[k_max_items];
+
+static BOOL is_left(void)
+{
+    return g_position == AS_DOCK_POS_LEFT;
+}
+
+static BOOL is_right(void)
+{
+    return g_position == AS_DOCK_POS_RIGHT;
+}
+
+static BOOL is_vertical(void)
+{
+    return as_dock_position_is_vertical(g_position) != 0;
+}
 
 static int px(int n)
 {
@@ -279,12 +295,16 @@ static void rebake_static_surfaces(void)
     resolve_surface();
     g_plate_dirty = TRUE;
 
-    int sep_h = px(g_icon_size - 8);
-    if (sep_h < 12) sep_h = 12;
+    int sep_len = px(g_icon_size - 8);
+    if (sep_len < 12) sep_len = 12;
     AsColor sep_col = g_dark ? as_rgba(255, 255, 255, 38) : as_rgba(0, 0, 0, 34);
     for (int i = 0; i < k_max_separators; i++) {
         if (g_sep_visuals[i]) {
-            as_visual_render_solid_bar(g_sep_visuals[i], 1, sep_h, sep_col, as_rgba(0, 0, 0, 0));
+            if (is_vertical()) {
+                as_visual_render_solid_bar(g_sep_visuals[i], sep_len, 1, sep_col, as_rgba(0, 0, 0, 0));
+            } else {
+                as_visual_render_solid_bar(g_sep_visuals[i], 1, sep_len, sep_col, as_rgba(0, 0, 0, 0));
+            }
         }
     }
 
@@ -390,7 +410,7 @@ static double map_hover_position(double position, BOOL to_base, BOOL *on_separat
     return to_base ? logical : rendered;
 }
 
-static void update_tooltip_visual(const wchar_t *text, int center_x, int icon_top)
+static void update_tooltip_visual(const wchar_t *text, int anchor_main, int anchor_cross)
 {
     if (!g_tooltip_visual) return;
     if (!text || !text[0] || g_hide_t > 0.05f || g_menu_open) {
@@ -420,12 +440,23 @@ static void update_tooltip_visual(const wchar_t *text, int center_x, int icon_to
         lstrcpynW(g_rendered_tooltip_text, text, ARRAYSIZE(g_rendered_tooltip_text));
     }
 
-    int left = center_x - g_tooltip_size.cx / 2;
+    int left, top;
     int max_left = g_dimensions.cx - g_tooltip_size.cx - 1;
-    if (left < 1) left = 1;
-    if (left > max_left) left = max_left;
-    int top = icon_top - g_tooltip_size.cy - px(8);
-    if (top < 1) top = 1;
+    int max_top = g_dimensions.cy - g_tooltip_size.cy - 1;
+    if (is_vertical()) {
+        left = is_right() ? (anchor_cross - g_tooltip_size.cx - px(10)) : (anchor_cross + px(10));
+        top = anchor_main - g_tooltip_size.cy / 2;
+        if (left < 1) left = 1;
+        if (left > max_left) left = max_left;
+        if (top < 1) top = 1;
+        if (top > max_top) top = max_top;
+    } else {
+        left = anchor_main - g_tooltip_size.cx / 2;
+        if (left < 1) left = 1;
+        if (left > max_left) left = max_left;
+        top = anchor_cross - g_tooltip_size.cy - px(8);
+        if (top < 1) top = 1;
+    }
 
     as_visual_set_transform(g_tooltip_visual, (float)left, (float)top, 1.0f, 1.0f);
     as_visual_set_visible(g_tooltip_visual, TRUE);
@@ -481,16 +512,19 @@ static void sync_input_region(const RECT *tray_rc, int hide_shift_px)
     if (!rgn) return;
 
     if (g_hide_t > 0.5f) {
-        int hot_h = px(3);
-        if (hot_h < 3) hot_h = 3;
-        double bw = total_width(TRUE) + (double)px(48);
-        double bleft = ((double)g_dimensions.cx - bw) * 0.5;
-        RECT hot = {
-            (LONG)floor(bleft),
-            g_dimensions.cy - hot_h,
-            (LONG)ceil(bleft + bw),
-            g_dimensions.cy
-        };
+        int hot_t = px(3);
+        if (hot_t < 3) hot_t = 3;
+        double bspan = total_width(TRUE) + (double)px(48);
+        RECT hot;
+        if (is_vertical()) {
+            double btop = ((double)g_dimensions.cy - bspan) * 0.5;
+            hot = is_right()
+                ? (RECT){ g_dimensions.cx - hot_t, (LONG)floor(btop), g_dimensions.cx, (LONG)ceil(btop + bspan) }
+                : (RECT){ 0, (LONG)floor(btop), hot_t, (LONG)ceil(btop + bspan) };
+        } else {
+            double bleft = ((double)g_dimensions.cx - bspan) * 0.5;
+            hot = (RECT){ (LONG)floor(bleft), g_dimensions.cy - hot_t, (LONG)ceil(bleft + bspan), g_dimensions.cy };
+        }
         rgn_or_rect(rgn, hot, 0);
     } else {
         if (tray_rc) {
@@ -506,14 +540,22 @@ static void sync_input_region(const RECT *tray_rc, int hide_shift_px)
         for (int l = 0; l < k_max_leaving; l++) {
             if (!g_leaving[l].active) continue;
             RECT rc = g_leaving[l].rc;
-            OffsetRect(&rc, 0, hide_shift_px);
+            int ldx = is_left() ? -hide_shift_px : (is_right() ? hide_shift_px : 0);
+            int ldy = is_vertical() ? 0 : hide_shift_px;
+            OffsetRect(&rc, ldx, ldy);
             rgn_or_rect(rgn, rc, 2);
         }
         if (g_tooltip_on) rgn_or_rect(rgn, g_tooltip_rc, 2);
         if (g_external_drag && tray_rc) {
             RECT drag_rc = *tray_rc;
-            InflateRect(&drag_rc, px(48), px(24));
-            drag_rc.bottom = g_dimensions.cy;
+            if (is_vertical()) {
+                InflateRect(&drag_rc, px(24), px(48));
+                if (is_right()) drag_rc.right = g_dimensions.cx;
+                else drag_rc.left = 0;
+            } else {
+                InflateRect(&drag_rc, px(48), px(24));
+                drag_rc.bottom = g_dimensions.cy;
+            }
             rgn_or_rect(rgn, drag_rc, 0);
         }
     }
@@ -661,16 +703,23 @@ static void layout_spot(RECT plate_rc)
         as_visual_set_visible(g_spot_visual, FALSE);
         return;
     }
-    int plate_h = plate_rc.bottom - plate_rc.top;
-    int d = (int)lroundf((float)plate_h * 1.6f);
+    int plate_thick = is_vertical() ? (plate_rc.right - plate_rc.left) : (plate_rc.bottom - plate_rc.top);
+    int d = (int)lroundf((float)plate_thick * 1.6f);
     if (d != g_spot_d || g_spot_rendered_hl != g_res.highlight) {
         if (!as_visual_render_specular_spot(g_spot_visual, d, g_res.highlight)) return;
         g_spot_d = d;
         g_spot_rendered_hl = g_res.highlight;
     }
-    float cx = fminf(fmaxf(g_spot_x, (float)plate_rc.left), (float)plate_rc.right);
-    float sx = roundf(cx - (float)d * 0.5f);
-    float sy = roundf((float)(plate_rc.top + plate_rc.bottom) * 0.5f - (float)d * 0.5f);
+    float sx, sy;
+    if (is_vertical()) {
+        float cy = fminf(fmaxf(g_spot_x, (float)plate_rc.top), (float)plate_rc.bottom);
+        sx = roundf((float)(plate_rc.left + plate_rc.right) * 0.5f - (float)d * 0.5f);
+        sy = roundf(cy - (float)d * 0.5f);
+    } else {
+        float cx = fminf(fmaxf(g_spot_x, (float)plate_rc.left), (float)plate_rc.right);
+        sx = roundf(cx - (float)d * 0.5f);
+        sy = roundf((float)(plate_rc.top + plate_rc.bottom) * 0.5f - (float)d * 0.5f);
+    }
     as_visual_set_transform(g_spot_visual, sx, sy, 1.0f, 1.0f);
     as_visual_set_clip_round(g_spot_visual, TRUE, (float)plate_rc.left - sx, (float)plate_rc.top - sy,
         (float)plate_rc.right - sx, (float)plate_rc.bottom - sy, g_res.corner_px);
@@ -727,51 +776,84 @@ static void commit_visual_layout(void)
     if (!g_win || g_dimensions.cx <= 0 || g_dimensions.cy <= 0) return;
     if (g_theme_dirty) rebake_static_surfaces();
 
-    double width = total_width(FALSE);
-    double left = ((double)g_dimensions.cx - width) * 0.5;
+    BOOL vert = is_vertical();
+    BOOL left_mode = is_left();
+    BOOL right_mode = is_right();
+    int dim_main = vert ? g_dimensions.cy : g_dimensions.cx;
+    double span = total_width(FALSE);
+    double start = ((double)dim_main - span) * 0.5;
     if (has_hover_anchor() && !g_dragging && g_animate && g_hide_t < 0.05f) {
         double candidate = g_pointer_x - map_hover_position(g_pointer_base, FALSE, NULL);
-        double limit = (double)g_dimensions.cx - width - 1.0;
-        left = candidate < 1.0 ? 1.0 : (candidate > limit ? limit : candidate);
+        double limit = (double)dim_main - span - 1.0;
+        start = candidate < 1.0 ? 1.0 : (candidate > limit ? limit : candidate);
     }
-    g_layout_left = left;
+    g_layout_left = start;
 
-    int tray_h = px(g_metrics.plate_h);
-    int bottom_gap = px(g_metrics.bottom_gap);
-    float hide_shift = g_hide_t * (float)(tray_h + bottom_gap + px(8));
+    int plate_thick = px(g_metrics.plate_h);
+    int edge_gap = px(g_metrics.bottom_gap);
+    float hide_shift = g_hide_t * (float)(plate_thick + edge_gap + px(8));
     float plate_shift = roundf(hide_shift);
+    float hide_dx = left_mode ? -hide_shift : (right_mode ? hide_shift : 0.0f);
+    float hide_dy = vert ? 0.0f : hide_shift;
+    float plate_dx = left_mode ? -plate_shift : (right_mode ? plate_shift : 0.0f);
+    float plate_dy = vert ? 0.0f : plate_shift;
 
-    int bottom = g_dimensions.cy - bottom_gap;
-    int tray_top = bottom - tray_h;
-    int tray_left = (int)floor(left);
-    int tray_w = (int)ceil(width);
-    if (tray_w < 16) tray_w = 16;
+    int tray_left, tray_top, tray_w, tray_h, tray_right, tray_bottom;
+    int icon_floor;
+    if (vert) {
+        tray_w = plate_thick;
+        tray_h = (int)ceil(span);
+        if (tray_h < 16) tray_h = 16;
+        tray_top = (int)floor(start);
+        tray_bottom = tray_top + tray_h;
+        if (right_mode) {
+            tray_right = g_dimensions.cx - edge_gap;
+            tray_left = tray_right - tray_w;
+            icon_floor = tray_right - px(g_metrics.icon_floor);
+        } else {
+            tray_left = edge_gap;
+            tray_right = tray_left + tray_w;
+            icon_floor = tray_left + px(g_metrics.icon_floor);
+        }
+    } else {
+        tray_bottom = g_dimensions.cy - edge_gap;
+        tray_top = tray_bottom - plate_thick;
+        tray_left = (int)floor(start);
+        tray_w = (int)ceil(span);
+        if (tray_w < 16) tray_w = 16;
+        tray_h = plate_thick;
+        tray_right = tray_left + tray_w;
+        icon_floor = tray_bottom - px(g_metrics.icon_floor);
+    }
+    RECT plate_rc = {
+        tray_left + (int)plate_dx, tray_top + (int)plate_dy,
+        tray_right + (int)plate_dx, tray_bottom + (int)plate_dy
+    };
+    float tray_draw_x = (float)(tray_left - g_plate_margin_x) + plate_dx;
+    float tray_draw_y = (float)(tray_top - g_plate_margin_y) + plate_dy;
 
-    RECT plate_rc = { tray_left, tray_top + (int)plate_shift, tray_left + tray_w, bottom + (int)plate_shift };
     sync_backdrop(plate_rc);
     render_plate(tray_w, tray_h);
-    as_visual_set_transform(g_tray_visual, (float)(tray_left - g_plate_margin_x),
-        (float)(tray_top - g_plate_margin_y) + plate_shift, 1.0f, 1.0f);
+    as_visual_set_transform(g_tray_visual, tray_draw_x, tray_draw_y, 1.0f, 1.0f);
     layout_spot(plate_rc);
     if (g_hide_t > 0.5f) {
         as_visual_set_hit_box(g_tray_visual, -1, (RECT){0});
     } else {
         as_visual_set_hit_box(g_tray_visual, AS_DOCK_HIT_TRAY,
-            (RECT){ tray_left, tray_top, tray_left + tray_w, bottom });
+            (RECT){ tray_left, tray_top, tray_right, tray_bottom });
     }
 
-    int icon_floor = bottom - px(g_metrics.icon_floor);
-    double x = left + (double)inset_px();
-    g_pin_tray_rect = (RECT){ tray_left, tray_top, tray_left + tray_w, bottom };
-    g_fixed_zone_right = (int)round(x);
-    g_files_zone_left = tray_left + tray_w;
+    double pos = start + (double)inset_px();
+    g_pin_tray_rect = (RECT){ tray_left, tray_top, tray_right, tray_bottom };
+    g_fixed_zone_right = (int)round(pos);
+    g_files_zone_left = vert ? tray_bottom : tray_right;
     BOOL files_left_set = FALSE;
     BOOL apps_done = FALSE;
     int sep_used = 0;
 
     const wchar_t *tooltip_text = NULL;
     wchar_t badge_tooltip[160];
-    int tooltip_cx = 0, tooltip_top = 0;
+    int tooltip_main = 0, tooltip_cross = 0;
 
     for (int i = g_item_count; i < k_max_items; i++) {
         as_visual_set_visible(g_icon_visuals[i], FALSE);
@@ -785,29 +867,36 @@ static void commit_visual_layout(void)
         const AsDockItem *it = &g_items[idx];
 
         if (!files_left_set && (it->is_file_zone || it->is_trash)) {
-            g_files_zone_left = (int)round(x);
+            g_files_zone_left = (int)round(pos);
             files_left_set = TRUE;
         }
         BOOL gap_after_sep = it->separator_before && g_gap_after_sep[slot];
-        if (!gap_after_sep) x += gap_px(slot);
+        if (!gap_after_sep) pos += gap_px(slot);
         if (!apps_done && !in_zone(it, FALSE)) {
             apps_done = TRUE;
-            g_fixed_zone_right = (int)round(x);
+            g_fixed_zone_right = (int)round(pos);
         }
 
         if (it->separator_before && sep_used < k_max_separators) {
-            int sep_h = px(g_icon_size - 8);
-            if (sep_h < 12) sep_h = 12;
-            float sep_x = (float)round(x + (double)px(k_trash_gap) * 0.5);
-            float sep_y = (float)(icon_floor - px(g_icon_size)) + (float)(px(g_icon_size) - sep_h) * 0.5f + hide_shift;
+            int sep_len = px(g_icon_size - 8);
+            if (sep_len < 12) sep_len = 12;
+            float sep_x, sep_y;
+            if (vert) {
+                float base_x = right_mode ? (float)(icon_floor - px(g_icon_size)) : (float)icon_floor;
+                sep_x = base_x + (float)(px(g_icon_size) - sep_len) * 0.5f + hide_dx;
+                sep_y = (float)round(pos + (double)px(k_trash_gap) * 0.5);
+            } else {
+                sep_x = (float)round(pos + (double)px(k_trash_gap) * 0.5);
+                sep_y = (float)(icon_floor - px(g_icon_size)) + (float)(px(g_icon_size) - sep_len) * 0.5f + hide_dy;
+            }
             as_visual_set_transform(g_sep_visuals[sep_used], sep_x, sep_y, 1.0f, 1.0f);
             as_visual_set_visible(g_sep_visuals[sep_used], TRUE);
             sep_used++;
-            x += (double)px(k_trash_gap);
+            pos += (double)px(k_trash_gap);
         } else if (it->separator_before) {
-            x += (double)px(k_trash_gap);
+            pos += (double)px(k_trash_gap);
         }
-        if (gap_after_sep) x += gap_px(slot);
+        if (gap_after_sep) pos += gap_px(slot);
 
         double cell = width_at_slot(slot, FALSE);
         float size_f = (float)px(g_icon_size) * g_scale[idx];
@@ -819,8 +908,14 @@ static void commit_visual_layout(void)
             fx_y = fx->offset_y;
         }
 
-        float icon_x = (float)round(x + (cell - (double)size_f) * 0.5) + fx_x;
-        float top = (float)icon_floor - size_f + fx_y + hide_shift;
+        float icon_x, icon_y;
+        if (vert) {
+            icon_x = (right_mode ? ((float)icon_floor - size_f) : (float)icon_floor) + fx_x + hide_dx;
+            icon_y = (float)round(pos + (cell - (double)size_f) * 0.5) + fx_y;
+        } else {
+            icon_x = (float)round(pos + (cell - (double)size_f) * 0.5) + fx_x;
+            icon_y = (float)icon_floor - size_f + fx_y + hide_dy;
+        }
         float tex_scale = g_icon_tex_px > 0 ? (size_f / (float)g_icon_tex_px) : 1.0f;
 
         /* Opacity: drag removing (0.35), dragging (0.60), broken pin (0.55), fade-in */
@@ -832,32 +927,46 @@ static void commit_visual_layout(void)
         }
 
         as_visual_set_opacity(g_icon_visuals[idx], opacity);
-        as_visual_set_transform(g_icon_visuals[idx], icon_x, top, tex_scale, tex_scale);
+        as_visual_set_transform(g_icon_visuals[idx], icon_x, icon_y, tex_scale, tex_scale);
         as_visual_set_visible(g_icon_visuals[idx], TRUE);
         DockBadge *badge = &g_badges[idx];
         badge->x = icon_x;
-        badge->y = top;
+        badge->y = icon_y;
         badge->icon_size = size_f;
         badge->opacity = opacity;
         update_badge_visual(idx);
 
         g_item_icon_rc[idx] = (RECT){
             (LONG)floorf(icon_x),
-            (LONG)floorf(top),
+            (LONG)floorf(icon_y),
             (LONG)ceilf(icon_x + size_f),
-            (LONG)ceilf(top + size_f)
+            (LONG)ceilf(icon_y + size_f)
         };
 
         if (g_hide_t > 0.5f) {
             as_visual_set_hit_box(g_icon_visuals[idx], -1, (RECT){0});
         } else {
-            RECT hit_rc = { (LONG)floor(x), (LONG)floorf(top), (LONG)ceil(x + cell), bottom };
+            RECT hit_rc;
+            if (right_mode) {
+                hit_rc = (RECT){ (LONG)floorf(icon_x), (LONG)floor(pos), tray_right, (LONG)ceil(pos + cell) };
+            } else if (left_mode) {
+                hit_rc = (RECT){ tray_left, (LONG)floor(pos), (LONG)ceilf(icon_x + size_f), (LONG)ceil(pos + cell) };
+            } else {
+                hit_rc = (RECT){ (LONG)floor(pos), (LONG)floorf(icon_y), (LONG)ceil(pos + cell), tray_bottom };
+            }
             as_visual_set_hit_box(g_icon_visuals[idx], idx, hit_rc);
         }
 
         if (g_show_dots && it->window != NULL) {
-            float dot_x = icon_x - fx_x + (size_f - (float)g_dot_pad_px) * 0.5f;
-            float dot_y = (float)(bottom - px(g_metrics.icon_floor - 4) - 1) + hide_shift;
+            float dot_x, dot_y;
+            if (vert) {
+                float edge_off = ((float)px(g_metrics.icon_floor) - (float)g_dot_pad_px) * 0.5f;
+                dot_x = (right_mode ? ((float)icon_floor + edge_off) : ((float)tray_left + edge_off)) + hide_dx;
+                dot_y = icon_y - fx_y + (size_f - (float)g_dot_pad_px) * 0.5f;
+            } else {
+                dot_x = icon_x - fx_x + (size_f - (float)g_dot_pad_px) * 0.5f;
+                dot_y = (float)(tray_bottom - px(g_metrics.icon_floor - 4) - 1) + hide_dy;
+            }
             as_visual_set_opacity(g_dot_visuals[idx], g_fade_alpha[idx]);
             as_visual_set_transform(g_dot_visuals[idx], dot_x, dot_y, 1.0f, 1.0f);
             as_visual_set_visible(g_dot_visuals[idx], TRUE);
@@ -867,8 +976,8 @@ static void commit_visual_layout(void)
 
         if (g_dragging && idx == g_drag_item && g_drag_removing) {
             tooltip_text = L"\x79FB\x9664"; /* 移除 */
-            tooltip_cx = (int)roundf(icon_x) + size_i / 2;
-            tooltip_top = (int)floorf(top);
+            tooltip_main = vert ? ((int)roundf(icon_y) + size_i / 2) : ((int)roundf(icon_x) + size_i / 2);
+            tooltip_cross = right_mode ? (int)floorf(icon_x) : (left_mode ? (int)ceilf(icon_x + size_f) : (int)floorf(icon_y));
         } else if (!g_dragging && g_hovered == idx) {
             tooltip_text = it->label;
             if (tooltip_text && badge->active) {
@@ -881,14 +990,14 @@ static void commit_visual_layout(void)
                 }
                 tooltip_text = badge_tooltip;
             }
-            tooltip_cx = (int)roundf(icon_x) + size_i / 2;
-            tooltip_top = (int)floorf(top);
+            tooltip_main = vert ? ((int)roundf(icon_y) + size_i / 2) : ((int)roundf(icon_x) + size_i / 2);
+            tooltip_cross = right_mode ? (int)floorf(icon_x) : (left_mode ? (int)ceilf(icon_x + size_f) : (int)floorf(icon_y));
         }
 
-        x += cell;
-        if (!apps_done) g_fixed_zone_right = (int)round(x);
+        pos += cell;
+        if (!apps_done) g_fixed_zone_right = (int)round(pos);
     }
-    if (!apps_done) g_fixed_zone_right = (int)round(x + gap_px(g_item_count));
+    if (!apps_done) g_fixed_zone_right = (int)round(pos + gap_px(g_item_count));
 
     for (int s = sep_used; s < k_max_separators; s++) {
         as_visual_set_visible(g_sep_visuals[s], FALSE);
@@ -901,7 +1010,8 @@ static void commit_visual_layout(void)
             float ts = g_icon_tex_px > 0 ? (lw / (float)g_icon_tex_px) : 1.0f;
             as_visual_set_opacity(g_leaving_visuals[l], g_leaving[l].alpha);
             as_visual_set_transform(g_leaving_visuals[l],
-                (float)g_leaving[l].rc.left, (float)g_leaving[l].rc.top + hide_shift, ts, ts);
+                (float)g_leaving[l].rc.left + hide_dx,
+                (float)g_leaving[l].rc.top + hide_dy, ts, ts);
             as_visual_set_visible(g_leaving_visuals[l], TRUE);
         } else if (g_leaving_visuals[l]) {
             as_visual_set_visible(g_leaving_visuals[l], FALSE);
@@ -928,17 +1038,17 @@ static void commit_visual_layout(void)
     }
     if (g_drop_notice[0] && g_hide_t < 0.5f) {
         tooltip_text = g_drop_notice;
-        tooltip_cx = g_dimensions.cx / 2;
-        tooltip_top = icon_floor - px(g_icon_size);
+        tooltip_main = dim_main / 2;
+        tooltip_cross = left_mode ? (icon_floor + px(g_icon_size)) : (icon_floor - px(g_icon_size));
     }
     if (g_pin_limit_notice && g_hide_t < 0.5f) {
         tooltip_text = L"Dock \u5DF2\u6EE1\uFF0848 \u4E2A\uFF09";
-        tooltip_cx = g_dimensions.cx / 2;
-        tooltip_top = icon_floor - px(g_icon_size);
+        tooltip_main = dim_main / 2;
+        tooltip_cross = left_mode ? (icon_floor + px(g_icon_size)) : (icon_floor - px(g_icon_size));
     }
-    update_tooltip_visual(tooltip_text, tooltip_cx, tooltip_top);
+    update_tooltip_visual(tooltip_text, tooltip_main, tooltip_cross);
     {
-        RECT tray_rc = { tray_left, tray_top, tray_left + tray_w, bottom };
+        RECT tray_rc = { tray_left, tray_top, tray_right, tray_bottom };
         sync_input_region(&tray_rc, (int)hide_shift);
     }
     as_window_commit(g_win);
@@ -1022,6 +1132,29 @@ void as_dock_view_configure(int icon_size, BOOL mag_enabled, double mag_max_scal
     if (!g_auto_hide && (g_hidden_target || g_hide_t > 0.0f)) {
         as_dock_view_set_hidden(FALSE);
     }
+}
+
+void as_dock_view_set_position(AsDockPosition position)
+{
+    AsDockPosition next = (position == AS_DOCK_POS_LEFT || position == AS_DOCK_POS_RIGHT)
+        ? position : AS_DOCK_POS_BOTTOM;
+    if (g_position == next) return;
+    g_position = next;
+    g_theme_dirty = TRUE;
+    g_plate_dirty = TRUE;
+    g_spot_d = 0;
+    g_hovering = FALSE;
+    clear_hover();
+    for (int i = 0; i < g_item_count; i++) {
+        g_scale[i] = 1.0f;
+        g_target[i] = 1.0f;
+    }
+    for (int l = 0; l < k_max_leaving; l++) g_leaving[l].active = FALSE;
+}
+
+AsDockPosition as_dock_view_get_position(void)
+{
+    return g_position;
 }
 
 static void build_item_bitmap_key(const AsDockItem *it, wchar_t *out_key, size_t cap)
@@ -1197,7 +1330,8 @@ void as_dock_view_layout(HWND window, const RECT *work, UINT new_dpi, BOOL new_d
     g_animate = animations;
     g_topmost_hidden = FALSE;
 
-    int avail = work->right - work->left;
+    BOOL vert = is_vertical();
+    int avail = vert ? (work->bottom - work->top) : (work->right - work->left);
     int fitted_icon = g_configured_icon_size;
     while (fitted_icon > 20) {
         g_icon_size = fitted_icon;
@@ -1214,13 +1348,25 @@ void as_dock_view_layout(HWND window, const RECT *work, UINT new_dpi, BOOL new_d
         g_theme_dirty = TRUE;
     }
 
-    int desired = (int)total_width(TRUE) + px(360);
-    int width = avail < desired ? avail : desired;
-    /* Room for magnified icon + 40% launch bounce + tooltip pill above */
-    AsDockMetrics configured;
-    as_dock_metrics(g_configured_icon_size, g_padding, g_mag_max_scale, &configured);
-    int height = px(configured.window_h);
-    g_origin = (POINT){ work->left + (avail - width) / 2, work->bottom - height };
+    int width, height;
+    if (vert) {
+        int desired_h = (int)total_width(TRUE) + px(360);
+        height = avail < desired_h ? avail : desired_h;
+        int avail_w = work->right - work->left;
+        int desired_w = px(as_dock_window_depth(g_configured_icon_size, g_padding, g_mag_max_scale, g_position));
+        width = (avail_w > 0 && avail_w < desired_w) ? avail_w : desired_w;
+        g_origin = is_right()
+            ? (POINT){ work->right - width, work->top + (avail - height) / 2 }
+            : (POINT){ work->left, work->top + (avail - height) / 2 };
+    } else {
+        int desired = (int)total_width(TRUE) + px(360);
+        width = avail < desired ? avail : desired;
+        /* Room for magnified icon + 40% launch bounce + tooltip pill above */
+        AsDockMetrics configured;
+        as_dock_metrics(g_configured_icon_size, g_padding, g_mag_max_scale, &configured);
+        height = px(configured.window_h);
+        g_origin = (POINT){ work->left + (avail - width) / 2, work->bottom - height };
+    }
     g_dimensions = (SIZE){ width, height };
 
     RECT place_rc = { g_origin.x, g_origin.y, g_origin.x + width, g_origin.y + height };
@@ -1242,14 +1388,23 @@ BOOL as_dock_view_nchit(int client_x, int client_y)
     if (g_dragging) return TRUE;
     if (g_external_drag && as_dock_view_external_drag_hit((POINT){ client_x, client_y })) return TRUE;
 
-    /* When auto-hidden, only a 3 logical px hot strip along the bottom edge accepts pointer entry */
+    /* When auto-hidden, only a 3 logical px hot strip along the docked edge accepts pointer entry */
     if (g_hide_t > 0.5f) {
-        int hot_h = px(3);
-        if (hot_h < 3) hot_h = 3;
-        if (client_y < g_dimensions.cy - hot_h || client_y > g_dimensions.cy) return FALSE;
-        double bw = total_width(TRUE) + (double)px(48);
-        double bleft = ((double)g_dimensions.cx - bw) * 0.5;
-        return (double)client_x >= bleft && (double)client_x <= bleft + bw;
+        int hot_t = px(3);
+        if (hot_t < 3) hot_t = 3;
+        double bspan = total_width(TRUE) + (double)px(48);
+        if (is_vertical()) {
+            if (is_right()) {
+                if (client_x < g_dimensions.cx - hot_t || client_x > g_dimensions.cx) return FALSE;
+            } else {
+                if (client_x < 0 || client_x > hot_t) return FALSE;
+            }
+            double btop = ((double)g_dimensions.cy - bspan) * 0.5;
+            return (double)client_y >= btop && (double)client_y <= btop + bspan;
+        }
+        if (client_y < g_dimensions.cy - hot_t || client_y > g_dimensions.cy) return FALSE;
+        double bleft = ((double)g_dimensions.cx - bspan) * 0.5;
+        return (double)client_x >= bleft && (double)client_x <= bleft + bspan;
     }
     return as_window_hit_test(g_win, (POINT){ client_x, client_y }, NULL) >= 0;
 }
@@ -1280,33 +1435,36 @@ static void zone_range(BOOL files_zone, int *out_first, int *out_count)
     *out_count = count;
 }
 
-static int zone_index_at_base(int client_x, BOOL files_zone)
+static int zone_index_at_base(int client_main, BOOL files_zone)
 {
     double bw = total_width(TRUE);
-    double x = ((double)g_dimensions.cx - bw) * 0.5 + (double)inset_px();
+    int dim_main = is_vertical() ? g_dimensions.cy : g_dimensions.cx;
+    double pos = ((double)dim_main - bw) * 0.5 + (double)inset_px();
     int zone_idx = 0;
 
     for (int slot = 0; slot < g_item_count; slot++) {
         int idx = g_order[slot];
-        if (g_items[idx].separator_before) x += (double)px(k_trash_gap);
+        if (g_items[idx].separator_before) pos += (double)px(k_trash_gap);
         double cell = width_at_slot(slot, TRUE);
         if (in_zone(&g_items[idx], files_zone) && !(g_dragging && idx == g_drag_item) &&
-            x + cell * 0.5 < (double)client_x) {
+            pos + cell * 0.5 < (double)client_main) {
             zone_idx++;
         }
-        x += cell;
+        pos += cell;
     }
     return zone_idx;
 }
 
-static int rendered_zone_index(int client_x, BOOL files_zone)
+static int rendered_zone_index(int client_main, BOOL files_zone)
 {
     int index = 0;
+    BOOL vert = is_vertical();
     for (int slot = 0; slot < g_item_count; slot++) {
         int idx = g_order[slot];
         if (!in_zone(&g_items[idx], files_zone) || (g_dragging && idx == g_drag_item)) continue;
         const RECT *icon = &g_item_icon_rc[idx];
-        if (client_x < (icon->left + icon->right) / 2) break;
+        int center = vert ? ((icon->top + icon->bottom) / 2) : ((icon->left + icon->right) / 2);
+        if (client_main < center) break;
         index++;
     }
     return index;
@@ -1319,17 +1477,19 @@ int as_dock_view_pin_index_at(int client_x)
 
 int as_dock_view_pin_drop_index(POINT pt, BOOL fixed_only)
 {
+    int main_pt = is_vertical() ? pt.y : pt.x;
     if (!g_win || g_hide_t > 0.5f || !PtInRect(&g_pin_tray_rect, pt) ||
-        (fixed_only && pt.x > g_fixed_zone_right)) return -1;
-    return rendered_zone_index(pt.x, FALSE);
+        (fixed_only && main_pt > g_fixed_zone_right)) return -1;
+    return rendered_zone_index(main_pt, FALSE);
 }
 
 int as_dock_view_zone_drop_index(POINT pt, BOOL files_zone, BOOL *out_outside)
 {
+    int main_pt = is_vertical() ? pt.y : pt.x;
     if (out_outside) *out_outside = FALSE;
     if (!g_win || g_item_count <= 0) return -1;
-    if (out_outside) *out_outside = files_zone ? pt.x < g_files_zone_left : pt.x > g_fixed_zone_right;
-    return rendered_zone_index(pt.x, files_zone);
+    if (out_outside) *out_outside = files_zone ? main_pt < g_files_zone_left : main_pt > g_fixed_zone_right;
+    return rendered_zone_index(main_pt, files_zone);
 }
 
 static void apply_gap_targets(void)
@@ -1401,12 +1561,23 @@ void as_dock_view_set_drop_notice(const wchar_t *text)
 BOOL as_dock_view_external_drag_hit(POINT pt)
 {
     if (!g_win) return FALSE;
-    int hot_h = px(3);
-    if (hot_h < 3) hot_h = 3;
-    double bw = total_width(TRUE) + (double)px(48);
-    double bleft = ((double)g_dimensions.cx - bw) * 0.5;
-    if (pt.y >= g_dimensions.cy - hot_h && pt.y <= g_dimensions.cy &&
-        (double)pt.x >= bleft && (double)pt.x <= bleft + bw) return TRUE;
+    int hot_t = px(3);
+    if (hot_t < 3) hot_t = 3;
+    double bspan = total_width(TRUE) + (double)px(48);
+    if (is_vertical()) {
+        double btop = ((double)g_dimensions.cy - bspan) * 0.5;
+        BOOL in_hot_x = is_right() ? (pt.x >= g_dimensions.cx - hot_t && pt.x <= g_dimensions.cx) : (pt.x >= 0 && pt.x <= hot_t);
+        if (in_hot_x && (double)pt.y >= btop && (double)pt.y <= btop + bspan) return TRUE;
+        if (g_hide_t > 0.5f) return FALSE;
+        RECT rc = g_pin_tray_rect;
+        InflateRect(&rc, px(24), px(48));
+        if (is_right()) rc.right = g_dimensions.cx;
+        else rc.left = 0;
+        return PtInRect(&rc, pt);
+    }
+    double bleft = ((double)g_dimensions.cx - bspan) * 0.5;
+    if (pt.y >= g_dimensions.cy - hot_t && pt.y <= g_dimensions.cy &&
+        (double)pt.x >= bleft && (double)pt.x <= bleft + bspan) return TRUE;
     if (g_hide_t > 0.5f) return FALSE;
     RECT rc = g_pin_tray_rect;
     InflateRect(&rc, px(48), px(24));
@@ -1498,9 +1669,17 @@ void as_dock_view_move(HWND window, int x, int y)
             as_dock_view_set_pin_drop_hint(as_dock_view_pin_drop_index((POINT){ x, y }, TRUE));
             return;
         }
-        int tray_h = px(g_metrics.plate_h);
-        int tray_top = g_dimensions.cy - px(g_metrics.bottom_gap) - tray_h;
-        g_drag_removing = (y < tray_top - px(k_remove_distance_dp));
+        if (is_right()) {
+            int tray_left = g_dimensions.cx - px(g_metrics.bottom_gap) - px(g_metrics.plate_h);
+            g_drag_removing = (x < tray_left - px(k_remove_distance_dp));
+        } else if (is_left()) {
+            int tray_right = px(g_metrics.bottom_gap) + px(g_metrics.plate_h);
+            g_drag_removing = (x > tray_right + px(k_remove_distance_dp));
+        } else {
+            int tray_h = px(g_metrics.plate_h);
+            int tray_top = g_dimensions.cy - px(g_metrics.bottom_gap) - tray_h;
+            g_drag_removing = (y < tray_top - px(k_remove_distance_dp));
+        }
 
         if (!g_drag_removing) {
             /* Live reorder stays inside the dragged item's own zone */
@@ -1511,7 +1690,7 @@ void as_dock_view_move(HWND window, int x, int y)
             }
             int zone_first = 0, zone_count = 0;
             zone_range(files_zone, &zone_first, &zone_count);
-            int rel = zone_index_at_base(x, files_zone);
+            int rel = zone_index_at_base(is_vertical() ? y : x, files_zone);
             if (rel >= zone_count) rel = zone_count - 1;
             if (rel < 0) rel = 0;
             int target_slot = zone_first + rel;
@@ -1534,7 +1713,7 @@ void as_dock_view_move(HWND window, int x, int y)
     int hit = g_hide_t > 0.5f ? -1 : as_window_hit_test(g_win, (POINT){ x, y }, NULL);
     g_hovered = (hit >= 0 && hit < g_item_count) ? hit : -1;
     g_hovering_separator = FALSE;
-    g_pointer_x = (double)x;
+    g_pointer_x = (double)(is_vertical() ? y : x);
     if (g_spot_enabled && !g_animate) step_spot(0.0f, NULL);
 
     if (g_hovered >= 0 || (g_mag_enabled && !g_external_drag && hit == AS_DOCK_HIT_TRAY)) {
@@ -1706,6 +1885,7 @@ void as_dock_view_stop_bounce(const wchar_t *key)
     if (!fx || fx->kind != FX_BOUNCING) return;
 
     if (!g_animate) {
+        fx->offset_x = 0.0f;
         fx->offset_y = 0.0f;
         for (int i = 0; i < g_fx_count; i++) {
             if (&g_fx[i] == fx) { remove_fx_at(i); break; }
@@ -1721,7 +1901,7 @@ void as_dock_view_stop_bounce(const wchar_t *key)
     if (rem < 0.06f) rem = 0.06f;
 
     fx->kind = FX_BOUNCE_LANDING;
-    fx->land_start_y = fx->offset_y;
+    fx->land_start_y = is_vertical() ? fx->offset_x : fx->offset_y;
     fx->land_duration = rem;
     fx->land_elapsed = 0.0f;
     g_animating = TRUE;
@@ -1856,8 +2036,15 @@ BOOL as_dock_view_item_menu_anchor(HWND window, int item_index, POINT *out_scree
     if (!window || !out_screen_pt || item_index < 0 || item_index >= g_item_count) return FALSE;
     RECT rc = g_item_icon_rc[item_index];
     if (rc.right <= rc.left) return FALSE;
-    POINT pt = { (rc.left + rc.right) / 2, rc.top - px(6) };
-    if (pt.y < 0) pt.y = 0;
+    POINT pt;
+    if (is_left()) {
+        pt = (POINT){ rc.right + px(8), rc.top };
+    } else if (is_right()) {
+        pt = (POINT){ rc.left - px(8), rc.top };
+    } else {
+        pt = (POINT){ (rc.left + rc.right) / 2, rc.top - px(6) };
+        if (pt.y < 0) pt.y = 0;
+    }
     ClientToScreen(window, &pt);
     *out_screen_pt = pt;
     return TRUE;
@@ -1868,7 +2055,8 @@ BOOL as_dock_view_item_menu_anchor(HWND window, int item_index, POINT *out_scree
 static void step_fx(float dt, BOOL *inout_moving)
 {
     static const float k_shake_dp[7] = { 0.0f, -7.0f, 7.0f, -5.0f, 5.0f, -2.0f, 0.0f };
-    float bounce_h = -(float)px(g_icon_size) * 0.40f;
+    BOOL vert = is_vertical();
+    float bounce_amp = (is_left() ? 1.0f : -1.0f) * (float)px(g_icon_size) * 0.40f;
 
     int i = 0;
     while (i < g_fx_count) {
@@ -1888,24 +2076,26 @@ static void step_fx(float dt, BOOL *inout_moving)
             if (fx->kind == FX_BOUNCING && fx->elapsed >= 8.0f) {
                 /* PRD A6: hard stop at 8 s */
                 fx->kind = FX_BOUNCE_LANDING;
-                fx->land_start_y = fx->offset_y;
+                fx->land_start_y = vert ? fx->offset_x : fx->offset_y;
                 fx->land_duration = 0.14f;
                 fx->land_elapsed = 0.0f;
-            } else if (g_animate) {
-                float phase = fmodf(fx->elapsed, 0.50f);
-                if (phase < 0.25f) {
-                    float u = phase / 0.25f;
-                    float ease_out = 1.0f - (1.0f - u) * (1.0f - u);
-                    fx->offset_y = bounce_h * ease_out;
-                } else {
-                    float u = (phase - 0.25f) / 0.25f;
-                    float ease_in = 1.0f - u * u;
-                    fx->offset_y = bounce_h * ease_in;
-                }
             } else {
-                fx->offset_y = 0.0f;
+                float disp = 0.0f;
+                if (g_animate) {
+                    float phase = fmodf(fx->elapsed, 0.50f);
+                    if (phase < 0.25f) {
+                        float u = phase / 0.25f;
+                        float ease_out = 1.0f - (1.0f - u) * (1.0f - u);
+                        disp = bounce_amp * ease_out;
+                    } else {
+                        float u = (phase - 0.25f) / 0.25f;
+                        float ease_in = 1.0f - u * u;
+                        disp = bounce_amp * ease_in;
+                    }
+                }
+                fx->offset_x = vert ? disp : 0.0f;
+                fx->offset_y = vert ? 0.0f : disp;
             }
-            fx->offset_x = 0.0f;
             *inout_moving = TRUE;
             i++;
         } else if (fx->kind == FX_BOUNCE_LANDING) {
@@ -1915,8 +2105,9 @@ static void step_fx(float dt, BOOL *inout_moving)
             } else {
                 float u = fx->land_elapsed / fx->land_duration;
                 float ease = 1.0f - u * u;
-                fx->offset_y = fx->land_start_y * ease;
-                fx->offset_x = 0.0f;
+                float disp = fx->land_start_y * ease;
+                fx->offset_x = vert ? disp : 0.0f;
+                fx->offset_y = vert ? 0.0f : disp;
                 *inout_moving = TRUE;
                 i++;
             }
@@ -1929,8 +2120,9 @@ static void step_fx(float dt, BOOL *inout_moving)
             } else {
                 float frac = (fx->elapsed - (float)seg * seg_dur) / seg_dur;
                 float dp = k_shake_dp[seg] + (k_shake_dp[seg + 1] - k_shake_dp[seg]) * frac;
-                fx->offset_x = dp * ((float)g_dpi / 96.0f);
-                fx->offset_y = 0.0f;
+                float disp = dp * ((float)g_dpi / 96.0f);
+                fx->offset_x = vert ? 0.0f : disp;
+                fx->offset_y = vert ? disp : 0.0f;
                 *inout_moving = TRUE;
                 i++;
             }
@@ -2207,6 +2399,8 @@ BOOL as_dock_view_selftest(HWND window, const RECT *work)
     BOOL orig_anim = g_animate;
     BOOL orig_auto_hide = g_auto_hide;
     BOOL orig_mag = g_mag_enabled;
+    AsDockPosition orig_pos = g_position;
+    as_dock_view_set_position(AS_DOCK_POS_BOTTOM);
 
     /* 1. R-AC4 & A-AC9: Verify 100% DPI & 150% DPI layout + hit-testing + click-through */
     UINT test_dpis[2] = { 96, 144 };
@@ -2315,6 +2509,111 @@ BOOL as_dock_view_selftest(HWND window, const RECT *work)
     as_dock_view_leave(window);
     if (as_dock_view_is_animating() || g_scale[0] != 1.0f) return FALSE;
 
+    /* 7. Left-side Dock: vertical layout, right-ward magnification/tooltip/bounce & left-edge hot strip */
+    as_dock_view_set_position(AS_DOCK_POS_LEFT);
+    as_dock_view_layout(window, work, orig_dpi, orig_dark, TRUE);
+    if (g_origin.x != work->left) return FALSE;
+    if ((g_pin_tray_rect.bottom - g_pin_tray_rect.top) <= (g_pin_tray_rect.right - g_pin_tray_rect.left)) return FALSE;
+    if (as_dock_view_nchit(g_dimensions.cx - 4, 4)) return FALSE;
+
+    int probe_x = px(g_metrics.bottom_gap + g_metrics.icon_floor) + px(g_icon_size) / 2;
+    int first_cy = -1;
+    for (int y = 0; y < g_dimensions.cy; y += 2) {
+        if (as_dock_view_hit(probe_x, y) == 0) {
+            first_cy = y + px(g_icon_size) / 2;
+            break;
+        }
+    }
+    if (first_cy < 0 || !as_dock_view_nchit(probe_x, first_cy)) return FALSE;
+
+    RECT left_item_rc = {0};
+    POINT left_menu_pt = {0};
+    if (!as_dock_view_item_screen_rect(window, 0, &left_item_rc) ||
+        !as_dock_view_item_menu_anchor(window, 0, &left_menu_pt) ||
+        left_menu_pt.x <= left_item_rc.right) return FALSE;
+
+    as_dock_view_move(window, probe_x, first_cy);
+    for (int frame = 0; frame < 30 && as_dock_view_is_animating(); frame++) as_dock_view_step(0.016);
+    BOOL left_mag_ok = (g_hovered == 0 && g_scale[0] > 1.7f && g_scale[1] > 1.0f && g_scale[1] < g_scale[0] &&
+        g_tooltip_on && g_tooltip_rc.left > g_item_icon_rc[0].right);
+    as_dock_view_leave(window);
+    for (int frame = 0; frame < 30 && as_dock_view_is_animating(); frame++) as_dock_view_step(0.016);
+    if (!left_mag_ok || g_scale[0] != 1.0f) return FALSE;
+
+    as_dock_view_start_bounce(k0);
+    for (int f = 0; f < 15; f++) as_dock_view_step(0.016);
+    const ItemFx *fx_left = find_fx(k0);
+    BOOL left_bounce_ok = (fx_left != NULL && fx_left->offset_x > (float)px(g_icon_size) * 0.25f &&
+        fabsf(fx_left->offset_y) < 0.01f);
+    as_dock_view_stop_bounce(k0);
+    for (int f = 0; f < 40 && as_dock_view_is_animating(); f++) as_dock_view_step(0.016);
+    if (!left_bounce_ok || as_dock_view_is_bouncing()) return FALSE;
+
+    g_auto_hide = TRUE;
+    as_dock_view_set_hidden(TRUE);
+    for (int f = 0; f < 25 && as_dock_view_is_animating(); f++) as_dock_view_step(0.016);
+    BOOL left_hidden_ok = as_dock_view_is_hidden() &&
+        !as_dock_view_nchit(probe_x, first_cy) &&
+        as_dock_view_nchit(0, g_dimensions.cy / 2);
+    as_dock_view_set_hidden(FALSE);
+    for (int f = 0; f < 25 && as_dock_view_is_animating(); f++) as_dock_view_step(0.016);
+    BOOL left_revealed_ok = !as_dock_view_is_hidden() && as_dock_view_nchit(probe_x, first_cy);
+    g_auto_hide = orig_auto_hide;
+    if (!left_hidden_ok || !left_revealed_ok) return FALSE;
+
+    /* 8. Right-side Dock: vertical layout, left-ward magnification/tooltip/bounce & right-edge hot strip */
+    as_dock_view_set_position(AS_DOCK_POS_RIGHT);
+    as_dock_view_layout(window, work, orig_dpi, orig_dark, TRUE);
+    if (g_origin.x + g_dimensions.cx != work->right) return FALSE;
+    if ((g_pin_tray_rect.bottom - g_pin_tray_rect.top) <= (g_pin_tray_rect.right - g_pin_tray_rect.left)) return FALSE;
+    if (as_dock_view_nchit(4, 4)) return FALSE;
+
+    int rprobe_x = g_dimensions.cx - px(g_metrics.bottom_gap + g_metrics.icon_floor) - px(g_icon_size) / 2;
+    int rfirst_cy = -1;
+    for (int y = 0; y < g_dimensions.cy; y += 2) {
+        if (as_dock_view_hit(rprobe_x, y) == 0) {
+            rfirst_cy = y + px(g_icon_size) / 2;
+            break;
+        }
+    }
+    if (rfirst_cy < 0 || !as_dock_view_nchit(rprobe_x, rfirst_cy)) return FALSE;
+
+    RECT right_item_rc = {0};
+    POINT right_menu_pt = {0};
+    if (!as_dock_view_item_screen_rect(window, 0, &right_item_rc) ||
+        !as_dock_view_item_menu_anchor(window, 0, &right_menu_pt) ||
+        right_menu_pt.x >= right_item_rc.left) return FALSE;
+
+    as_dock_view_move(window, rprobe_x, rfirst_cy);
+    for (int frame = 0; frame < 30 && as_dock_view_is_animating(); frame++) as_dock_view_step(0.016);
+    BOOL right_mag_ok = (g_hovered == 0 && g_scale[0] > 1.7f && g_scale[1] > 1.0f && g_scale[1] < g_scale[0] &&
+        g_tooltip_on && g_tooltip_rc.right < g_item_icon_rc[0].left);
+    as_dock_view_leave(window);
+    for (int frame = 0; frame < 30 && as_dock_view_is_animating(); frame++) as_dock_view_step(0.016);
+    if (!right_mag_ok || g_scale[0] != 1.0f) return FALSE;
+
+    as_dock_view_start_bounce(k0);
+    for (int f = 0; f < 15; f++) as_dock_view_step(0.016);
+    const ItemFx *fx_right = find_fx(k0);
+    BOOL right_bounce_ok = (fx_right != NULL && fx_right->offset_x < -(float)px(g_icon_size) * 0.25f &&
+        fabsf(fx_right->offset_y) < 0.01f);
+    as_dock_view_stop_bounce(k0);
+    for (int f = 0; f < 40 && as_dock_view_is_animating(); f++) as_dock_view_step(0.016);
+    if (!right_bounce_ok || as_dock_view_is_bouncing()) return FALSE;
+
+    g_auto_hide = TRUE;
+    as_dock_view_set_hidden(TRUE);
+    for (int f = 0; f < 25 && as_dock_view_is_animating(); f++) as_dock_view_step(0.016);
+    BOOL right_hidden_ok = as_dock_view_is_hidden() &&
+        !as_dock_view_nchit(rprobe_x, rfirst_cy) &&
+        as_dock_view_nchit(g_dimensions.cx - 1, g_dimensions.cy / 2);
+    as_dock_view_set_hidden(FALSE);
+    for (int f = 0; f < 25 && as_dock_view_is_animating(); f++) as_dock_view_step(0.016);
+    BOOL right_revealed_ok = !as_dock_view_is_hidden() && as_dock_view_nchit(rprobe_x, rfirst_cy);
+    g_auto_hide = orig_auto_hide;
+    if (!right_hidden_ok || !right_revealed_ok) return FALSE;
+
+    as_dock_view_set_position(orig_pos);
     as_dock_view_layout(window, work, orig_dpi, orig_dark, orig_anim);
     return TRUE;
 }
@@ -2359,6 +2658,7 @@ int as_dock_view_surface_selftest(HWND window, const RECT *work)
     AsSurfaceStyle orig_style = g_style;
     AsSurfaceEnv orig_env = g_env;
     BOOL orig_style_set = g_style_set;
+    AsDockPosition orig_pos = g_position;
     int orig_icon = g_configured_icon_size;
     double orig_mag = g_mag_max_scale;
     AsDockPadding orig_pad = g_padding;
@@ -2367,6 +2667,7 @@ int as_dock_view_surface_selftest(HWND window, const RECT *work)
     BOOL orig_anim = g_animate;
     int rc = 0;
 
+    as_dock_view_set_position(AS_DOCK_POS_BOTTOM);
     AsSurfaceEnv env;
     as_surface_env_defaults(&env, dark);
     AsSurfaceStyle base_style;
@@ -2463,6 +2764,7 @@ int as_dock_view_surface_selftest(HWND window, const RECT *work)
 
     if (base_rgn) DeleteObject(base_rgn);
     g_style_set = FALSE;
+    as_dock_view_set_position(orig_pos);
     as_dock_view_set_surface(orig_style_set ? &orig_style : NULL, orig_style_set ? &orig_env : NULL);
     as_dock_view_layout(window, work, dpi, dark, orig_anim);
     if (!was_visible) {
@@ -2509,5 +2811,6 @@ void as_dock_view_shutdown(void)
     g_fx_count = 0;
     g_dragging = FALSE;
     g_dimensions = (SIZE){0};
+    g_position = AS_DOCK_POS_BOTTOM;
     clear_hover();
 }

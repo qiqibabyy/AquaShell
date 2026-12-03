@@ -468,3 +468,157 @@ test "A6 floating menu bar is opt-in and its settings round-trip" {
     try testing.expect(cfg.menu_bar.floating != 0);
     try testing.expectEqual(@as(c_int, 12), cfg.appearance.menu_bar.corner_radius);
 }
+
+test "dock position supports bottom, left, right, avoidDesktopIcons, and computes vertical window depth" {
+    try testing.expectEqual(@as(c_uint, c.AS_DOCK_POS_BOTTOM), c.as_dock_position_from_name("bottom"));
+    try testing.expectEqual(@as(c_uint, c.AS_DOCK_POS_LEFT), c.as_dock_position_from_name("left"));
+    try testing.expectEqual(@as(c_uint, c.AS_DOCK_POS_LEFT), c.as_dock_position_from_name("LEFT"));
+    try testing.expectEqual(@as(c_uint, c.AS_DOCK_POS_RIGHT), c.as_dock_position_from_name("right"));
+    try testing.expectEqual(@as(c_uint, c.AS_DOCK_POS_RIGHT), c.as_dock_position_from_name("Right"));
+    try testing.expectEqual(@as(c_uint, c.AS_DOCK_POS_BOTTOM), c.as_dock_position_from_name("top"));
+    try testing.expectEqual(@as(c_uint, c.AS_DOCK_POS_BOTTOM), c.as_dock_position_from_name(null));
+    try testing.expectEqualStrings("bottom", std.mem.sliceTo(c.as_dock_position_name(c.AS_DOCK_POS_BOTTOM), 0));
+    try testing.expectEqualStrings("left", std.mem.sliceTo(c.as_dock_position_name(c.AS_DOCK_POS_LEFT), 0));
+    try testing.expectEqualStrings("right", std.mem.sliceTo(c.as_dock_position_name(c.AS_DOCK_POS_RIGHT), 0));
+
+    var m: c.AsDockMetrics = undefined;
+    c.as_dock_metrics(48, c.AS_DOCK_PADDING_STANDARD, 1.8, &m);
+    try testing.expectEqual(m.window_h, c.as_dock_window_depth(48, c.AS_DOCK_PADDING_STANDARD, 1.8, c.AS_DOCK_POS_BOTTOM));
+    const left_d = c.as_dock_window_depth(48, c.AS_DOCK_PADDING_STANDARD, 1.8, c.AS_DOCK_POS_LEFT);
+    const right_d = c.as_dock_window_depth(48, c.AS_DOCK_PADDING_STANDARD, 1.8, c.AS_DOCK_POS_RIGHT);
+    try testing.expect(left_d > m.window_h and left_d == right_d);
+
+    const cfg = try testing.allocator.create(c.AsConfig);
+    defer testing.allocator.destroy(cfg);
+    const reparsed = try testing.allocator.create(c.AsConfig);
+    defer testing.allocator.destroy(reparsed);
+
+    c.as_config_init_defaults(cfg);
+    try testing.expect(cfg.dock.avoid_desktop_icons != 0);
+    try testing.expectEqual(@as(c.BOOL, 0), cfg.dock.auto_arrange_new_icons_right);
+
+    const right_json =
+        \\{ "dock": { "position": "RIGHT", "avoidDesktopIcons": false, "autoArrangeNewIconsRight": true } }
+    ;
+    try testing.expect(c.as_config_parse_json(right_json.ptr, right_json.len, cfg) != 0);
+    try testing.expectEqualStrings("right", std.mem.sliceTo(&cfg.dock.position, 0));
+    try testing.expectEqual(@as(c.BOOL, 0), cfg.dock.avoid_desktop_icons);
+    try testing.expect(cfg.dock.auto_arrange_new_icons_right != 0);
+
+    const n = c.as_config_serialize_json(cfg, null, 0);
+    const buf = try testing.allocator.alloc(u8, n + 1);
+    defer testing.allocator.free(buf);
+    try testing.expectEqual(n, c.as_config_serialize_json(cfg, buf.ptr, buf.len));
+    try testing.expect(std.mem.indexOf(u8, buf[0..n], "\"position\": \"right\"") != null);
+    try testing.expect(std.mem.indexOf(u8, buf[0..n], "\"avoidDesktopIcons\": false") != null);
+    try testing.expect(std.mem.indexOf(u8, buf[0..n], "\"autoArrangeNewIconsRight\": true") != null);
+    try testing.expect(c.as_config_parse_json(buf.ptr, n, reparsed) != 0);
+    try testing.expectEqualStrings("right", std.mem.sliceTo(&reparsed.dock.position, 0));
+    try testing.expectEqual(@as(c.BOOL, 0), reparsed.dock.avoid_desktop_icons);
+    try testing.expect(reparsed.dock.auto_arrange_new_icons_right != 0);
+
+    const bogus_json =
+        \\{ "dock": { "position": "top" } }
+    ;
+    try testing.expect(c.as_config_parse_json(bogus_json.ptr, bogus_json.len, reparsed) != 0);
+    try testing.expectEqualStrings("bottom", std.mem.sliceTo(&reparsed.dock.position, 0));
+}
+
+test "desktop icon planners avoid left dock without collisions, arrange right macOS-style, and round-trip shifts" {
+    const mon = c.RECT{ .left = 0, .top = 0, .right = 1920, .bottom = 1080 };
+    var items: [4]c.AsDesktopIconPos = std.mem.zeroes([4]c.AsDesktopIconPos);
+    support.setWide(&items[0].id, "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
+    items[0].x = 20;
+    items[0].y = 40;
+    support.setWide(&items[1].id, "C:\\Users\\Alice\\Desktop\\文档");
+    items[1].x = 100;
+    items[1].y = 40;
+    support.setWide(&items[2].id, "C:\\Users\\Alice\\Desktop\\Notes.lnk");
+    items[2].x = 600;
+    items[2].y = 40;
+    support.setWide(&items[3].id, "C:\\Users\\Alice\\Desktop\\Secondary.lnk");
+    items[3].x = -500;
+    items[3].y = 40;
+
+    var next_pos: [4]c.AsDesktopIconPos = undefined;
+    var moved: [4]c.BOOL = undefined;
+    // safe_left = 96, cell_w = 80 -> item[0] shifts +80 to 100, colliding with item[1] which cascades to 180
+    const n_avoid = c.as_desktop_icons_plan_left_avoidance(&items, 4, mon, 96, 80, 100, &next_pos, &moved);
+    try testing.expectEqual(@as(c_int, 2), n_avoid);
+    try testing.expect(moved[0] != 0 and next_pos[0].x >= 96);
+    try testing.expect(moved[1] != 0 and next_pos[1].x >= 180);
+    try testing.expect(moved[2] == 0 and next_pos[2].x == 600);
+    try testing.expect(moved[3] == 0 and next_pos[3].x == -500);
+
+    // Serialize & parse shift records
+    var shifts: [2]c.AsDesktopIconShift = std.mem.zeroes([2]c.AsDesktopIconShift);
+    shifts[0] = .{ .id = items[0].id, .orig_x = items[0].x, .orig_y = items[0].y, .moved_x = next_pos[0].x, .moved_y = next_pos[0].y };
+    shifts[1] = .{ .id = items[1].id, .orig_x = items[1].x, .orig_y = items[1].y, .moved_x = next_pos[1].x, .moved_y = next_pos[1].y };
+    var json_buf: [2048]u8 = undefined;
+    const jlen = c.as_desktop_icons_serialize_shifts(&shifts, 2, &json_buf, json_buf.len);
+    try testing.expect(jlen > 20 and jlen < json_buf.len);
+
+    var parsed: [4]c.AsDesktopIconShift = undefined;
+    const plen = c.as_desktop_icons_parse_shifts(&json_buf, jlen, &parsed, 4);
+    try testing.expectEqual(@as(c_int, 2), plen);
+    try testing.expectEqualSlices(u16, L("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"), std.mem.sliceTo(&parsed[0].id, 0));
+    try testing.expectEqualSlices(u16, L("C:\\Users\\Alice\\Desktop\\文档"), std.mem.sliceTo(&parsed[1].id, 0));
+    try testing.expectEqual(@as(c_int, 20), parsed[0].orig_x);
+    try testing.expectEqual(next_pos[1].x, parsed[1].moved_x);
+
+    // Simulate user manually dragging item[1] elsewhere; non-forced restore must keep user's new pos
+    var cur = next_pos;
+    cur[1].x = 900;
+    cur[1].y = 300;
+    var restored_pos: [4]c.AsDesktopIconPos = undefined;
+    var restored_moved: [4]c.BOOL = undefined;
+    const n_rest = c.as_desktop_icons_plan_restore(&cur, 4, &parsed, plen, 40, 50, 0, &restored_pos, &restored_moved);
+    try testing.expectEqual(@as(c_int, 1), n_rest);
+    try testing.expect(restored_moved[0] != 0 and restored_pos[0].x == 20);
+    try testing.expect(restored_moved[1] == 0 and restored_pos[1].x == 900);
+
+    // macOS right-side arrangement packs primary monitor icons at right edge, leaving secondary monitor untouched
+    const work = c.RECT{ .left = 0, .top = 36, .right = 1920, .bottom = 1080 };
+    var right_pos: [4]c.AsDesktopIconPos = undefined;
+    var right_moved: [4]c.BOOL = undefined;
+    const n_right = c.as_desktop_icons_plan_arrange_right(&items, 4, work, 80, 100, 16, 16, &right_pos, &right_moved);
+    try testing.expectEqual(@as(c_int, 3), n_right);
+    try testing.expectEqual(@as(c_int, 1920 - 16 - 80), right_pos[0].x);
+    try testing.expectEqual(@as(c_int, 36 + 16), right_pos[0].y);
+    try testing.expectEqual(@as(c_int, 36 + 16 + 100), right_pos[1].y);
+    try testing.expectEqual(@as(c_int, 36 + 16 + 200), right_pos[2].y);
+    try testing.expect(right_moved[3] == 0 and right_pos[3].x == -500);
+
+    // Placing newly created icons on the right skips occupied slots, wraps columns, and preserves existing left icons
+    const small_work = c.RECT{ .left = 0, .top = 40, .right = 1920, .bottom = 260 }; // 2 rows per column (cell_h=100, top_margin=16)
+    var batch: [5]c.AsDesktopIconPos = std.mem.zeroes([5]c.AsDesktopIconPos);
+    support.setWide(&batch[0].id, "C:\\Users\\Alice\\Desktop\\ExistingRightTop.lnk");
+    batch[0].x = 1920 - 16 - 80;
+    batch[0].y = 40 + 16;
+    support.setWide(&batch[1].id, "C:\\Users\\Alice\\Desktop\\UserLeftKeep.txt");
+    batch[1].x = 24;
+    batch[1].y = 200;
+    support.setWide(&batch[2].id, "C:\\Users\\Alice\\Desktop\\Screenshot1.png");
+    batch[2].x = 24;
+    batch[2].y = 56;
+    support.setWide(&batch[3].id, "C:\\Users\\Alice\\Desktop\\Download2.zip");
+    batch[3].x = 24;
+    batch[3].y = 156;
+    support.setWide(&batch[4].id, "C:\\Users\\Alice\\Desktop\\ExistingCol1Row0.lnk");
+    batch[4].x = 1920 - 16 - 160;
+    batch[4].y = 40 + 16;
+    const is_new = [_]c.BOOL{ 0, 0, 1, 1, 0 };
+    var placed_pos: [5]c.AsDesktopIconPos = undefined;
+    var placed_moved: [5]c.BOOL = undefined;
+    const n_new = c.as_desktop_icons_plan_place_new_right(&batch, 5, &is_new, small_work, 80, 100, 16, 16, &placed_pos, &placed_moved);
+    try testing.expectEqual(@as(c_int, 2), n_new);
+    try testing.expect(placed_moved[0] == 0 and placed_moved[1] == 0 and placed_moved[4] == 0);
+    try testing.expectEqual(@as(c_int, 24), placed_pos[1].x);
+    // Screenshot1 takes col 0, row 1; Download2 skips occupied col 1 row 0 and takes col 1, row 1
+    try testing.expect(placed_moved[2] != 0);
+    try testing.expectEqual(@as(c_int, 1920 - 16 - 80), placed_pos[2].x);
+    try testing.expectEqual(@as(c_int, 40 + 16 + 100), placed_pos[2].y);
+    try testing.expect(placed_moved[3] != 0);
+    try testing.expectEqual(@as(c_int, 1920 - 16 - 160), placed_pos[3].x);
+    try testing.expectEqual(@as(c_int, 40 + 16 + 100), placed_pos[3].y);
+}

@@ -2,6 +2,8 @@
 #include "../apps/window_scan.h"
 #include "../apps/dock_actions.h"
 #include "../apps/pin_resolve.h"
+#include "../shell/desktop_icons.h"
+#include "../shell/monitors.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,6 +50,83 @@ static int pins_split(const AsConfig *c)
 static void fmt_icon_size(double v, wchar_t *out, size_t cap) { swprintf(out, cap, L"%d", (int)(v + 0.5)); }
 static void fmt_scale(double v, wchar_t *out, size_t cap) { swprintf(out, cap, L"%.1f\x00D7", v); }
 
+static void handle_desktop_icon_action(SpState *st, BOOL restore)
+{
+    if (st->selftest) return;
+    int count = 0;
+    AsDesktopIconsStatus rc;
+    if (restore) {
+        rc = as_desktop_icons_restore_macos_backup(&count);
+        if (rc == AS_DESKTOP_ICONS_OK) {
+            if (st->cfg.dock.auto_arrange_new_icons_right) {
+                st->cfg.dock.auto_arrange_new_icons_right = FALSE;
+                sp_commit(st);
+            }
+            wchar_t msg[96];
+            swprintf(msg, ARRAYSIZE(msg), L"\u5df2\u6062\u590d %d \u4e2a\u684c\u9762\u56fe\u6807\u7684\u539f\u4f4d\u7f6e", count);
+            sp_notice(st, msg);
+        } else if (rc == AS_DESKTOP_ICONS_AUTO_ARRANGE) {
+            sp_notice(st, L"\u8bf7\u5148\u53f3\u952e\u684c\u9762 \u2192 \u67e5\u770b \u2192 \u53d6\u6d88\u201c\u81ea\u52a8\u6392\u5217\u56fe\u6807\u201d");
+        } else if (rc == AS_DESKTOP_ICONS_NO_BACKUP) {
+            sp_notice(st, L"\u6ca1\u6709\u53ef\u6062\u590d\u7684\u684c\u9762\u56fe\u6807\u5907\u4efd");
+        } else {
+            if (st->cfg.dock.auto_arrange_new_icons_right) {
+                st->cfg.dock.auto_arrange_new_icons_right = FALSE;
+                sp_commit(st);
+            }
+            sp_notice(st, L"\u684c\u9762\u56fe\u6807\u5df2\u5728\u539f\u4f4d\u7f6e");
+        }
+        return;
+    }
+
+    AsMonitorDesc mon = {0};
+    POINT zero = {0, 0};
+    if (!as_monitor_resolve(AS_MONITOR_PRIMARY, zero, NULL, &mon)) {
+        sp_notice(st, L"\u65e0\u6cd5\u8bfb\u53d6\u4e3b\u663e\u793a\u5668\u5de5\u4f5c\u533a");
+        return;
+    }
+    UINT dpi = mon.dpi ? mon.dpi : USER_DEFAULT_SCREEN_DPI;
+    RECT work = mon.bounds;
+    if (st->cfg.menu_bar.enabled) {
+        int menu_h = as_dpi_scale(st->cfg.menu_bar.height + (st->cfg.menu_bar.floating ? 8 : 0), dpi);
+        if (work.top < mon.bounds.top + menu_h) work.top = mon.bounds.top + menu_h;
+    }
+    if (!st->cfg.general.hide_system_taskbar && mon.work.bottom < work.bottom) {
+        work.bottom = mon.work.bottom;
+    }
+    if (!st->cfg.dock.auto_hide) {
+        AsDockMetrics dm;
+        as_dock_metrics(st->cfg.dock.icon_size, st->cfg.dock.padding, st->cfg.dock.magnification_max_scale, &dm);
+        int res = as_dpi_scale(dm.reserve, dpi);
+        AsDockPosition dpos = as_dock_position_from_name(st->cfg.dock.position);
+        if (dpos == AS_DOCK_POS_LEFT && work.left < mon.bounds.left + res) work.left = mon.bounds.left + res;
+        else if (dpos == AS_DOCK_POS_RIGHT && work.right > mon.bounds.right - res) work.right = mon.bounds.right - res;
+        else if (dpos == AS_DOCK_POS_BOTTOM && work.bottom > mon.bounds.bottom - res) work.bottom = mon.bounds.bottom - res;
+    }
+    rc = as_desktop_icons_arrange_right(work, dpi, &count);
+    if (rc == AS_DESKTOP_ICONS_OK) {
+        if (!st->cfg.dock.auto_arrange_new_icons_right) {
+            st->cfg.dock.auto_arrange_new_icons_right = TRUE;
+            sp_commit(st);
+        }
+        wchar_t msg[128];
+        swprintf(msg, ARRAYSIZE(msg),
+            L"\u5df2\u5c06 %d \u4e2a\u684c\u9762\u56fe\u6807\u6574\u7406\u5230\u53f3\u4fa7\uff0c\u5e76\u5f00\u542f\u65b0\u6587\u4ef6\u81ea\u52a8\u9760\u53f3",
+            count);
+        sp_notice(st, msg);
+    } else if (rc == AS_DESKTOP_ICONS_AUTO_ARRANGE) {
+        sp_notice(st, L"\u684c\u9762\u5df2\u5f00\u542f\u201c\u81ea\u52a8\u6392\u5217\u56fe\u6807\u201d\uff0c\u8bf7\u5148\u53f3\u952e\u684c\u9762\u53d6\u6d88\u52fe\u9009");
+    } else if (rc == AS_DESKTOP_ICONS_NO_CHANGE) {
+        if (!st->cfg.dock.auto_arrange_new_icons_right) {
+            st->cfg.dock.auto_arrange_new_icons_right = TRUE;
+            sp_commit(st);
+        }
+        sp_notice(st, L"\u684c\u9762\u56fe\u6807\u5df2\u9760\u53f3\u6392\u5217\uff0c\u5df2\u5f00\u542f\u65b0\u6587\u4ef6\u81ea\u52a8\u9760\u53f3");
+    } else {
+        sp_notice(st, L"\u65e0\u6cd5\u8bbf\u95ee Windows \u684c\u9762\u56fe\u6807\u89c6\u56fe");
+    }
+}
+
 void page_dock(SpState *st)
 {
     AsConfig *c = &st->cfg;
@@ -85,10 +164,37 @@ void page_dock(SpState *st)
         c->dock.padding = (AsDockPadding)padding;
         sp_preview_change(st, AS_PREVIEW_DOCK | AS_PREVIEW_SIZE, TRUE);
     }
+    static const wchar_t *const positions[] = {L"\u5e95\u90e8", L"\u5de6\u4fa7", L"\u53f3\u4fa7"};
+    int pos = (int)as_dock_position_from_name(c->dock.position);
+    if (ui_segmented(st, L"\u5c4f\u5e55\u4e0a\u7684\u4f4d\u7f6e", NULL, positions, ARRAYSIZE(positions), &pos)) {
+        const char *name = as_dock_position_name((AsDockPosition)pos);
+        strncpy(c->dock.position, name, sizeof(c->dock.position) - 1);
+        c->dock.position[sizeof(c->dock.position) - 1] = 0;
+        sp_commit(st);
+    }
     static const wchar_t *const monitors[] = {L"\u4e3b\u663e\u793a\u5668", L"\u9f20\u6807\u6240\u5728\u663e\u793a\u5668"};
     int mon = (int)c->dock.monitor;
     if (ui_segmented(st, L"\u663e\u793a\u5728", NULL, monitors, ARRAYSIZE(monitors), &mon)) { c->dock.monitor = (AsMonitorMode)mon; sp_commit(st); }
-    if (ui_toggle(st, L"\u81ea\u52a8\u9690\u85cf Dock", L"\u9f20\u6807\u79fb\u5230\u5c4f\u5e55\u5e95\u90e8\u65f6\u6ed1\u51fa", &c->dock.auto_hide)) sp_commit(st);
+    const wchar_t *autohide_sub = (pos == (int)AS_DOCK_POS_LEFT)
+        ? L"\u9f20\u6807\u79fb\u5230\u5c4f\u5e55\u5de6\u4fa7\u65f6\u6ed1\u51fa"
+        : (pos == (int)AS_DOCK_POS_RIGHT
+            ? L"\u9f20\u6807\u79fb\u5230\u5c4f\u5e55\u53f3\u4fa7\u65f6\u6ed1\u51fa"
+            : L"\u9f20\u6807\u79fb\u5230\u5c4f\u5e55\u5e95\u90e8\u65f6\u6ed1\u51fa");
+    if (ui_toggle(st, L"\u81ea\u52a8\u9690\u85cf Dock", autohide_sub, &c->dock.auto_hide)) sp_commit(st);
+    if (ui_toggle(st, L"\u5de6\u4fa7\u81ea\u52a8\u907f\u8ba9\u684c\u9762\u56fe\u6807",
+            L"Dock \u5728\u5de6\u4fa7\u65f6\u81ea\u52a8\u53f3\u79fb\u5de6\u5217\u56fe\u6807\uff0c\u5207\u56de\u6216\u9000\u51fa\u65f6\u8fd8\u539f",
+            &c->dock.avoid_desktop_icons)) sp_commit(st);
+    if (ui_toggle(st, L"\u65b0\u684c\u9762\u6587\u4ef6\u81ea\u52a8\u9760\u53f3\u6392\u5217",
+            L"\u4e0b\u8f7d\u3001\u622a\u56fe\u7b49\u65b0\u51fa\u73b0\u5728\u684c\u9762\u7684\u6587\u4ef6\u81ea\u52a8\u653e\u5230\u53f3\u4fa7\u7a7a\u4f4d",
+            &c->dock.auto_arrange_new_icons_right)) sp_commit(st);
+    static const wchar_t *const icon_btns[] = {
+        L"\u684c\u9762\u56fe\u6807\u9760\u53f3\u6392\u5217\uff08\u7c7b macOS\uff09",
+        L"\u6062\u590d\u56fe\u6807\u539f\u4f4d\u7f6e"
+    };
+    unsigned dis_mask = (!st->selftest && as_desktop_icons_has_macos_backup()) ? 0u : 2u;
+    int icon_act = ui_buttons(st, icon_btns, ARRAYSIZE(icon_btns), 0, dis_mask);
+    if (icon_act == 0) handle_desktop_icon_action(st, FALSE);
+    else if (icon_act == 1) handle_desktop_icon_action(st, TRUE);
     ui_group_end(st);
 
     ui_caption(st, L"\u884c\u4e3a");

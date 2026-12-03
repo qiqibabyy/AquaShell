@@ -7,6 +7,12 @@ typedef enum {
     AS_DOCK_PADDING_ROOMY
 } AsDockPadding;
 
+typedef enum {
+    AS_DOCK_POS_BOTTOM = 0,
+    AS_DOCK_POS_LEFT = 1,
+    AS_DOCK_POS_RIGHT = 2
+} AsDockPosition;
+
 enum {
     AS_DOCK_ICON_MIN = 32,
     AS_DOCK_ICON_MAX = 96
@@ -30,6 +36,13 @@ int as_dock_icon_size_normalize(int icon_size);          /* 32..96, even */
 double as_dock_mag_scale_normalize(double scale);        /* 1.0..2.5; NaN -> 1.8 */
 AsDockPadding as_dock_padding_from_name(const char *name); /* unknown -> standard */
 const char *as_dock_padding_name(AsDockPadding padding);
+AsDockPosition as_dock_position_from_name(const char *name); /* "left"/"right"; unknown -> bottom */
+const char *as_dock_position_name(AsDockPosition position);
+static inline int as_dock_position_is_vertical(AsDockPosition position)
+{
+    return position == AS_DOCK_POS_LEFT || position == AS_DOCK_POS_RIGHT;
+}
 void as_dock_metrics(int icon_size, AsDockPadding padding, double mag_scale, AsDockMetrics *out);
+int as_dock_window_depth(int icon_size, AsDockPadding padding, double mag_scale, AsDockPosition position);
 
 #endif

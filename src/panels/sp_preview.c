@@ -51,7 +51,7 @@ static void paint_surface(SpState *st, const AsSurfaceResolved *res, BOOL rounde
     PreviewRect rc, PreviewRect wallpaper, float scale)
 {
     AsPlateSpec plate = {0};
-    plate.radius = rounded ? fminf(res->corner_px * scale, rc.h * 0.48f) : 0;
+    plate.radius = rounded ? fminf(res->corner_px * scale, fminf(rc.w, rc.h) * 0.48f) : 0;
     const AsBitmap *blur = res->accent_state == 4 ? st->wallpaper_acrylic :
         (res->accent_state == 3 ? st->wallpaper_blur : NULL);
     if (blur && as_canvas_push_rounded_clip(st->canvas, rc.x, rc.y, rc.w, rc.h, plate.radius)) {
@@ -121,22 +121,45 @@ void sp_draw_desktop_preview(SpState *st, float x, float y, float w, float h,
             small.align = AS_TEXT_ALIGN_RIGHT;
             as_canvas_draw_text(st->canvas, x + w * 0.75f, y + bar_gap, w * 0.25f - bar_gap - bar_h * 0.6f, bar_h, clock, small, FALSE);
         }
+        static const uint32_t colors[] = {0x53A8FF, 0x75B889, 0x7658DF, 0xF59C56, 0xF66C81, 0x4AA3AA, 0xA3A7B7};
+        AsDockPosition dock_pos = as_dock_position_from_name(st->cfg.dock.position);
         float icon = (float)icon_size * scale * 0.81f;
         float gutter = fmaxf(1, 7 * scale);
-        float plate_w = icon * 7 + gutter * 9, plate_h = icon + gutter * 2;
-        float left = x + (w - plate_w) / 2, top = y + h - plate_h - gutter;
         res = resolve_preview(st, dock, TRUE);
-        paint_surface(st, &res, TRUE, (PreviewRect){left, top, plate_w, plate_h}, wallpaper, scale);
-        static const uint32_t colors[] = {0x53A8FF, 0x75B889, 0x7658DF, 0xF59C56, 0xF66C81, 0x4AA3AA, 0xA3A7B7};
-        float ix = left + gutter;
-        for (size_t i = 0; i < ARRAYSIZE(colors); i++) {
-            if (i == 5) {
-                as_canvas_line(st->canvas, ix, top + gutter, ix, top + plate_h - gutter,
-                    as_rgba(255, 255, 255, 120), fmaxf(0.5f, scale));
-                ix += gutter;
+        if (as_dock_position_is_vertical(dock_pos)) {
+            float avail_top = y + bar_gap + bar_h + gutter;
+            float avail_h = fmaxf(12, (y + h - gutter) - avail_top);
+            float max_icon = fmaxf(4, (avail_h - gutter * 9) / 7.0f);
+            if (icon > max_icon) icon = max_icon;
+            float plate_w = icon + gutter * 2;
+            float plate_h = icon * 7 + gutter * 9;
+            float left = (dock_pos == AS_DOCK_POS_RIGHT) ? (x + w - plate_w - gutter) : (x + gutter);
+            float top = avail_top + (avail_h - plate_h) * 0.5f;
+            paint_surface(st, &res, TRUE, (PreviewRect){left, top, plate_w, plate_h}, wallpaper, scale);
+            float iy = top + gutter;
+            for (size_t i = 0; i < ARRAYSIZE(colors); i++) {
+                if (i == 5) {
+                    as_canvas_line(st->canvas, left + gutter, iy, left + plate_w - gutter, iy,
+                        as_rgba(255, 255, 255, 120), fmaxf(0.5f, scale));
+                    iy += gutter;
+                }
+                as_canvas_round_rect(st->canvas, left + gutter, iy, icon, icon, icon * 0.23f, rgb(colors[i]), SP_NONE, 0);
+                iy += icon + gutter;
             }
-            as_canvas_round_rect(st->canvas, ix, top + gutter, icon, icon, icon * 0.23f, rgb(colors[i]), SP_NONE, 0);
-            ix += icon + gutter;
+        } else {
+            float plate_w = icon * 7 + gutter * 9, plate_h = icon + gutter * 2;
+            float left = x + (w - plate_w) / 2, top = y + h - plate_h - gutter;
+            paint_surface(st, &res, TRUE, (PreviewRect){left, top, plate_w, plate_h}, wallpaper, scale);
+            float ix = left + gutter;
+            for (size_t i = 0; i < ARRAYSIZE(colors); i++) {
+                if (i == 5) {
+                    as_canvas_line(st->canvas, ix, top + gutter, ix, top + plate_h - gutter,
+                        as_rgba(255, 255, 255, 120), fmaxf(0.5f, scale));
+                    ix += gutter;
+                }
+                as_canvas_round_rect(st->canvas, ix, top + gutter, icon, icon, icon * 0.23f, rgb(colors[i]), SP_NONE, 0);
+                ix += icon + gutter;
+            }
         }
         as_canvas_pop_opacity(st->canvas);
     }

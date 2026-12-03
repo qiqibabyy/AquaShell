@@ -28,6 +28,8 @@ BOOL as_dock_view_init(HWND hwnd, const AsDockItem *items, int count);
 void as_dock_view_configure(int icon_size, BOOL mag_enabled, double mag_max_scale, int mag_range,
     AsDockPadding padding, BOOL show_dots, BOOL auto_hide, BOOL badges, AsBadgeStyle badge_style,
     AsBadgeBounce badge_bounce);
+void as_dock_view_set_position(AsDockPosition position);
+AsDockPosition as_dock_view_get_position(void);
 /* Material for the plate and its backdrop window (A3); returns TRUE when anything changed */
 BOOL as_dock_view_set_surface(const AsSurfaceStyle *style, const AsSurfaceEnv *env);
 void as_dock_view_get_surface(AsSurfaceResolved *out_resolved, int *out_backdrop_state);

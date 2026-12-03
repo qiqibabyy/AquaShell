@@ -407,8 +407,8 @@ BOOL as_dock_transition_begin(HWND target, RECT dock_icon, AsDockTransitionKind 
     next.overlay_bounds = next.window;
     next.duration_sec = transition_duration(style, kind);
     if (style == AS_DOCK_WINDOW_ANIMATION_FADE) {
-        /* Extra margin for the subtle vertical drift so the window never clips. */
-        InflateRect(&next.overlay_bounds, 4, 24);
+        /* Extra margin for the subtle directional drift so the window never clips. */
+        InflateRect(&next.overlay_bounds, 24, 24);
     } else {
         UnionRect(&next.overlay_bounds, &next.window, &dock_icon);
         InflateRect(&next.overlay_bounds, 4, 4);
@@ -575,7 +575,26 @@ static BOOL selftest_motion_shapes(RECT window, RECT icon)
     if (genie_mid.row_count != AS_DOCK_GENIE_MESH_ROWS + 1) return FALSE;
     float top_w = genie_mid.rows[0].right - genie_mid.rows[0].left;
     float bot_w = genie_mid.rows[genie_mid.row_count - 1].right - genie_mid.rows[genie_mid.row_count - 1].left;
-    return bot_w < top_w && genie_mid.opacity > 0.9f;
+    if (!(bot_w < top_w && genie_mid.opacity > 0.9f && !genie_mid.horizontal)) return FALSE;
+
+    RECT left_win = { window.left + 120, window.top, window.right + 120, window.bottom };
+    RECT left_icon = { window.left, window.top + 60, window.left + 48, window.top + 108 };
+    RECT left_origin = { left_icon.left, left_win.top, left_win.right, left_win.bottom };
+    AsTransitionMesh left_genie = as_dock_motion_mesh(left_win, left_icon, left_origin,
+        AS_DOCK_WINDOW_ANIMATION_GENIE, TRUE, FALSE, 0.45f);
+    if (!left_genie.horizontal || left_genie.row_count != AS_DOCK_GENIE_MESH_ROWS + 1) return FALSE;
+    float left_h = left_genie.rows[0].right - left_genie.rows[0].left;
+    float right_h = left_genie.rows[left_genie.row_count - 1].right - left_genie.rows[left_genie.row_count - 1].left;
+    if (!(left_h < right_h && left_genie.opacity > 0.9f)) return FALSE;
+
+    RECT right_icon = { window.right + 72, window.top + 60, window.right + 120, window.top + 108 };
+    RECT right_origin = { window.left, window.top, right_icon.right, window.bottom };
+    AsTransitionMesh right_genie = as_dock_motion_mesh(window, right_icon, right_origin,
+        AS_DOCK_WINDOW_ANIMATION_GENIE, TRUE, FALSE, 0.45f);
+    if (!right_genie.horizontal || right_genie.row_count != AS_DOCK_GENIE_MESH_ROWS + 1) return FALSE;
+    float r_left_h = right_genie.rows[0].right - right_genie.rows[0].left;
+    float r_right_h = right_genie.rows[right_genie.row_count - 1].right - right_genie.rows[right_genie.row_count - 1].left;
+    return r_right_h < r_left_h && right_genie.opacity > 0.9f;
 }
 
 BOOL as_dock_transition_selftest(HINSTANCE instance)

@@ -22,6 +22,7 @@ typedef struct {
 typedef struct {
     AsTransitionRow rows[AS_TRANSITION_MAX_ROWS + 1];
     int row_count;          /* 2 .. AS_TRANSITION_MAX_ROWS + 1 */
+    BOOL horizontal;        /* TRUE: slices are vertical columns (left=top, right=bottom, y=x, v=u) */
     float opacity;          /* 0..1 */
     float corner_radius;    /* physical px */
     float border_alpha;     /* 0..1 subtle macOS window rim */

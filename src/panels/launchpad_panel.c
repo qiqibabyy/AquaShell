@@ -514,9 +514,11 @@ static void lp_compute_layout(LpState *st)
     int mon_h = st->monitor_rc.bottom - st->monitor_rc.top;
     int top_bar_reserve = lp_px(st, 36);
     int dock_reserve = lp_px(st, st->cfg.dock.icon_size + 56);
+    AsDockPosition dock_pos = as_dock_position_from_name(st->cfg.dock.position);
+    BOOL dock_vert = as_dock_position_is_vertical(dock_pos) != 0;
 
-    int max_w = mon_w - lp_px(st, 80);
-    int max_h = mon_h - top_bar_reserve - dock_reserve - lp_px(st, 36);
+    int max_w = mon_w - (dock_vert ? dock_reserve + lp_px(st, 48) : lp_px(st, 80));
+    int max_h = mon_h - top_bar_reserve - (dock_vert ? lp_px(st, 48) : dock_reserve + lp_px(st, 36));
     if (max_w < lp_px(st, 480)) max_w = mon_w - lp_px(st, 24);
     if (max_h < lp_px(st, 320)) max_h = mon_h - lp_px(st, 48);
 
@@ -525,9 +527,12 @@ static void lp_compute_layout(LpState *st)
     if (st->win_w > max_w) st->win_w = max_w;
     if (st->win_h > max_h) st->win_h = max_h;
 
-    int px = st->monitor_rc.left + (mon_w - st->win_w) / 2;
+    int avail_left = st->monitor_rc.left + (dock_pos == AS_DOCK_POS_LEFT ? dock_reserve : 0);
+    int avail_right = st->monitor_rc.right - (dock_pos == AS_DOCK_POS_RIGHT ? dock_reserve : 0);
+    int px = avail_left + ((avail_right - avail_left) - st->win_w) / 2;
+    if (px < avail_left + lp_px(st, 8)) px = avail_left + lp_px(st, 8);
     int avail_top = st->monitor_rc.top + top_bar_reserve;
-    int avail_bot = st->monitor_rc.bottom - dock_reserve;
+    int avail_bot = st->monitor_rc.bottom - (dock_vert ? lp_px(st, 16) : dock_reserve);
     int py = avail_top + ((avail_bot - avail_top) - st->win_h) / 2;
     if (py < avail_top + lp_px(st, 8)) py = avail_top + lp_px(st, 8);
     st->panel_screen_rc = (RECT){ px, py, px + st->win_w, py + st->win_h };

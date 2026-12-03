@@ -27,11 +27,28 @@ static AppBarSlot *slot_for_window(HWND window)
     return NULL;
 }
 
+static void apply_edge_thickness(RECT *rc, UINT edge, int thickness)
+{
+    switch (edge) {
+    case ABE_TOP:
+        rc->bottom = rc->top + thickness;
+        break;
+    case ABE_LEFT:
+        rc->right = rc->left + thickness;
+        break;
+    case ABE_RIGHT:
+        rc->left = rc->right - thickness;
+        break;
+    default:
+        rc->top = rc->bottom - thickness;
+        break;
+    }
+}
+
 RECT as_appbar_reserve(HWND window, UINT notification_msg, UINT edge, RECT monitor_rc, int thickness, BOOL *out_ok)
 {
     RECT fallback = monitor_rc;
-    if (edge == ABE_TOP) fallback.bottom = fallback.top + thickness;
-    else fallback.top = fallback.bottom - thickness;
+    apply_edge_thickness(&fallback, edge, thickness);
 
     if (!window || !IsWindow(window)) {
         if (out_ok) *out_ok = FALSE;
@@ -39,7 +56,7 @@ RECT as_appbar_reserve(HWND window, UINT notification_msg, UINT edge, RECT monit
     }
 
     AppBarSlot *slot = slot_for_edge(edge);
-    if (slot->registered && slot->window != window) {
+    if (slot->registered && (slot->window != window || slot->edge != edge)) {
         as_appbar_remove_window(slot->window);
     }
 
@@ -64,8 +81,7 @@ RECT as_appbar_reserve(HWND window, UINT notification_msg, UINT edge, RECT monit
     abd.uEdge = edge;
     abd.rc = fallback;
     SHAppBarMessage(ABM_QUERYPOS, &abd);
-    if (edge == ABE_TOP) abd.rc.bottom = abd.rc.top + thickness;
-    else abd.rc.top = abd.rc.bottom - thickness;
+    apply_edge_thickness(&abd.rc, edge, thickness);
 
     if (!slot->reserved || !EqualRect(&slot->rect, &abd.rc)) {
         SHAppBarMessage(ABM_SETPOS, &abd);
