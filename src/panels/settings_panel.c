@@ -2,6 +2,7 @@
 #include "sp_widgets.h"
 #include "sp_color_picker.h"
 #include "../core/paths.h"
+#include "../core/updater.h"
 #include "../core/recovery.h"
 #include "../core/log.h"
 #include "../shell/hotkeys.h"
@@ -676,6 +677,26 @@ static void paint_header(SpState *st)
     st->mode = UI_PAINT;
     float sw = S(st, k_sp_sidebar_w);
     float hh = S(st, k_sp_header_h);
+    /* 左侧边栏顶部品牌图标与名称（保留 HTCAPTION 拖拽区） */
+    {
+        float isz = S(st, 24);
+        float ix = S(st, 16), iy = (hh - isz) * 0.5f;
+        if (st->logo) {
+            as_canvas_draw_bitmap(st->canvas, st->logo, ix, iy, isz, isz);
+        } else {
+            as_canvas_round_rect(st->canvas, ix, iy, isz, isz, S(st, 6), st->pal.accent, SP_NONE, 0);
+        }
+        AsTextStyle brand = sp_style(st, 15, 600, st->pal.text, AS_TEXT_ALIGN_LEFT);
+        brand.font_family = SP_DISPLAY_FONT;
+        float tx = ix + isz + S(st, 10);
+        float bw = text_width(st, L"AquaShell", brand);
+        draw_text(st, tx, 0, sw - tx - S(st, 12), hh, L"AquaShell", brand);
+        float vx = tx + bw + S(st, 6);
+        if (vx + S(st, 36) < sw - S(st, 10)) {
+            AsTextStyle ver = sp_style(st, 11, 400, st->pal.sub, AS_TEXT_ALIGN_LEFT);
+            draw_text(st, vx, S(st, 1.5f), sw - vx - S(st, 10), hh, L"v" SP_VERSION, ver);
+        }
+    }
     if (st->scroll > 0.5f) as_canvas_line(st->canvas, sw, hh - S(st, 0.5f), (float)st->client_w, hh - S(st, 0.5f), st->pal.separator, S(st, 1));
     float cx;
     float cy, cw, ch;
@@ -1184,6 +1205,9 @@ static LRESULT CALLBACK sp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
     case k_sp_msg_icons_ready:
         sp_invalidate(st);
         return 0;
+    case k_sp_msg_update_state:
+        sp_invalidate(st);
+        return 0;
     case AS_MSG_SETTINGS_SHOW_PAGE:
         sp_show_page(st, (int)(INT_PTR)wparam);
         return 0;
@@ -1199,6 +1223,7 @@ static LRESULT CALLBACK sp_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        as_updater_detach_window(hwnd);
         sp_revoke_pin_drop(st);
         KillTimer(hwnd, k_sp_timer_poll);
         KillTimer(hwnd, k_sp_timer_notice);
@@ -1590,8 +1615,8 @@ static BOOL test_capture_settings(SpState *st)
     sp_load_logo(st);
     st->client_w = w;
     st->client_h = h;
-    const AsSettingsPage pages[] = {AS_SETTINGS_PAGE_APPEARANCE, AS_SETTINGS_PAGE_DOCK, AS_SETTINGS_PAGE_GENERAL};
-    const wchar_t *const names[] = {L"appearance", L"dock", L"general"};
+    const AsSettingsPage pages[] = {AS_SETTINGS_PAGE_APPEARANCE, AS_SETTINGS_PAGE_DOCK, AS_SETTINGS_PAGE_GENERAL, AS_SETTINGS_PAGE_ABOUT};
+    const wchar_t *const names[] = {L"appearance", L"dock", L"general", L"about"};
     BOOL ok = TRUE;
     for (int dark = 0; dark <= 1 && ok; dark++) {
         st->dark = dark;

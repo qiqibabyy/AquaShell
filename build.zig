@@ -86,6 +86,7 @@ pub fn build(b: *std.Build) void {
             "src/core/autostart.c",
             "src/core/recovery.c",
             "src/core/watchdog.c",
+            "src/core/updater.c",
             "src/render/anim.c",
             "src/shell/instance.c",
             "src/shell/appbar.c",
@@ -216,6 +217,7 @@ pub fn build(b: *std.Build) void {
         "comdlg32",
         "comctl32",
         "shlwapi",
+        "winhttp",
     };
     for (system_libs) |lib| {
         app_mod.linkSystemLibrary(lib, .{});
@@ -287,6 +289,7 @@ pub fn build(b: *std.Build) void {
             "src/core/autostart.c",
             "src/core/recovery.c",
             "src/core/watchdog.c",
+            "src/core/updater.c",
             "src/render/anim.c",
             "src/shell/fullscreen.c",
             "src/shell/hotkeys.c",
@@ -346,6 +349,8 @@ pub fn build(b: *std.Build) void {
     test_mod.linkSystemLibrary("shlwapi", .{});
     test_mod.linkSystemLibrary("oleaut32", .{});
     test_mod.linkSystemLibrary("imm32", .{});
+    test_mod.linkSystemLibrary("winhttp", .{});
+    test_mod.linkSystemLibrary("bcrypt", .{});
 
     const unit_tests = b.addTest(.{
         .name = "aquashell-native-tests",
@@ -354,4 +359,48 @@ pub fn build(b: *std.Build) void {
     const run_unit_tests = b.addRunArtifact(unit_tests);
     const test_step = b.step("test", "Run native headless unit tests");
     test_step.dependOn(&run_unit_tests.step);
+
+    // Optional one-click Setup installer embedding a portable ZIP payload via -Dsetup-payload=...
+    const setup_payload = b.option(
+        []const u8,
+        "setup-payload",
+        "Repo-relative path to portable ZIP archive embedded inside AquaShell-Setup.exe",
+    ) orelse "LICENSE";
+    const setup_mod = b.createModule(.{
+        .root_source_file = b.path("src/installer/payload.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .strip = optimize != .Debug,
+    });
+    setup_mod.addAnonymousImport("setup_payload", .{
+        .root_source_file = b.path(setup_payload),
+    });
+    setup_mod.addCMacro("AS_VERSION_WIDE", version_wide_str);
+    setup_mod.addCSourceFiles(.{
+        .files = &.{"src/installer/setup_main.c"},
+        .flags = c_flags,
+    });
+    setup_mod.addWin32ResourceFile(.{
+        .file = b.path("src/installer/setup.rc"),
+        .flags = &.{
+            b.fmt("/DAS_VERSION_CSV={s}", .{version_csv}),
+            b.fmt("/DAS_VERSION_FILE_STR={s}", .{version_file_c_str}),
+        },
+    });
+    const setup_libs: []const []const u8 = &.{
+        "user32", "gdi32", "shell32", "advapi32", "ole32", "uuid", "dwmapi", "comctl32",
+    };
+    for (setup_libs) |lib| {
+        setup_mod.linkSystemLibrary(lib, .{});
+    }
+    const setup_exe = b.addExecutable(.{
+        .name = "AquaShell-Setup",
+        .root_module = setup_mod,
+        .win32_manifest = b.path("src/native/app.manifest"),
+    });
+    setup_exe.subsystem = .Windows;
+    const install_setup = b.addInstallArtifact(setup_exe, .{});
+    const setup_step = b.step("setup", "Build one-click AquaShell-Setup.exe installer");
+    setup_step.dependOn(&install_setup.step);
 }

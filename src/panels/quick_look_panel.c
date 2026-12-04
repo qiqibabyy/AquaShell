@@ -2877,6 +2877,61 @@ BOOL as_quick_look_panel_selftest(HWND source)
             }
         }
 
+        /* 6. 可选截图导出（仅在设置 AQUASHELL_QL_SNAPSHOT_DIR 时触发，供文档配图） */
+        wchar_t snap_dir[MAX_PATH] = {0};
+        DWORD snap_len = GetEnvironmentVariableW(L"AQUASHELL_QL_SNAPSHOT_DIR", snap_dir, ARRAYSIZE(snap_dir));
+        if (ok && snap_len > 0 && snap_len < ARRAYSIZE(snap_dir)) {
+            wchar_t demo_c[MAX_PATH], demo_md[MAX_PATH], out_png[MAX_PATH];
+            swprintf(demo_c, ARRAYSIZE(demo_c), L"%ls\\quick_look_demo.c", temp_dir);
+            swprintf(demo_md, ARRAYSIZE(demo_md), L"%ls\\AquaShell-Overview.md", temp_dir);
+            static const char rich_c[] =
+                "/* AquaShell — Native macOS-style Desktop Shell for Windows */\r\n"
+                "#include <windows.h>\r\n"
+                "#include \"render/canvas.h\"\r\n"
+                "\r\n"
+                "typedef struct {\r\n"
+                "    float radius;\r\n"
+                "    float opacity;\r\n"
+                "    BOOL  liquid_glass;\r\n"
+                "} AsDockStyle;\r\n"
+                "\r\n"
+                "BOOL as_dock_render_pill(AsCanvas *canvas, const AsDockStyle *style, float w, float h)\r\n"
+                "{\r\n"
+                "    if (!canvas || !style || w <= 0.0f || h <= 0.0f) return FALSE;\r\n"
+                "    AsColor fill = as_rgba(248, 250, 255, (uint8_t)(style->opacity * 255.0f));\r\n"
+                "    AsColor rim  = as_rgba(255, 255, 255, style->liquid_glass ? 190 : 96);\r\n"
+                "    as_canvas_round_rect(canvas, 0.0f, 0.0f, w, h, style->radius, fill, rim, 1.0f);\r\n"
+                "    return TRUE;\r\n"
+                "}\r\n";
+            static const char rich_md[] =
+                "# AquaShell Quick Look\r\n"
+                "\r\n"
+                "> Press **Space** on Desktop or in File Explorer to preview files instantly without stealing focus.\r\n"
+                "\r\n"
+                "## Supported Formats\r\n"
+                "- **Images & GIF**: EXIF orientation, zoom (25%-800%), pan, 90 deg rotate, copy\r\n"
+                "- **Audio & Video**: Native Media Foundation playback for MP3, FLAC, MP4, MKV, MOV\r\n"
+                "- **Office & PDF**: Native `.doc` / `.docx` / `.xlsx` / `.pptx` + Office `IPreviewHandler` & crisp PDF pagination\r\n"
+                "- **Code, Markdown & CSV**: Multi-language syntax highlighting, rich Markdown, and native table grid\r\n"
+                "- **Folders, ZIP & Fonts**: Drill-down navigation, in-memory ZIP preview, and `.ttf`/`.otf` specimen\r\n";
+            if (write_preview_fixture(demo_c, rich_c, sizeof(rich_c) - 1)) {
+                show_preview(source, demo_c, FALSE);
+                if (await_preview_fixture() && preview_has_pixels(preview_window, FALSE) && canvas) {
+                    swprintf(out_png, ARRAYSIZE(out_png), L"%ls\\quick-look-code.png", snap_dir);
+                    as_canvas_save_png(canvas, out_png);
+                }
+                DeleteFileW(demo_c);
+            }
+            if (write_preview_fixture(demo_md, rich_md, sizeof(rich_md) - 1)) {
+                show_preview(source, demo_md, FALSE);
+                if (await_preview_fixture() && preview_has_pixels(preview_window, FALSE) && canvas) {
+                    swprintf(out_png, ARRAYSIZE(out_png), L"%ls\\quick-look-markdown.png", snap_dir);
+                    as_canvas_save_png(canvas, out_png);
+                }
+                DeleteFileW(demo_md);
+            }
+        }
+
         as_quick_look_close();
         ok = ok && !as_quick_look_source();
     }

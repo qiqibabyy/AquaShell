@@ -1,0 +1,40 @@
+#include <winver.h>
+
+#ifndef AS_VERSION_CSV
+#define AS_VERSION_CSV 0,1,0,0
+#endif
+
+#ifndef AS_VERSION_FILE_STR
+#define AS_VERSION_FILE_STR "0.1.0.0"
+#endif
+
+1 ICON "../../assets/AquaShell.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION AS_VERSION_CSV
+ PRODUCTVERSION AS_VERSION_CSV
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "AquaShell Contributors\0"
+            VALUE "FileDescription", "AquaShell Setup Installer\0"
+            VALUE "FileVersion", AS_VERSION_FILE_STR "\0"
+            VALUE "InternalName", "AquaShell-Setup\0"
+            VALUE "LegalCopyright", "PolyForm Noncommercial 1.0.0\0"
+            VALUE "OriginalFilename", "AquaShell-Setup.exe\0"
+            VALUE "ProductName", "AquaShell\0"
+            VALUE "ProductVersion", AS_VERSION_FILE_STR "\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

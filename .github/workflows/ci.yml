@@ -37,4 +37,6 @@ jobs:
           path: |
             dist/AquaShell-*-win64-portable.zip
             dist/AquaShell-*-win64-portable.zip.sha256
+            dist/AquaShell-Setup-*-win64.exe
+            dist/AquaShell-Setup-*-win64.exe.sha256
           if-no-files-found: error

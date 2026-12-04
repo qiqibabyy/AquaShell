@@ -15,6 +15,7 @@
 #include "../core/config.h"
 #include "../core/autostart.h"
 #include "../core/recovery.h"
+#include "../core/updater.h"
 #include "../core/watchdog.h"
 #include "../apps/app_catalog.h"
 #include "../apps/icon_cache.h"
@@ -95,6 +96,7 @@ enum {
     k_timer_notes_restore = 28,
     k_timer_desktop_icon_sync = 29,
     k_timer_desktop_display_relayout = 30,
+    k_timer_update_check = 31,
     k_input_poll_ms = 300,
     k_attention_tick_ms = 250,
     k_drop_open_with_delay_ms = 300,
@@ -2243,6 +2245,16 @@ static void show_logo_menu(POINT screen_anchor)
         MultiByteToWideChar(CP_UTF8, 0, g_active_notes_hotkey, -1, note_hint, ARRAYSIZE(note_hint));
 
     add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"\x5173\x4E8E AquaShell", NULL, k_cmd_about, TRUE, FALSE, FALSE, FALSE);
+    {
+        AsUpdateInfo upd;
+        as_updater_get_info(&upd);
+        wchar_t upd_label[64] = L"检查更新…";
+        if (upd.has_update && upd.latest_version[0]) {
+            swprintf(upd_label, ARRAYSIZE(upd_label), L"发现新版本 v%ls…", upd.latest_version);
+        }
+        add_menu_item_ex(entries, &count, ARRAYSIZE(entries), upd_label,
+            upd.has_update ? L"可更新" : NULL, k_cmd_about, TRUE, FALSE, FALSE, FALSE);
+    }
     add_menu_sep(entries, &count, ARRAYSIZE(entries));
     add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"\x7CFB\x7EDF\x8BBE\x7F6E\x2026", NULL, k_cmd_sys_settings, TRUE, FALSE, FALSE, FALSE);
     add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"AquaShell \x8BBE\x7F6E\x2026", NULL, k_cmd_shell_settings, TRUE, FALSE, FALSE, FALSE);
@@ -4171,6 +4183,11 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             as_notes_panel_restore(g_instance, g_dark);
             return 0;
         }
+        if (window == g_menu && wparam == k_timer_update_check) {
+            KillTimer(g_menu, k_timer_update_check);
+            if (!g_self_test_mode) as_updater_check_async(NULL, 0);
+            return 0;
+        }
         if (window == g_menu && wparam == k_timer_net_boot) {
             KillTimer(g_menu, k_timer_net_boot);
             if (!g_menu_fullscreen && as_menubar_refresh_status(TRUE)) {
@@ -4914,6 +4931,7 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
         sync_quick_look();
         SetTimer(g_menu, k_timer_net_boot, 150, NULL);
         SetTimer(g_menu, k_timer_notes_restore, 300, NULL);
+        if (!g_self_test_mode) SetTimer(g_menu, k_timer_update_check, 6000, NULL);
         if (catalog_from_cache) {
             SetTimer(g_menu, k_timer_catalog_boot, 2500, NULL);
         }

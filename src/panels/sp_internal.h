@@ -41,6 +41,7 @@ enum {
     k_sp_timer_preview_commit = 6,
     k_sp_timer_search_flash = 7,
     k_sp_msg_icons_ready = WM_APP + 82,
+    k_sp_msg_update_state = WM_APP + 83,
     k_sp_test_hotkey_id = 0x7F31
 };
 
@@ -157,6 +158,7 @@ typedef struct SpState {
     SpHotkey capture;
     wchar_t capture_hint[128];
     wchar_t notice[200];
+    BOOL update_auto_checked;
     AsBitmap *logo;
     BOOL selftest;
     unsigned preview_flags;

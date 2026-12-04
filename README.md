@@ -1,154 +1,256 @@
-# AquaShell
+<p align="center">
+  <img src="assets/AquaShell.png" alt="AquaShell Logo" width="88" height="88" />
+</p>
 
-[![Windows CI](https://github.com/qiqibabyy/AquaShell/actions/workflows/ci.yml/badge.svg)](https://github.com/qiqibabyy/AquaShell/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+<h1 align="center">AquaShell</h1>
 
-**AquaShell** 是一款为 Windows 10 / 11 打造的轻量、原生 macOS 风格桌面壳层，集成 **Dock 程序坞、顶部菜单栏、控制中心、Launchpad 启动台、Spotlight 聚焦搜索、Quick Look 空格预览、原生便签（Notes / 桌面贴纸）与系统设置**。
+<p align="center">
+  <strong>A lightweight, native macOS-style desktop shell for Windows 10 / 11</strong>
+</p>
 
-全套组件采用 **Zig + C17 / C++17 + Win32 / Direct2D / DirectWrite / DirectComposition / WIC** 原生编写，无 `.NET`、Electron 或第三方运行库依赖；编译后单可执行文件约 **1.5 MB**，日常仅需普通用户权限（`asInvoker`）即可运行，支持每显示器混合 DPI（`PerMonitorV2`）与全屏游戏自动避让。
+<p align="center">
+  <a href="https://github.com/qiqibabyy/AquaShell/actions/workflows/ci.yml"><img src="https://github.com/qiqibabyy/AquaShell/actions/workflows/ci.yml/badge.svg" alt="Windows CI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-orange.svg" alt="License: PolyForm Noncommercial 1.0.0" /></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-0078D4.svg" alt="Platform: Windows 10/11 x64" />
+  <img src="https://img.shields.io/badge/Built%20with-Zig%20%2B%20C17%2FC%2B%2B17%20%2B%20Win32-F7A41D.svg" alt="Built with Zig + C17/C++17 + Win32" />
+</p>
 
----
-
-## 核心特性
-
-- **Dock 程序坞**
-  - 支持 **底部 / 左侧 / 右侧** 自由停靠，自动避让桌面图标并支持桌面图标靠右排列；
-  - 图标平滑放大、自动隐藏、拖拽排序、拖放文件固定到独立文件/链接分区；
-  - 支持拖放文件至 Dock 回收站与固定文件夹、macOS 风格文件夹叠放预览与自定义图标配色；
-  - 支持应用跳转列表（Jump Lists）、未读角标/红点提醒、点击前台最小化及 GPU 窗口过渡动画（缩放 / 漏斗 / 淡入淡出）。
-- **顶部菜单栏、托盘与控制中心**
-  - 支持停靠与浮动两种形态及多种材质外观（纯色 / 半透明 / 模糊 / Acrylic / Liquid Glass，支持圆角 HostBackdrop 模糊）；
-  - 系统托盘收纳、图标拖拽排序、折叠溢出面板、托盘红点联动与右键快捷任务管理器入口；
-  - 原生控制中心（Wi-Fi 网络列表、蓝牙、勿扰模式、电池菜单、输入法与模块自定义排列）及月历面板。
-- **Quick Look（macOS 同款空格预览）**
-  - 在桌面或资源管理器中选中文件按 **空格键** 即可打开悬浮预览，方向键无缝切换选中项，不抢占资源管理器焦点；
-  - **图片与动图**：静图（含 EXIF 方向）、GIF 动图播放、透明棋盘格、缩放（25%–800%）、拖拽平移、90° 旋转与复制图片；
-  - **原生音视频**：基于 Windows Media Foundation 实时播放常见音频（`.mp3`/`.wav`/`.flac`/`.m4a` 等）与视频（`.mp4`/`.mkv`/`.mov`/`.webm` 等），带播控条、进度拖动、静音与实时音频律动柱；
-  - **Word / Office 与 PDF**：原生解码 `.doc`/`.docx`/`.rtf`/`.wps`/`.xlsx`/`.pptx`，自动接入系统 Office 原排版（`IPreviewHandler`，内存只读流加载不锁原文件，支持顶栏一键切换「原排版 / 纯文本」）；PDF 采用独立无窗口进程高清分页渲染；
-  - **代码、Markdown 与表格**：多语言词法高亮 + 行号沟槽、Markdown 排版/源码视图切换、CSV/TSV/Excel 原生表格网格；
-  - **文件夹、ZIP、字体与信息卡**：文件夹双击钻取浏览、ZIP 包内小体积文本/图片直接内存预览（不落盘）、`.ttf`/`.otf`/`.ttc` 内存字体多字号样张、以及带高清缩略图的双栏信息卡片。
-- **Launchpad 启动台、Spotlight 与原生便签**
-  - **Launchpad**：支持中文拼音首字母/全拼搜索，以及桌面快捷方式与文件夹互移；
-  - **Spotlight**：极速检索本地应用、文件索引、便签内容并内置实时计算器；
-  - **原生便签**：Mac Notes 与 Stickies 桌面贴纸双形态，支持多文件夹、置顶、纸色切换与自动持久化。
-- **全屏避让、多屏与安全恢复**
-  - 按显示器独立判定全屏（独占全屏游戏、无边框全屏、`F11` 浏览器/演示），自动取消置顶并释放 AppBar，退出全屏 300 ms 稳定后自动恢复；
-  - 随行超轻量外部看门狗 `--watchdog`（约 1.2 MB 内存），进程异常结束时自动还原 Windows 任务栏，并输出精简 MiniDump 便于排查。
+<p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+</p>
 
 ---
 
-## 快速上手
+**AquaShell** brings a cohesive, native macOS-inspired desktop experience to Windows 10 and 11 — integrating a **Dock, Top Menu Bar, System Tray & Control Center, Calendar Popover, Launchpad, Spotlight Search, Quick Look (Spacebar Preview), Native Notes, One-Click Installer, and In-App Live Updates**.
 
-### 方式一：直接下载便携版（推荐）
+Built natively in **Zig + C17 / C++17 + Win32 / Direct2D / DirectWrite / DirectComposition / WIC** with **zero `.NET`, Electron, or third-party runtime dependencies**. The one-click installer is only **~1.05 MB**, runs under standard user privileges (`asInvoker`), supports per-monitor mixed DPI (`PerMonitorV2`), and automatically yields to fullscreen games and presentations.
 
-1. 前往本仓库 **Releases** 页面下载 `AquaShell-v*-win64-portable.zip` 并解压到任意目录；
-2. 双击运行 `AquaShell.exe` 即可启用（无需安装，不写入系统目录）；
-3. 若需退出，点击左上角 AquaShell 菜单或 Dock 右键菜单选择 **「退出 AquaShell」**。
+---
 
-### 方式二：从源码构建
+## Feature Showcase
 
-前置条件：Windows 10 / 11 (x64) + **Zig 0.15.2+**（无需安装 `.NET SDK` 或 Visual Studio）。
+### Appearance, Materials & Live Preview (Light & Dark)
+Switch between **macOS Classic, Liquid Glass, Acrylic, Windows 11, Minimal Transparent, and Pure Black** presets with real-time desktop wallpaper preview across both Light and Dark themes.
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="screenshots/settings-appearance.png" alt="AquaShell Appearance Settings (Light)" />
+      <br /><sub><b>Light Mode — Live Menu Bar &amp; Dock Material Preview</b></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="screenshots/settings-appearance-dark.png" alt="AquaShell Appearance Settings (Dark)" />
+      <br /><sub><b>Dark Mode — Built-in Presets &amp; Liquid Glass</b></sub>
+    </td>
+  </tr>
+</table>
+
+### Quick Look (macOS-Style Spacebar Preview)
+Select any file on the Desktop or in File Explorer and press **`Space`** for an instant floating preview without stealing focus. Use arrow keys to step through adjacent files seamlessly.
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="screenshots/quick-look-code.png" alt="Quick Look Code Syntax Highlighting" />
+      <br /><sub><b>Multi-Language Syntax Highlighting &amp; Line Gutter</b></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="screenshots/quick-look-markdown.png" alt="Quick Look Rendered Markdown" />
+      <br /><sub><b>Rich Markdown Rendering with One-Click Source Toggle</b></sub>
+    </td>
+  </tr>
+</table>
+
+### Dock Customization & Native Notes
+Fine-tune Dock icon size, smooth magnification, edge placement (`Bottom / Left / Right`), auto-hide, and macOS-style right-aligned desktop icons — paired with native **Mac Notes** and **Stickies**.
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="screenshots/settings-dock.png" alt="AquaShell Dock Settings" />
+      <br /><sub><b>Dock Size, Magnification, Position &amp; Desktop Icon Alignment</b></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="screenshots/notes.png" alt="AquaShell Native Notes" />
+      <br /><sub><b>Native Mac-Style Notes with Folders, Checklists &amp; Stickies</b></sub>
+    </td>
+  </tr>
+</table>
+
+### One-Click Installer, In-App Live Updates & Calendar Popover
+Zero-admin native installer with built-in SHA-256 verified **in-app live updates**, plus a crisp native monthly Calendar popover from the Menu Bar clock.
+
+<table>
+  <tr>
+    <td align="center" width="38%">
+      <img src="screenshots/installer.png" alt="AquaShell One-Click Installer" />
+      <br /><sub><b>One-Click Native Installer (~1.05 MB, No Admin)</b></sub>
+    </td>
+    <td align="center" width="42%">
+      <img src="screenshots/settings-about.png" alt="AquaShell In-App Software Update" />
+      <br /><sub><b>In-App Live Software Updates &amp; About</b></sub>
+    </td>
+    <td align="center" width="20%">
+      <img src="screenshots/calendar.png" alt="AquaShell Calendar Popover" />
+      <br /><sub><b>Menu Bar Calendar</b></sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Key Features
+
+- **Dock**
+  - Dock freely to the **Bottom, Left, or Right** edge with automatic desktop-icon avoidance and optional macOS-style right-aligned desktop icons;
+  - Smooth parabolic icon magnification, auto-hide, drag-to-reorder, and drag-and-drop pinning for apps, files, and folders;
+  - Drag files onto the Dock Recycle Bin or pinned folders, stacked folder popovers, and custom folder icon tinting;
+  - Windows Jump Lists, unread notification badges, click-to-minimize active windows, and GPU window transition effects (Scale / Genie / Fade).
+- **Top Menu Bar, System Tray & Control Center**
+  - Docked and floating layouts with rich surface materials (**Solid / Translucent / Blur / Acrylic / Liquid Glass** with rounded HostBackdrop blur);
+  - System tray integration with drag-to-reorder, collapsible overflow drawer, live badge sync, and right-click Task Manager shortcut;
+  - Native **Control Center** (Wi-Fi networks, Bluetooth, Do Not Disturb, Battery, Input Method, and customizable module ordering) and **Calendar** popover.
+- **Quick Look (Spacebar Preview)**
+  - **Images & Animations**: Static images (with EXIF orientation), animated GIF playback, transparency checkerboard, 25%–800% zoom, pan, 90° rotation, and copy-image;
+  - **Native Audio & Video**: Hardware-accelerated Windows Media Foundation playback for `.mp3`, `.wav`, `.flac`, `.m4a`, `.mp4`, `.mkv`, `.mov`, `.webm`, etc., with transport scrubber, mute, and live audio level visualizer;
+  - **Word / Office & PDF**: Native decoding for `.doc`, `.docx`, `.rtf`, `.wps`, `.xlsx`, and `.pptx`, plus automatic native Office layout via Windows `IPreviewHandler` (loaded through a read-only memory stream so original files are never locked, with one-click **Original Layout / Plain Text** toggle); crisp out-of-process PDF page rendering;
+  - **Code, Markdown & Tables**: Multi-language syntax highlighting with line numbers, rendered/source Markdown toggle, and native CSV/TSV/Excel grid viewer;
+  - **Folders, Archives, Fonts & Info Cards**: Folder drill-down navigation, in-memory ZIP entry preview (without extracting to disk), `.ttf`/`.otf`/`.ttc` live font specimens, and high-res thumbnail info cards.
+- **Launchpad, Spotlight & Native Notes**
+  - **Launchpad**: Full-screen app grid with instant Chinese Pinyin (initials & full) and English filtering, plus desktop shortcut & folder organization;
+  - **Spotlight**: Instant local app launcher, file index search, notes search, and built-in live calculator;
+  - **Native Notes**: Dual **Mac Notes** and **Desktop Stickies** modes with folders, always-on-top pinning, paper color themes, and automatic persistence.
+- **One-Click Installer & In-App Live Updates**
+  - Self-contained native installer (`AquaShell-Setup-v*-win64.exe`, ~1.05 MB) installing under `%LOCALAPPDATA%\Programs\AquaShell\` with Start Menu/Desktop shortcuts, optional autostart, and standard Windows Uninstall registration — no UAC admin prompt required;
+  - Automatic background update checks + manual check from **Top-Left Menu → Check for Updates…** or **Settings → About → Software Update**; verifies `.sha256` via Windows CNG (`BCrypt`) and performs a seamless silent in-place upgrade and relaunch.
+- **Fullscreen Avoidance, Multi-Monitor & Crash Watchdog**
+  - Per-monitor fullscreen detection (exclusive fullscreen games, borderless fullscreen, `F11` browsers/presentations) automatically yields topmost/AppBar state and restores cleanly 300 ms after exit;
+  - Ultra-lightweight out-of-process watchdog (`--watchdog`, ~1.2 MB RAM) guarantees automatic Windows Taskbar restoration if the main process terminates unexpectedly, alongside compact MiniDump crash diagnostics.
+
+---
+
+## Quick Start
+
+### Option 1: One-Click Installer (Recommended)
+
+1. Download `AquaShell-Setup-v*-win64.exe` (~**1.05 MB**, no admin rights required) from the **[Releases](https://github.com/qiqibabyy/AquaShell/releases)** page;
+2. Double-click to run and click **Install** — AquaShell installs cleanly to `%LOCALAPPDATA%\Programs\AquaShell\` with Start Menu/Desktop shortcuts, optional autostart, and standard Windows Add/Remove Programs uninstallation;
+3. Stay up to date effortlessly via **Top-Left Menu → Check for Updates…** or **Settings → About → Software Update** (automatic SHA-256 verification and silent hot-upgrade).
+
+### Option 2: Portable Edition
+
+1. Download `AquaShell-v*-win64-portable.zip` (~**0.97 MB**) and extract it anywhere;
+2. Run `AquaShell.exe` directly — in-app live updates work in portable mode as well.
+
+### Option 3: Build from Source
+
+Prerequisites: Windows 10 / 11 (x64) + **Zig 0.15.2+** (no `.NET SDK` or Visual Studio required).
 
 ```powershell
-# 构建原生可执行文件（默认 ReleaseSafe，自动复制 assets/ 与 AquaShell-Recover.bat 到 zig-out/bin/）
+# Build native executable (default ReleaseSafe; copies assets/ and AquaShell-Recover.bat to zig-out/bin/)
 zig build
 
-# 使用 ReleaseFast 优化构建
+# Build with ReleaseFast optimizations
 zig build -Doptimize=ReleaseFast
 
-# 启动运行
+# Build and launch AquaShell
 zig build run
 
-# 运行全部无头单元测试（117 项）
+# Run all headless unit tests (120 tests)
 zig build test --summary all
 
-# 运行端到端渲染、DPI、全屏避让、Quick Look 面板与 1000 次无泄漏压测
+# Run end-to-end rendering, DPI, fullscreen avoidance, Quick Look, and 1000-cycle zero-leak selftests
 zig build selftest
 
-# 一键打包便携版 Release ZIP 与 SHA-256 校验（输出到 dist/）
+# Package Portable ZIP + One-Click Setup EXE + SHA-256 checksums into dist/
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Package-Portable.ps1
 ```
 
 ---
 
-## 常用快捷键（Quick Look 预览期）
+## Quick Look Shortcuts
 
-| 按键 | 功能 |
+| Key | Action |
 | --- | --- |
-| `Space` / `Esc` | 打开 / 关闭预览 |
-| `↑` `↓` `←` `→` | 在桌面或资源管理器中切换相邻文件并实时更新预览 |
-| `Enter` | 用系统默认应用打开当前文件并关闭预览 |
-| `PageUp` / `PageDown` / `Home` / `End` | PDF 翻页、文本/代码/目录翻页 |
-| `+` / `-` / `0` 或 `Ctrl + 滚轮` | 图片 / PDF 放大、缩小、适配与 100% 切换 |
-| `R` | 图片顺时针旋转 90° |
-| `P` | 音视频 / 动图播放与暂停切换 |
-| `F` / 双击标题栏 | 切换全屏聚焦模式 |
-| `Backspace` | 目录钻取或压缩包内文件预览时返回上一级 |
+| `Space` / `Esc` | Open / close Quick Look preview |
+| `↑` `↓` `←` `→` | Step through adjacent files in Desktop or File Explorer with live preview updates |
+| `Enter` | Open current file in its default application and close preview |
+| `PageUp` / `PageDown` / `Home` / `End` | Navigate PDF pages, code/text documents, or directory entries |
+| `+` / `-` / `0` or `Ctrl + Wheel` | Zoom in, zoom out, fit-to-window, or toggle 100% scale (Images / PDF) |
+| `R` | Rotate image 90° clockwise |
+| `P` | Play / pause audio, video, or animated GIF |
+| `F` / Double-click title bar | Toggle fullscreen focus mode |
+| `Backspace` | Navigate back while drilling into folders or ZIP archives |
 
-> 空格预览开关及其他全局快捷键均可在 **「设置 → 通用 → 快捷键」** 中自由调整。
+> Quick Look and all other global hotkeys can be customized in **Settings → General → Hotkeys**.
 
 ---
 
-## 命令行参数与紧急恢复
+## CLI Options & Emergency Recovery
 
 ```powershell
-# 优雅退出运行中的实例并还原 Windows 任务栏
+# Gracefully exit a running AquaShell instance and restore the Windows Taskbar
 Start-Process .\zig-out\bin\AquaShell.exe -ArgumentList '--quit' -Wait
 
-# 若进程被强杀导致任务栏未恢复，可执行紧急恢复（可选附加 --restart-explorer）
+# Emergency Taskbar recovery if the process was forcefully terminated (optionally append --restart-explorer)
 Start-Process .\zig-out\bin\AquaShell.exe -ArgumentList '--recover' -Wait
 ```
 
-也可直接双击压缩包同目录下的 `AquaShell-Recover.bat` 一键还原系统任务栏。
+You can also double-click `AquaShell-Recover.bat` in the installation/portable directory to restore the Windows Taskbar immediately.
 
-其他参数：
-- `--selftest`：运行完整自检套件；
-- `--selftest-quick-look`：单独运行 Quick Look 面板自检；
-- `--selftest-notes`：单独运行原生便签自检；
-- `--autostart`：开机自启静默模式。
+Additional flags:
+- `--selftest`: Run the full end-to-end self-test suite;
+- `--selftest-quick-look`: Run the Quick Look panel self-test;
+- `--selftest-notes`: Run the Native Notes self-test;
+- `--autostart`: Silent startup mode for Windows login autostart.
 
 ---
 
-## 项目目录结构
+## Project Structure
 
 ```text
 .
-├── assets/                 # 应用图标、菜单图标与拼音词表 (pinyin.bin)
-├── build.zig               # Zig 0.15 构建脚本与单元测试入口
-├── licenses/               # 第三方开源许可声明
+├── assets/                 # Application icons, menu icons, and Pinyin table (pinyin.bin)
+├── screenshots/            # Showcase screenshots for documentation (not bundled in release binaries)
+├── build.zig               # Zig 0.15 build graph, unit tests, and Setup EXE builder
+├── licenses/               # Third-party open-source license notices
 ├── scripts/
-│   ├── AquaShell-Recover.bat     # 紧急恢复 Windows 任务栏批处理
-│   ├── Measure-Performance.ps1   # 性能与长时稳定性压测脚本
-│   └── Package-Portable.ps1      # 便携版 Release 打包与 SHA-256 生成脚本
+│   ├── AquaShell-Recover.bat     # One-click Windows Taskbar emergency recovery script
+│   ├── Measure-Performance.ps1   # Performance and long-run stability benchmark script
+│   └── Package-Portable.ps1      # Portable ZIP, Setup EXE, and SHA-256 release packager
 ├── src/
-│   ├── apps/               # 应用目录、图标缓存、Jump Lists、窗口跟踪与拖放动作
-│   ├── core/               # 配置读写、日志脱敏、崩溃转储、恢复与看门狗
-│   ├── native/             # 入口点、清单与资源定义
-│   ├── panels/             # 控制中心、月历、Launchpad、Spotlight、便签、Quick Look 与设置
-│   ├── render/             # Direct2D / DirectWrite / DirectComposition / GPU 过渡渲染引擎
-│   ├── search/             # 拼音匹配、文件索引与计算器
-│   ├── shell/              # AppBar、桌面图标管理、托盘宿主、全屏检测、热键与多屏/虚拟桌面
-│   ├── status/             # 菜单栏状态、Wi-Fi、蓝牙与输入法控制
-│   └── ui/                 # Dock 视图、菜单栏视图、弹出菜单与玻璃材质解析
-├── tests/                  # 覆盖核心模块、Dock、搜索、托盘、外观、设置、便签与 Quick Look 的单元测试
-└── tools/PinyinTableGen/   # 用于重建 assets/pinyin.bin 的离线工具
+│   ├── apps/               # App catalog, icon cache, Jump Lists, window tracker, drag-and-drop
+│   ├── core/               # Config store, sanitized logging, crash dumps, recovery, watchdog, updater
+│   ├── installer/          # Native one-click Setup EXE, silent in-place updater, and uninstaller
+│   ├── native/             # Entry point, manifest, and Win32 resource definitions
+│   ├── panels/             # Control Center, Calendar, Launchpad, Spotlight, Notes, Quick Look, Settings
+│   ├── render/             # Direct2D / DirectWrite / DirectComposition / GPU transition renderer
+│   ├── search/             # Pinyin matcher, file indexer, and calculator
+│   ├── shell/              # AppBar, desktop icon manager, tray host, fullscreen detector, hotkeys
+│   ├── status/             # Menu bar status, Wi-Fi, Bluetooth, and input method controllers
+│   └── ui/                 # Dock view, Menu Bar view, popup menus, and glass material resolver
+├── tests/                  # Unit tests covering core, updater, Dock, search, tray, settings, Notes, Quick Look
+└── tools/PinyinTableGen/   # Offline generator for assets/pinyin.bin
 ```
 
 ---
 
-## 本地数据存储位置
+## Local Data Locations
 
-| 数据 | 路径 |
+| Data | Path |
 | --- | --- |
-| 用户配置 | `%APPDATA%\AquaShell\config.json`（原子写入、损坏自动备份、外部修改热重载） |
-| 运行日志与崩溃转储 | `%LOCALAPPDATA%\AquaShell\logs\`（按日滚动、自动脱敏用户路径） |
-| 图标缓存 | `%LOCALAPPDATA%\AquaShell\icon-cache\` |
-| 任务栏状态快照 | `%LOCALAPPDATA%\AquaShell\taskbar-state.json` |
+| User Configuration | `%APPDATA%\AquaShell\config.json` (atomic writes, corrupt auto-backup, live reload) |
+| Logs & Crash MiniDumps | `%LOCALAPPDATA%\AquaShell\logs\` (daily rotation, user-path redaction) |
+| Icon Cache | `%LOCALAPPDATA%\AquaShell\icon-cache\` |
+| Taskbar State Snapshot | `%LOCALAPPDATA%\AquaShell\taskbar-state.json` |
 
 ---
 
-## 许可与声明
+## License & Legal Notice
 
-本项目源码采用 [MIT License](LICENSE) 开源，第三方组件声明见 [licenses/](licenses/)。
+This project is licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)**:
+- **Permitted**: Personal use, learning, research, and non-commercial redistribution;
+- **Strictly Prohibited**: Any commercial use, commercial bundling, resale, or revenue-generating deployment. For commercial licensing inquiries, please contact the author.
+- Third-party Pinyin dictionary attribution is located in [licenses/](licenses/).
 
-AquaShell 为独立开源项目，与 Apple Inc. 没有任何从属或合作关系。macOS、Mac 与 Apple 均为 Apple Inc. 的注册商标；本项目不包含任何 Apple 专有字体、图标或系统文件。
+AquaShell is an independent open-source project and is **not affiliated with, endorsed by, or sponsored by Apple Inc.** `macOS`, `Mac`, and `Apple` are trademarks of Apple Inc. AquaShell does not ship any proprietary Apple fonts, icons, or system components.

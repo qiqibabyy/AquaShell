@@ -8,6 +8,7 @@ pub const c = @cImport({
     @cInclude("core/config.h");
     @cInclude("core/autostart.h");
     @cInclude("core/recovery.h");
+    @cInclude("core/updater.h");
     @cInclude("render/anim.h");
     @cInclude("shell/dock_window_motion.h");
     @cInclude("shell/desktop_icons.h");

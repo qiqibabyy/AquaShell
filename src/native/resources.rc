@@ -28,7 +28,7 @@ BEGIN
             VALUE "FileDescription",  "AquaShell Native Shell"
             VALUE "FileVersion",      AS_VERSION_FILE_STR
             VALUE "InternalName",     "AquaShell"
-            VALUE "LegalCopyright",   "MIT License"
+            VALUE "LegalCopyright",   "PolyForm Noncommercial 1.0.0"
             VALUE "OriginalFilename", "AquaShell.exe"
             VALUE "ProductName",      "AquaShell"
             VALUE "ProductVersion",   AS_VERSION_FILE_STR

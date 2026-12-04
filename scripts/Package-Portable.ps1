@@ -110,6 +110,28 @@ try {
     if ($zipInfo.Length -ge 10MB) {
         throw "Portable archive exceeded PRD 10 MB limit ($zipMB MB)."
     }
+
+    # Build one-click AquaShell-Setup.exe embedding the portable ZIP payload
+    $setupPrefix = Join-Path $stagePrefix 'setup'
+    $zipRel = ($zipPath.Substring($repoRoot.Length + 1)).Replace('\', '/')
+    Write-Host "[Package] Building one-click installer AquaShell-Setup-v$ver-win64.exe..."
+    & $zig build setup "-Doptimize=$Optimize" "-Dversion=$ver" "-Dsetup-payload=$zipRel" --prefix $setupPrefix --summary all
+    if ($LASTEXITCODE -ne 0) {
+        throw "Setup installer build failed with exit code $LASTEXITCODE"
+    }
+    $builtSetup = Join-Path $setupPrefix 'bin\AquaShell-Setup.exe'
+    if (-not (Test-Path $builtSetup)) {
+        throw "Expected installer not found: $builtSetup"
+    }
+    $setupName = "AquaShell-Setup-v$ver-win64.exe"
+    $setupOut = Join-Path $outPath $setupName
+    Copy-Item -LiteralPath $builtSetup -Destination $setupOut -Force
+    $setupInfo = Get-Item -LiteralPath $setupOut
+    $setupMB = [math]::Round($setupInfo.Length / 1MB, 2)
+    $setupHash = (Get-FileHash -LiteralPath $setupOut -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$setupHash  $setupName" | Set-Content -LiteralPath "$setupOut.sha256" -Encoding Ascii
+    Write-Host "[Package] One-click installer: $setupOut ($setupMB MB)"
+    Write-Host "[Package] Setup SHA-256: $setupHash"
 } finally {
     if (Test-Path $stagePrefix) {
         Remove-Item -LiteralPath $stagePrefix -Recurse -Force -ErrorAction SilentlyContinue
