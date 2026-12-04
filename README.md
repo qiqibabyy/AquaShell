@@ -1,99 +1,154 @@
 # AquaShell
 
-AquaShell 为 Windows 11 提供接近 macOS 的桌面交互，包括底部 Dock、顶部菜单栏、Launchpad、Spotlight、控制中心、原生便签（Notes / 桌面贴纸）与设置。日常运行仅需普通用户权限（`asInvoker`），支持每显示器 DPI（`PerMonitorV2`）与全屏游戏自动避让。
+[![Windows CI](https://github.com/qiqibabyy/AquaShell/actions/workflows/ci.yml/badge.svg)](https://github.com/qiqibabyy/AquaShell/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-> **架构主线说明**：工程主线已切换至 **Zig + C17 / Win32 + Direct2D / DirectWrite / DirectComposition / WIC 原生壳层**（见 [PRD-native.md](PRD-native.md)），编译产物为无 `.NET` 与无 `GDI+` 常驻依赖的单可执行文件 `zig-out\bin\AquaShell.exe`（约 1.25 MB）。原有的 C# / WPF 实现（`src\AquaShell\`）仅保留作为历史功能参考；全部面板（控制中心、月历、启动台、Spotlight、设置、便签与关于页）均为原生实现，运行时不再调用 `panels\AquaShell.exe`。
+**AquaShell** 是一款为 Windows 10 / 11 打造的轻量、原生 macOS 风格桌面壳层，集成 **Dock 程序坞、顶部菜单栏、控制中心、Launchpad 启动台、Spotlight 聚焦搜索、Quick Look 空格预览、原生便签（Notes / 桌面贴纸）与系统设置**。
 
-## 核心能力一览
+全套组件采用 **Zig + C17 / C++17 + Win32 / Direct2D / DirectWrite / DirectComposition / WIC** 原生编写，无 `.NET`、Electron 或第三方运行库依赖；编译后单可执行文件约 **1.5 MB**，日常仅需普通用户权限（`asInvoker`）即可运行，支持每显示器混合 DPI（`PerMonitorV2`）与全屏游戏自动避让。
 
-- **底部 Dock**：图标放大与自动隐藏、拖拽排序/拖入固定、独立文件与链接分区、系统跳转列表（Jump Lists）、角标与红点提醒、点击前台最小化与平滑缩放/漏斗/淡入淡出窗口过渡动画。
-- **顶部菜单栏与控制中心**：支持停靠/浮动与多种材质外观（含圆角 HostBackdrop 模糊）、系统托盘收纳与折叠溢出面板、托盘红点联动、控制中心快捷开关（Wi-Fi 网络列表、蓝牙、勿扰、电池菜单、输入法与自定义排列）。
-- **Launchpad、Spotlight 与原生便签**：Launchpad 支持桌面快捷方式/文件夹互移与拼音搜索；Spotlight 支持应用、文件索引、便签内容检索与内置计算器；内置 Mac Notes / Stickies 风格原生便签。
-- **空格预览**：在资源管理器或桌面选中本地项目，按空格预览图片、文本、PDF、文件夹或 ZIP 及同类压缩包。单击目录条目可打开。方向键跟随选择，PageUp 和 PageDown 翻页，空格或 Esc 关闭，Enter 打开。可在「设置 → 通用 → 快捷键 → 空格预览」关闭。
-- **稳定性与安全恢复**：外部超轻量看门狗 `--watchdog`、崩溃自动还原系统任务栏并输出精简 MiniDump（`%LOCALAPPDATA%\AquaShell\logs\crash-*.dmp`）。
+---
 
-## 壳层互斥策略（重要）
+## 核心特性
 
-**同一时刻只允许一个 AquaShell 壳层管理 Windows 任务栏与桌面工作区：**
+- **Dock 程序坞**
+  - 支持 **底部 / 左侧 / 右侧** 自由停靠，自动避让桌面图标并支持桌面图标靠右排列；
+  - 图标平滑放大、自动隐藏、拖拽排序、拖放文件固定到独立文件/链接分区；
+  - 支持拖放文件至 Dock 回收站与固定文件夹、macOS 风格文件夹叠放预览与自定义图标配色；
+  - 支持应用跳转列表（Jump Lists）、未读角标/红点提醒、点击前台最小化及 GPU 窗口过渡动画（缩放 / 漏斗 / 淡入淡出）。
+- **顶部菜单栏、托盘与控制中心**
+  - 支持停靠与浮动两种形态及多种材质外观（纯色 / 半透明 / 模糊 / Acrylic / Liquid Glass，支持圆角 HostBackdrop 模糊）；
+  - 系统托盘收纳、图标拖拽排序、折叠溢出面板、托盘红点联动与右键快捷任务管理器入口；
+  - 原生控制中心（Wi-Fi 网络列表、蓝牙、勿扰模式、电池菜单、输入法与模块自定义排列）及月历面板。
+- **Quick Look（macOS 同款空格预览）**
+  - 在桌面或资源管理器中选中文件按 **空格键** 即可打开悬浮预览，方向键无缝切换选中项，不抢占资源管理器焦点；
+  - **图片与动图**：静图（含 EXIF 方向）、GIF 动图播放、透明棋盘格、缩放（25%–800%）、拖拽平移、90° 旋转与复制图片；
+  - **原生音视频**：基于 Windows Media Foundation 实时播放常见音频（`.mp3`/`.wav`/`.flac`/`.m4a` 等）与视频（`.mp4`/`.mkv`/`.mov`/`.webm` 等），带播控条、进度拖动、静音与实时音频律动柱；
+  - **Word / Office 与 PDF**：原生解码 `.doc`/`.docx`/`.rtf`/`.wps`/`.xlsx`/`.pptx`，自动接入系统 Office 原排版（`IPreviewHandler`，内存只读流加载不锁原文件，支持顶栏一键切换「原排版 / 纯文本」）；PDF 采用独立无窗口进程高清分页渲染；
+  - **代码、Markdown 与表格**：多语言词法高亮 + 行号沟槽、Markdown 排版/源码视图切换、CSV/TSV/Excel 原生表格网格；
+  - **文件夹、ZIP、字体与信息卡**：文件夹双击钻取浏览、ZIP 包内小体积文本/图片直接内存预览（不落盘）、`.ttf`/`.otf`/`.ttc` 内存字体多字号样张、以及带高清缩略图的双栏信息卡片。
+- **Launchpad 启动台、Spotlight 与原生便签**
+  - **Launchpad**：支持中文拼音首字母/全拼搜索，以及桌面快捷方式与文件夹互移；
+  - **Spotlight**：极速检索本地应用、文件索引、便签内容并内置实时计算器；
+  - **原生便签**：Mac Notes 与 Stickies 桌面贴纸双形态，支持多文件夹、置顶、纸色切换与自动持久化。
+- **全屏避让、多屏与安全恢复**
+  - 按显示器独立判定全屏（独占全屏游戏、无边框全屏、`F11` 浏览器/演示），自动取消置顶并释放 AppBar，退出全屏 300 ms 稳定后自动恢复；
+  - 随行超轻量外部看门狗 `--watchdog`（约 1.2 MB 内存），进程异常结束时自动还原 Windows 任务栏，并输出精简 MiniDump 便于排查。
 
-- **原生主线**（`zig-out\bin\AquaShell.exe`）使用互斥体 `Local\AquaShell`（退出事件 `Local\AquaShell.Native.Quit`，二次激活事件 `Local\AquaShell.Native.Activate`）。
-- **不可与旧版 WPF 壳层（`dist\AquaShell\AquaShell.exe`）或旧预览版（`dist\AquaShell-NativePreview\AquaShell-NativePreview.exe`）同时运行。** 原生主线启动时会主动检测 `Local\AquaShell.SingleInstance`、`Local\AquaShell.Quit` 与 `Local\AquaShell.NativePreview`；若发现其他壳层正在运行，将提示并拒绝重复接管桌面。
-- 已运行原生主线时再次启动 `AquaShell.exe`，会唤醒已有实例打开设置面板并立即退出新进程。
+---
 
-## 原生主线构建与运行（Zig 0.15+）
+## 快速上手
 
-前置条件：Windows 10/11 x64 与 **Zig 0.15.2+**（无需安装 `.NET SDK` 或额外 VC++ 运行库即可编译运行原生核心）。
+### 方式一：直接下载便携版（推荐）
+
+1. 前往本仓库 **Releases** 页面下载 `AquaShell-v*-win64-portable.zip` 并解压到任意目录；
+2. 双击运行 `AquaShell.exe` 即可启用（无需安装，不写入系统目录）；
+3. 若需退出，点击左上角 AquaShell 菜单或 Dock 右键菜单选择 **「退出 AquaShell」**。
+
+### 方式二：从源码构建
+
+前置条件：Windows 10 / 11 (x64) + **Zig 0.15.2+**（无需安装 `.NET SDK` 或 Visual Studio）。
 
 ```powershell
-# 构建原生主线（默认 ReleaseSafe，自动复制 assets/ 与 AquaShell-Recover.bat 到 zig-out/bin/）
+# 构建原生可执行文件（默认 ReleaseSafe，自动复制 assets/ 与 AquaShell-Recover.bat 到 zig-out/bin/）
 zig build
 
-# 切换优化级别（例如 ReleaseFast）
+# 使用 ReleaseFast 优化构建
 zig build -Doptimize=ReleaseFast
 
-# 启动原生核心
+# 启动运行
 zig build run
 
-# 运行无 UI 单元测试（102 项，按领域拆分于 tests/）
+# 运行全部无头单元测试（117 项）
 zig build test --summary all
 
-# 运行 D2D/DComp 渲染、DPI 命中、全屏避让、配置恢复、WIC 图标缓存、24 项 Dock 布局与 1000 次泄漏压测
+# 运行端到端渲染、DPI、全屏避让、Quick Look 面板与 1000 次无泄漏压测
 zig build selftest
 
-# 一键打包便携 ZIP 与 SHA-256 校验（输出到 dist/，不干扰运行中的 zig-out/bin/AquaShell.exe）
+# 一键打包便携版 Release ZIP 与 SHA-256 校验（输出到 dist/）
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Package-Portable.ps1
 ```
 
-常用命令行参数（针对 `zig-out\bin\AquaShell.exe`）：
+---
 
-- `--quit`：通知运行中的原生实例恢复系统任务栏并干净退出。
-- `--recover`（可选搭配 `--restart-explorer`）：无 UI 紧急恢复系统任务栏原始状态并广播刷新桌面工作区。
-- `--watchdog <pid>`：超轻量崩溃看门狗子进程（约 1.2 MB 专用工作集），在主进程被强制杀死或异常退出时自动还原系统任务栏。
-- `--selftest`：在隔离模式下校验窗口样式、D2D/DComp 渲染、100%/150% DPI 命中、对比度、全屏避让、配置原子写/损坏备份/脱敏及 1,000 次窗口创建销毁无泄漏压测。
-- `--selftest-quick-look`：验证预览窗口的异步读取、文本布局、双页 PDF 和关闭清理。
-- `--autostart`：登录自启静默模式。
+## 常用快捷键（Quick Look 预览期）
 
-## 全屏避让、多显示器、虚拟桌面与性能验证
+| 按键 | 功能 |
+| --- | --- |
+| `Space` / `Esc` | 打开 / 关闭预览 |
+| `↑` `↓` `←` `→` | 在桌面或资源管理器中切换相邻文件并实时更新预览 |
+| `Enter` | 用系统默认应用打开当前文件并关闭预览 |
+| `PageUp` / `PageDown` / `Home` / `End` | PDF 翻页、文本/代码/目录翻页 |
+| `+` / `-` / `0` 或 `Ctrl + 滚轮` | 图片 / PDF 放大、缩小、适配与 100% 切换 |
+| `R` | 图片顺时针旋转 90° |
+| `P` | 音视频 / 动图播放与暂停切换 |
+| `F` / 双击标题栏 | 切换全屏聚焦模式 |
+| `Backspace` | 目录钻取或压缩包内文件预览时返回上一级 |
 
-- **按显示器独立全屏避让**：菜单栏与 Dock 按各自所在显示器独立判定全屏（支持 D3D 独占全屏、无边框全屏游戏、`F11` 浏览器与演示全屏），前台切换或收到 `ABN_FULLSCREENAPP` 时**先取消 `HWND_TOPMOST` 再隐藏并释放 AppBar**，退出全屏 300 ms 稳定后自动恢复。
-- **多显示器与混合 DPI（`PerMonitorV2`）**：菜单栏与 Dock 均支持配置在主屏或跟随鼠标所在屏（含负坐标布局与热拔出自动回退主屏），并在各自屏独立响应 `WM_DPICHANGED` 与 `WM_DISPLAYCHANGE`。
-- **虚拟桌面尽力切换**：Dock 保留其他虚拟桌面窗口并按 Windows 11/10 版本匹配 `IVirtualDesktopManagerInternal` 尝试切换桌面，右键菜单清晰标注「其他桌面」，不支持的系统版本自动降级不崩溃。
-- **性能与 8 小时稳定性压测**：
+> 空格预览开关及其他全局快捷键均可在 **「设置 → 通用 → 快捷键」** 中自由调整。
 
-```powershell
-# 启动耗时、空载内存、5 面板回落与 60s 空载 CPU 测试
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Measure-Performance.ps1 -IdleSeconds 60 -KeepRunning
+---
 
-# 8 小时连续运行稳定性（CSV 写入 %LOCALAPPDATA%\AquaShell\logs\）
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Measure-Performance.ps1 -SoakMinutes 480 -KeepRunning
-```
-
-## 退出、移除与恢复
-
-在左上角 AquaShell 菜单或 Dock 右键菜单选择「退出 AquaShell」，或运行：
+## 命令行参数与紧急恢复
 
 ```powershell
+# 优雅退出运行中的实例并还原 Windows 任务栏
 Start-Process .\zig-out\bin\AquaShell.exe -ArgumentList '--quit' -Wait
-```
 
-如果进程被强制结束且系统任务栏仍处于自动隐藏，运行同目录的 `AquaShell-Recover.bat`（或加 `explorer` 参数顺带重启资源管理器），也可执行：
-
-```powershell
+# 若进程被强杀导致任务栏未恢复，可执行紧急恢复（可选附加 --restart-explorer）
 Start-Process .\zig-out\bin\AquaShell.exe -ArgumentList '--recover' -Wait
 ```
 
-| 数据 | 位置 |
+也可直接双击压缩包同目录下的 `AquaShell-Recover.bat` 一键还原系统任务栏。
+
+其他参数：
+- `--selftest`：运行完整自检套件；
+- `--selftest-quick-look`：单独运行 Quick Look 面板自检；
+- `--selftest-notes`：单独运行原生便签自检；
+- `--autostart`：开机自启静默模式。
+
+---
+
+## 项目目录结构
+
+```text
+.
+├── assets/                 # 应用图标、菜单图标与拼音词表 (pinyin.bin)
+├── build.zig               # Zig 0.15 构建脚本与单元测试入口
+├── licenses/               # 第三方开源许可声明
+├── scripts/
+│   ├── AquaShell-Recover.bat     # 紧急恢复 Windows 任务栏批处理
+│   ├── Measure-Performance.ps1   # 性能与长时稳定性压测脚本
+│   └── Package-Portable.ps1      # 便携版 Release 打包与 SHA-256 生成脚本
+├── src/
+│   ├── apps/               # 应用目录、图标缓存、Jump Lists、窗口跟踪与拖放动作
+│   ├── core/               # 配置读写、日志脱敏、崩溃转储、恢复与看门狗
+│   ├── native/             # 入口点、清单与资源定义
+│   ├── panels/             # 控制中心、月历、Launchpad、Spotlight、便签、Quick Look 与设置
+│   ├── render/             # Direct2D / DirectWrite / DirectComposition / GPU 过渡渲染引擎
+│   ├── search/             # 拼音匹配、文件索引与计算器
+│   ├── shell/              # AppBar、桌面图标管理、托盘宿主、全屏检测、热键与多屏/虚拟桌面
+│   ├── status/             # 菜单栏状态、Wi-Fi、蓝牙与输入法控制
+│   └── ui/                 # Dock 视图、菜单栏视图、弹出菜单与玻璃材质解析
+├── tests/                  # 覆盖核心模块、Dock、搜索、托盘、外观、设置、便签与 Quick Look 的单元测试
+└── tools/PinyinTableGen/   # 用于重建 assets/pinyin.bin 的离线工具
+```
+
+---
+
+## 本地数据存储位置
+
+| 数据 | 路径 |
 | --- | --- |
-| 配置 | `%APPDATA%\AquaShell\config.json`（原子写入、损坏自动备份为 `config.corrupt.<timestamp>.json`、外部修改热重载） |
-| 日志与崩溃转储 | `%LOCALAPPDATA%\AquaShell\logs\aquashell-YYYYMMDD.log`（按日滚动、保留 7 天、自动脱敏用户目录）及 `crash-*.dmp`（最多保留 5 份） |
+| 用户配置 | `%APPDATA%\AquaShell\config.json`（原子写入、损坏自动备份、外部修改热重载） |
+| 运行日志与崩溃转储 | `%LOCALAPPDATA%\AquaShell\logs\`（按日滚动、自动脱敏用户路径） |
 | 图标缓存 | `%LOCALAPPDATA%\AquaShell\icon-cache\` |
-| 任务栏恢复日志 | `%LOCALAPPDATA%\AquaShell\taskbar-state.json`（已与参考实现统一，兼容迁移旧版 `native-taskbar.state`） |
+| 任务栏状态快照 | `%LOCALAPPDATA%\AquaShell\taskbar-state.json` |
 
-## 历史参考构建（WPF 参考实现与旧预览脚本）
+---
 
-- `src\AquaShell\`（.NET 8 / WPF）仅作行为对照参考：`dotnet test .\AquaShell.sln -c Release`。
-- 过渡期预览脚本 `scripts\Build-NativePreview.ps1` 仍保留可用（`-NativeOnly` 仅重编预览 EXE），但主线开发请统一使用根目录 `zig build`。
+## 许可与声明
 
-## 许可
+本项目源码采用 [MIT License](LICENSE) 开源，第三方组件声明见 [licenses/](licenses/)。
 
-源码采用 [MIT 许可](LICENSE)，第三方声明见 `licenses/`。AquaShell 是独立开源项目，与 Apple Inc. 没有任何从属或合作关系。macOS、Mac 和 Apple 是 Apple Inc. 的商标。本应用不包含 Apple 的专有字体、图标或系统组件。
+AquaShell 为独立开源项目，与 Apple Inc. 没有任何从属或合作关系。macOS、Mac 与 Apple 均为 Apple Inc. 的注册商标；本项目不包含任何 Apple 专有字体、图标或系统文件。

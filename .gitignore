@@ -1,23 +1,24 @@
-**/bin/
-**/obj/
-/.vs/
-/dist/
-*.user
-*.suo
-
-# Native (Zig/C) build outputs and caches
+# Build outputs and caches
 zig-out/
 zig-out-*/
 .zig-cache/
 zig-cache/
-# Local backups
+/dist/
+**/bin/
+**/obj/
+/.vs/
+*.user
+*.suo
+
+# Local temporary files and backups
+/tmp/
 *.bak
 *.bak-*
 *.in-use-*
-# Logs
 *.log
 logs/
-# Binaries / local toolchains
+
+# Binaries and local toolchains
 *.exe
 *.pdb
 *.obj
