@@ -74,6 +74,7 @@ typedef struct {
     wchar_t shortcut_path[AS_PATH_CAP];
     wchar_t cache_key[AS_PATH_CAP];
     wchar_t icon_file[AS_PATH_CAP];
+    wchar_t folder_path[AS_PATH_CAP];
     const wchar_t *panel;
     const wchar_t *asset;
     int icon_index;
@@ -119,6 +120,7 @@ static int g_prev_win_count[AS_MAX_DOCK_ITEMS];
 static BOOL g_prev_other_desk[AS_MAX_DOCK_ITEMS];
 static int g_item_count = 0;
 static BOOL g_prev_trash_full = FALSE;
+static ULONGLONG g_prev_folder_sig[AS_MAX_DOCK_ITEMS];
 static int g_prev_badge_count[AS_MAX_DOCK_ITEMS];
 static BOOL g_prev_badge_dot[AS_MAX_DOCK_ITEMS];
 
@@ -1024,6 +1026,36 @@ static void fill_pinned_item(const AsPinnedApp *pin, int slot, BOOL *claimed,
     it->shortcut_path = bk->shortcut_path[0] ? bk->shortcut_path : NULL;
     it->cache_key = bk->cache_key;
     it->icon_file = bk->icon_file[0] ? bk->icon_file : NULL;
+
+    /* Detect real filesystem directory for pinned folders (including .lnk shortcuts to folders) */
+    if (it->is_file_zone && !it->is_broken && _wcsicmp(pin->kind, L"shellitem") != 0 &&
+        _wcsicmp(pin->kind, L"url") != 0) {
+        wchar_t candidate[AS_PATH_CAP] = {0};
+        if (_wcsicmp(pin->kind, L"lnk") == 0) {
+            AsShortcutInfo sc;
+            if (as_shortcut_read_lnk(pin->target, &sc) && sc.target[0]) {
+                lstrcpynW(candidate, sc.target, ARRAYSIZE(candidate));
+            }
+        } else {
+            DWORD n = ExpandEnvironmentStringsW(pin->target, candidate, ARRAYSIZE(candidate));
+            if (n == 0 || n >= ARRAYSIZE(candidate)) {
+                lstrcpynW(candidate, pin->target, ARRAYSIZE(candidate));
+            }
+        }
+        if (candidate[0]) {
+            DWORD attrs = GetFileAttributesW(candidate);
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                lstrcpynW(bk->folder_path, candidate, ARRAYSIZE(bk->folder_path));
+                it->is_folder = TRUE;
+                it->folder_path = bk->folder_path;
+                it->folder_display = as_dock_folder_parse_display(pin->folder_display);
+                it->folder_sort = as_dock_folder_parse_sort(pin->folder_sort);
+                it->folder_color = as_dock_folder_parse_color(pin->folder_color);
+                it->folder_click = as_dock_folder_parse_click(pin->folder_click);
+                it->folder_stamp = as_dock_folder_write_stamp(bk->folder_path);
+            }
+        }
+    }
 }
 
 AsDockChange as_apps_refresh_dock_items(const AsDockItem **out_items, int *out_count)
@@ -1260,7 +1292,13 @@ AsDockChange as_apps_refresh_dock_items(const AsDockItem **out_items, int *out_c
     BOOL indicators_changed = compute_badges(next_count);
 
     for (int i = 0; i < next_count; i++) {
-        if (!layout_changed && _wcsicmp(new_keys[i], g_prev_keys[i]) != 0) {
+        ULONGLONG fsig = 0;
+        if (g_items[i].is_folder) {
+            fsig = (g_items[i].folder_stamp ^ ((ULONGLONG)g_items[i].folder_display << 56) ^
+                ((ULONGLONG)g_items[i].folder_sort << 52) ^ ((ULONGLONG)g_items[i].folder_color << 44) ^
+                ((ULONGLONG)g_items[i].folder_click << 40)) | 1ULL;
+        }
+        if (!layout_changed && (_wcsicmp(new_keys[i], g_prev_keys[i]) != 0 || fsig != g_prev_folder_sig[i])) {
             layout_changed = TRUE;
         }
         if (!layout_changed &&
@@ -1269,6 +1307,7 @@ AsDockChange as_apps_refresh_dock_items(const AsDockItem **out_items, int *out_c
              g_items[i].on_other_desktop != g_prev_other_desk[i])) {
             indicators_changed = TRUE;
         }
+        g_prev_folder_sig[i] = fsig;
     }
 
     for (int i = 0; i < next_count; i++) {

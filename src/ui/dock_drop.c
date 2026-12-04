@@ -19,6 +19,22 @@ DWORD as_dock_drop_pick_effect(DWORD allowed)
     return DROPEFFECT_NONE;
 }
 
+DWORD as_dock_drop_pick_effect_for_action(AsDockDropAction action, DWORD allowed)
+{
+    switch (action) {
+    case AS_DOCK_DROP_REJECT:
+    case AS_DOCK_DROP_FULL:
+        return DROPEFFECT_NONE;
+    case AS_DOCK_DROP_TRASH:
+    case AS_DOCK_DROP_FOLDER_MOVE:
+        return (allowed & DROPEFFECT_MOVE) ? DROPEFFECT_MOVE : DROPEFFECT_NONE;
+    case AS_DOCK_DROP_FOLDER_COPY:
+        return (allowed & DROPEFFECT_COPY) ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+    default:
+        return as_dock_drop_pick_effect(allowed);
+    }
+}
+
 static CLIPFORMAT clip_format(const wchar_t *name)
 {
     return (CLIPFORMAT)RegisterClipboardFormatW(name);
@@ -248,21 +264,34 @@ static void set_description(AsDockDropTarget *t, DROPIMAGETYPE type, const wchar
     }
 }
 
-static DWORD update_feedback(AsDockDropTarget *t, POINTL pt, DWORD allowed)
+static void set_dword_data(IDataObject *data, const wchar_t *format_name, DWORD value)
+{
+    if (!data || !format_name) return;
+    set_hglobal_data(data, clip_format(format_name), &value, sizeof(value));
+}
+
+static DWORD update_feedback(AsDockDropTarget *t, POINTL pt, DWORD key_state, DWORD allowed,
+    AsDockDropAction *out_action)
 {
     AsDockDropFeedback fb;
     memset(&fb, 0, sizeof(fb));
     if (t->item_count > 0 && t->on_drag_over) {
         POINT cpt = { pt.x, pt.y };
         ScreenToClient(t->hwnd, &cpt);
-        t->on_drag_over(cpt, t->items, t->item_count, &fb, t->ctx);
+        t->on_drag_over(cpt, t->items, t->item_count, key_state, allowed, &fb, t->ctx);
     }
-    DWORD effect = fb.action == AS_DOCK_DROP_REJECT || fb.action == AS_DOCK_DROP_FULL
-        ? DROPEFFECT_NONE : as_dock_drop_pick_effect(allowed);
+    if (out_action) *out_action = fb.action;
+    DWORD effect = as_dock_drop_pick_effect_for_action(fb.action, allowed);
     if (fb.action == AS_DOCK_DROP_FULL) {
         set_description(t, DROPIMAGE_NONE, L"Dock \x5DF2\x6EE1\xFF08" L"48 \x4E2A\xFF09", NULL);
     } else if (effect == DROPEFFECT_NONE) {
         set_description(t, DROPIMAGE_INVALID, NULL, NULL);
+    } else if (fb.action == AS_DOCK_DROP_TRASH) {
+        set_description(t, DROPIMAGE_MOVE, L"\x79FB\x81F3 %1", fb.app_name[0] ? fb.app_name : L"\x56DE\x6536\x7AD9");
+    } else if (fb.action == AS_DOCK_DROP_FOLDER_MOVE) {
+        set_description(t, DROPIMAGE_MOVE, L"\x79FB\x81F3 %1", fb.app_name);
+    } else if (fb.action == AS_DOCK_DROP_FOLDER_COPY) {
+        set_description(t, DROPIMAGE_COPY, L"\x590D\x5236\x5230 %1", fb.app_name);
     } else {
         DROPIMAGETYPE type = effect == DROPEFFECT_LINK ? DROPIMAGE_LINK : DROPIMAGE_COPY;
         if (fb.action == AS_DOCK_DROP_OPEN_WITH) {
@@ -323,7 +352,6 @@ static ULONG STDMETHODCALLTYPE drop_release(IDropTarget *self)
 static HRESULT STDMETHODCALLTYPE drop_drag_enter(IDropTarget *self, IDataObject *data,
     DWORD grfKeyState, POINTL pt, DWORD *pdwEffect)
 {
-    (void)grfKeyState;
     AsDockDropTarget *t = (AsDockDropTarget *)self;
     end_session(t);
     if (data) {
@@ -332,7 +360,7 @@ static HRESULT STDMETHODCALLTYPE drop_drag_enter(IDropTarget *self, IDataObject 
         t->item_count = as_dock_drop_collect(data, t->items, AS_PIN_MAX_DROP_ITEMS);
     }
     DWORD allowed = pdwEffect ? *pdwEffect : DROPEFFECT_NONE;
-    DWORD effect = update_feedback(t, pt, allowed);
+    DWORD effect = update_feedback(t, pt, grfKeyState, allowed, NULL);
     if (pdwEffect) *pdwEffect = effect;
     if (t->helper) {
         POINT spt = { pt.x, pt.y };
@@ -344,10 +372,9 @@ static HRESULT STDMETHODCALLTYPE drop_drag_enter(IDropTarget *self, IDataObject 
 static HRESULT STDMETHODCALLTYPE drop_drag_over(IDropTarget *self, DWORD grfKeyState,
     POINTL pt, DWORD *pdwEffect)
 {
-    (void)grfKeyState;
     AsDockDropTarget *t = (AsDockDropTarget *)self;
     DWORD allowed = pdwEffect ? *pdwEffect : DROPEFFECT_NONE;
-    DWORD effect = update_feedback(t, pt, allowed);
+    DWORD effect = update_feedback(t, pt, grfKeyState, allowed, NULL);
     if (pdwEffect) *pdwEffect = effect;
     if (t->helper) {
         POINT spt = { pt.x, pt.y };
@@ -363,7 +390,7 @@ static HRESULT STDMETHODCALLTYPE drop_drag_leave(IDropTarget *self)
     if (t->on_drag_over) {
         AsDockDropFeedback fb;
         memset(&fb, 0, sizeof(fb));
-        t->on_drag_over((POINT){ -1, -1 }, NULL, 0, &fb, t->ctx);
+        t->on_drag_over((POINT){ -1, -1 }, NULL, 0, 0, DROPEFFECT_NONE, &fb, t->ctx);
     }
     end_session(t);
     return S_OK;
@@ -372,7 +399,6 @@ static HRESULT STDMETHODCALLTYPE drop_drag_leave(IDropTarget *self)
 static HRESULT STDMETHODCALLTYPE drop_on_drop(IDropTarget *self, IDataObject *data,
     DWORD grfKeyState, POINTL pt, DWORD *pdwEffect)
 {
-    (void)grfKeyState;
     AsDockDropTarget *t = (AsDockDropTarget *)self;
     DWORD allowed = pdwEffect ? *pdwEffect : DROPEFFECT_NONE;
     if (!t->data && data) {
@@ -380,7 +406,8 @@ static HRESULT STDMETHODCALLTYPE drop_on_drop(IDropTarget *self, IDataObject *da
         data->lpVtbl->AddRef(data);
         t->item_count = as_dock_drop_collect(data, t->items, AS_PIN_MAX_DROP_ITEMS);
     }
-    DWORD effect = update_feedback(t, pt, allowed);
+    AsDockDropAction action = AS_DOCK_DROP_REJECT;
+    DWORD effect = update_feedback(t, pt, grfKeyState, allowed, &action);
     if (t->helper) {
         POINT spt = { pt.x, pt.y };
         t->helper->lpVtbl->Drop(t->helper, data, &spt, effect);
@@ -388,15 +415,23 @@ static HRESULT STDMETHODCALLTYPE drop_on_drop(IDropTarget *self, IDataObject *da
     if (effect != DROPEFFECT_NONE && t->on_drop && t->item_count > 0) {
         POINT cpt = { pt.x, pt.y };
         ScreenToClient(t->hwnd, &cpt);
-        t->on_drop(t->items, t->item_count, cpt, t->ctx);
+        t->on_drop(t->items, t->item_count, cpt, action, t->ctx);
+    }
+    /* Windows Shell Optimized Move protocol: we perform the move/recycle via IFileOperation
+       asynchronously ourselves, so tell the drag source NOT to delete the source files a second time. */
+    DWORD reported_effect = effect;
+    if (effect == DROPEFFECT_MOVE && t->data) {
+        set_dword_data(t->data, CFSTR_LOGICALPERFORMEDDROPEFFECT, DROPEFFECT_MOVE);
+        set_dword_data(t->data, CFSTR_PERFORMEDDROPEFFECT, DROPEFFECT_NONE);
+        reported_effect = DROPEFFECT_NONE;
     }
     if (t->on_drag_over) {
         AsDockDropFeedback fb;
         memset(&fb, 0, sizeof(fb));
-        t->on_drag_over((POINT){ -1, -1 }, NULL, 0, &fb, t->ctx);
+        t->on_drag_over((POINT){ -1, -1 }, NULL, 0, 0, DROPEFFECT_NONE, &fb, t->ctx);
     }
     end_session(t);
-    if (pdwEffect) *pdwEffect = effect;
+    if (pdwEffect) *pdwEffect = reported_effect;
     return S_OK;
 }
 

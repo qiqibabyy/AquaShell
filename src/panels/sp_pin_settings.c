@@ -196,8 +196,11 @@ static void report_added(SpState *st, int added)
     sp_notice(st, msg);
 }
 
-static void pin_drop_over(POINT pt, const AsPinCandidate *items, int count, AsDockDropFeedback *out, void *ctx)
+static void pin_drop_over(POINT pt, const AsPinCandidate *items, int count,
+    DWORD key_state, DWORD allowed, AsDockDropFeedback *out, void *ctx)
 {
+    (void)key_state;
+    (void)allowed;
     SpState *st = (SpState *)ctx;
     BOOL over = st->page == AS_SETTINGS_PAGE_DOCK && count > 0 && PtInRect(&st->pin_drop_rect, pt);
     if (over != st->pin_drag_hover) {
@@ -214,8 +217,9 @@ static void pin_drop_over(POINT pt, const AsPinCandidate *items, int count, AsDo
         if (as_pin_find_duplicate(&st->cfg, &items[i]) < 0) { out->action = AS_DOCK_DROP_PIN; break; }
 }
 
-static void pin_drop(const AsPinCandidate *items, int count, POINT pt, void *ctx)
+static void pin_drop(const AsPinCandidate *items, int count, POINT pt, AsDockDropAction action, void *ctx)
 {
+    (void)action;
     SpState *st = (SpState *)ctx;
     st->pin_drag_hover = FALSE;
     sp_invalidate(st);

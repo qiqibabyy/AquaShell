@@ -3727,3 +3727,588 @@ extern "C" AsBitmap *as_bitmap_blur(const AsBitmap *src, float sigma)
     safe_release(dc);
     return result;
 }
+
+extern "C" AsBitmap *as_bitmap_load_shell_thumb(const wchar_t *path, int target_px)
+{
+    if (!g_rc.wic_factory || !path || !path[0]) return nullptr;
+    int desired = target_px > 0 ? target_px : 192;
+
+    wchar_t expanded[AS_PATH_CAP];
+    DWORD len = ExpandEnvironmentStringsW(path, expanded, ARRAYSIZE(expanded));
+    const wchar_t *parse_name = (len && len < ARRAYSIZE(expanded)) ? expanded : path;
+    DWORD attrs = GetFileAttributesW(parse_name);
+    BOOL is_dir = (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
+
+    IShellItemImageFactory *img_factory = nullptr;
+    if (SUCCEEDED(SHCreateItemFromParsingName(parse_name, nullptr,
+            __uuidof(IShellItemImageFactory), (void **)&img_factory)) && img_factory) {
+        SIZE sz = { desired, desired };
+        HBITMAP hbmp = nullptr;
+        /* Directories use clean icon only; files prefer rich thumbnails (photos/PDFs/videos) then icon */
+        SIIGBF flags = is_dir
+            ? (SIIGBF)(SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
+            : (SIIGBF)(SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY);
+        HRESULT hr = img_factory->GetImage(sz, flags, &hbmp);
+        if ((FAILED(hr) || !hbmp) && !is_dir) {
+            hr = img_factory->GetImage(sz, (SIIGBF)(SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK), &hbmp);
+        }
+        img_factory->Release();
+        if (SUCCEEDED(hr) && hbmp) {
+            IWICBitmap *wic_bmp = nullptr;
+            AsBitmap *result = nullptr;
+            if (SUCCEEDED(g_rc.wic_factory->CreateBitmapFromHBITMAP(
+                    hbmp, nullptr, WICBitmapUseAlpha, &wic_bmp)) && wic_bmp) {
+                result = bitmap_from_wic_source_ex(g_rc.wic_factory, wic_bmp, desired);
+                wic_bmp->Release();
+            }
+            if (result && result->pixels) {
+                BOOL any_alpha = FALSE;
+                int total_px = result->width * result->height;
+                for (int i = 0; i < total_px; i++) {
+                    if (result->pixels[i * 4 + 3] != 0) {
+                        any_alpha = TRUE;
+                        break;
+                    }
+                }
+                if (!any_alpha) {
+                    as_bitmap_destroy(result);
+                    result = nullptr;
+                    IWICBitmap *opaque_bmp = nullptr;
+                    if (SUCCEEDED(g_rc.wic_factory->CreateBitmapFromHBITMAP(
+                            hbmp, nullptr, WICBitmapIgnoreAlpha, &opaque_bmp)) && opaque_bmp) {
+                        result = bitmap_from_wic_source_ex(g_rc.wic_factory, opaque_bmp, desired);
+                        opaque_bmp->Release();
+                    }
+                }
+            }
+            DeleteObject(hbmp);
+            if (result) return result;
+        }
+    }
+    return as_bitmap_load_shell(path, nullptr, 0, desired);
+}
+
+static ID2D1LinearGradientBrush *make_vgrad(ID2D1RenderTarget *rt, float y0, float y1,
+    AsColor top, AsColor bottom)
+{
+    D2D1_GRADIENT_STOP stops[2] = {
+        { 0.0f, to_d2d_color(top) },
+        { 1.0f, to_d2d_color(bottom) }
+    };
+    ID2D1GradientStopCollection *coll = nullptr;
+    ID2D1LinearGradientBrush *brush = nullptr;
+    if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &coll)) && coll) {
+        D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES props = D2D1::LinearGradientBrushProperties(
+            D2D1::Point2F(0.0f, y0), D2D1::Point2F(0.0f, y1));
+        rt->CreateLinearGradientBrush(&props, nullptr, coll, &brush);
+        coll->Release();
+    }
+    return brush;
+}
+
+static ID2D1StrokeStyle *make_round_stroke(void)
+{
+    if (!g_rc.d2d_factory) return nullptr;
+    D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+        D2D1_LINE_JOIN_ROUND, 4.0f, D2D1_DASH_STYLE_SOLID, 0.0f);
+    ID2D1StrokeStyle *ss = nullptr;
+    g_rc.d2d_factory->CreateStrokeStyle(&sp, nullptr, 0, &ss);
+    return ss;
+}
+
+static void draw_folder_glyph_pass(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *brush,
+    ID2D1StrokeStyle *stroke, const AsMacFolderStyle *style, float ox, float oy)
+{
+    const float cx = 128.0f + ox;
+    const float cy = 148.0f + oy;
+
+    switch (style->glyph) {
+    case AS_FOLDER_GLYPH_DOWNLOADS: {
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 33.0f, 33.0f), brush, 5.2f, stroke);
+        rt->DrawLine(D2D1::Point2F(cx, cy - 17.0f), D2D1::Point2F(cx, cy + 15.0f), brush, 5.6f, stroke);
+        rt->DrawLine(D2D1::Point2F(cx - 13.0f, cy + 3.0f), D2D1::Point2F(cx, cy + 16.5f), brush, 5.6f, stroke);
+        rt->DrawLine(D2D1::Point2F(cx + 13.0f, cy + 3.0f), D2D1::Point2F(cx, cy + 16.5f), brush, 5.6f, stroke);
+        break;
+    }
+    case AS_FOLDER_GLYPH_DOCUMENTS: {
+        ID2D1PathGeometry *pg = nullptr;
+        ID2D1GeometrySink *sink = nullptr;
+        if (SUCCEEDED(g_rc.d2d_factory->CreatePathGeometry(&pg)) && pg && SUCCEEDED(pg->Open(&sink))) {
+            sink->BeginFigure(D2D1::Point2F(cx - 24.0f, cy - 31.0f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(D2D1::Point2F(cx + 9.0f, cy - 31.0f));
+            sink->AddLine(D2D1::Point2F(cx + 24.0f, cy - 16.0f));
+            sink->AddLine(D2D1::Point2F(cx + 24.0f, cy + 31.0f));
+            sink->AddLine(D2D1::Point2F(cx - 24.0f, cy + 31.0f));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            sink->Release();
+            rt->DrawGeometry(pg, brush, 5.0f, stroke);
+            pg->Release();
+        }
+        rt->DrawLine(D2D1::Point2F(cx + 9.0f, cy - 31.0f), D2D1::Point2F(cx + 9.0f, cy - 16.0f), brush, 4.5f, stroke);
+        rt->DrawLine(D2D1::Point2F(cx + 9.0f, cy - 16.0f), D2D1::Point2F(cx + 24.0f, cy - 16.0f), brush, 4.5f, stroke);
+        rt->DrawLine(D2D1::Point2F(cx - 13.0f, cy - 2.0f), D2D1::Point2F(cx + 13.0f, cy - 2.0f), brush, 4.4f, stroke);
+        rt->DrawLine(D2D1::Point2F(cx - 13.0f, cy + 10.0f), D2D1::Point2F(cx + 13.0f, cy + 10.0f), brush, 4.4f, stroke);
+        rt->DrawLine(D2D1::Point2F(cx - 13.0f, cy + 21.0f), D2D1::Point2F(cx + 4.0f, cy + 21.0f), brush, 4.4f, stroke);
+        break;
+    }
+    case AS_FOLDER_GLYPH_DESKTOP: {
+        D2D1_ROUNDED_RECT mon = D2D1::RoundedRect(
+            D2D1::RectF(cx - 34.0f, cy - 27.0f, cx + 34.0f, cy + 17.0f), 7.0f, 7.0f);
+        rt->DrawRoundedRectangle(mon, brush, 5.0f, stroke);
+        rt->DrawLine(D2D1::Point2F(cx - 22.0f, cy + 8.0f), D2D1::Point2F(cx + 22.0f, cy + 8.0f), brush, 4.2f, stroke);
+        rt->DrawLine(D2D1::Point2F(cx, cy + 17.0f), D2D1::Point2F(cx, cy + 29.0f), brush, 5.2f, stroke);
+        rt->DrawLine(D2D1::Point2F(cx - 18.0f, cy + 29.0f), D2D1::Point2F(cx + 18.0f, cy + 29.0f), brush, 5.2f, stroke);
+        break;
+    }
+    case AS_FOLDER_GLYPH_PICTURES: {
+        D2D1_ROUNDED_RECT frame = D2D1::RoundedRect(
+            D2D1::RectF(cx - 33.0f, cy - 26.0f, cx + 33.0f, cy + 26.0f), 8.0f, 8.0f);
+        rt->DrawRoundedRectangle(frame, brush, 5.0f, stroke);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - 15.0f, cy - 10.0f), 6.0f, 6.0f), brush);
+        ID2D1PathGeometry *pg = nullptr;
+        ID2D1GeometrySink *sink = nullptr;
+        if (SUCCEEDED(g_rc.d2d_factory->CreatePathGeometry(&pg)) && pg && SUCCEEDED(pg->Open(&sink))) {
+            sink->BeginFigure(D2D1::Point2F(cx - 26.0f, cy + 21.0f), D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddLine(D2D1::Point2F(cx - 7.0f, cy + 2.0f));
+            sink->AddLine(D2D1::Point2F(cx + 3.0f, cy + 12.0f));
+            sink->AddLine(D2D1::Point2F(cx + 15.0f, cy - 3.0f));
+            sink->AddLine(D2D1::Point2F(cx + 28.0f, cy + 21.0f));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            sink->Release();
+            rt->FillGeometry(pg, brush);
+            pg->Release();
+        }
+        break;
+    }
+    case AS_FOLDER_GLYPH_MUSIC: {
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - 16.0f, cy + 20.0f), 10.5f, 8.2f), brush);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 16.0f, cy + 14.0f), 10.5f, 8.2f), brush);
+        rt->DrawLine(D2D1::Point2F(cx - 7.5f, cy + 18.0f), D2D1::Point2F(cx - 7.5f, cy - 22.0f), brush, 5.4f, stroke);
+        rt->DrawLine(D2D1::Point2F(cx + 24.5f, cy + 12.0f), D2D1::Point2F(cx + 24.5f, cy - 28.0f), brush, 5.4f, stroke);
+        rt->DrawLine(D2D1::Point2F(cx - 7.5f, cy - 22.0f), D2D1::Point2F(cx + 24.5f, cy - 28.0f), brush, 8.0f, stroke);
+        break;
+    }
+    case AS_FOLDER_GLYPH_VIDEOS: {
+        D2D1_ROUNDED_RECT frame = D2D1::RoundedRect(
+            D2D1::RectF(cx - 33.0f, cy - 25.0f, cx + 33.0f, cy + 25.0f), 8.0f, 8.0f);
+        rt->DrawRoundedRectangle(frame, brush, 5.0f, stroke);
+        ID2D1PathGeometry *pg = nullptr;
+        ID2D1GeometrySink *sink = nullptr;
+        if (SUCCEEDED(g_rc.d2d_factory->CreatePathGeometry(&pg)) && pg && SUCCEEDED(pg->Open(&sink))) {
+            sink->BeginFigure(D2D1::Point2F(cx - 10.0f, cy - 13.0f), D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddLine(D2D1::Point2F(cx + 15.0f, cy));
+            sink->AddLine(D2D1::Point2F(cx - 10.0f, cy + 13.0f));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            sink->Release();
+            rt->FillGeometry(pg, brush);
+            pg->Release();
+        }
+        break;
+    }
+    case AS_FOLDER_GLYPH_HOME: {
+        ID2D1PathGeometry *pg = nullptr;
+        ID2D1GeometrySink *sink = nullptr;
+        if (SUCCEEDED(g_rc.d2d_factory->CreatePathGeometry(&pg)) && pg && SUCCEEDED(pg->Open(&sink))) {
+            sink->BeginFigure(D2D1::Point2F(cx - 32.0f, cy - 2.0f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(D2D1::Point2F(cx, cy - 30.0f));
+            sink->AddLine(D2D1::Point2F(cx + 32.0f, cy - 2.0f));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            sink->Close();
+            sink->Release();
+            rt->DrawGeometry(pg, brush, 5.6f, stroke);
+            pg->Release();
+        }
+        D2D1_ROUNDED_RECT body = D2D1::RoundedRect(
+            D2D1::RectF(cx - 22.0f, cy - 5.0f, cx + 22.0f, cy + 28.0f), 4.0f, 4.0f);
+        rt->DrawRoundedRectangle(body, brush, 5.0f, stroke);
+        D2D1_ROUNDED_RECT door = D2D1::RoundedRect(
+            D2D1::RectF(cx - 8.0f, cy + 7.0f, cx + 8.0f, cy + 28.0f), 3.0f, 3.0f);
+        rt->FillRoundedRectangle(door, brush);
+        break;
+    }
+    case AS_FOLDER_GLYPH_CODE: {
+        rt->DrawLine(D2D1::Point2F(cx - 16.0f, cy - 17.0f), D2D1::Point2F(cx - 33.0f, cy), brush, 5.6f, stroke);
+        rt->DrawLine(D2D1::Point2F(cx - 33.0f, cy), D2D1::Point2F(cx - 16.0f, cy + 17.0f), brush, 5.6f, stroke);
+        rt->DrawLine(D2D1::Point2F(cx + 16.0f, cy - 17.0f), D2D1::Point2F(cx + 33.0f, cy), brush, 5.6f, stroke);
+        rt->DrawLine(D2D1::Point2F(cx + 33.0f, cy), D2D1::Point2F(cx + 16.0f, cy + 17.0f), brush, 5.6f, stroke);
+        rt->DrawLine(D2D1::Point2F(cx + 6.0f, cy - 22.0f), D2D1::Point2F(cx - 6.0f, cy + 22.0f), brush, 5.2f, stroke);
+        break;
+    }
+    case AS_FOLDER_GLYPH_APPS: {
+        const float gap = 6.0f;
+        const float box = 24.0f;
+        for (int r = 0; r < 2; r++) {
+            for (int c = 0; c < 2; c++) {
+                float x = cx - box - gap * 0.5f + (float)c * (box + gap);
+                float y = cy - box - gap * 0.5f + (float)r * (box + gap);
+                rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + box, y + box), 6.0f, 6.0f), brush);
+            }
+        }
+        break;
+    }
+    case AS_FOLDER_GLYPH_NONE:
+    default: {
+        if (style->monogram[0]) {
+            size_t len = wcslen(style->monogram);
+            float fsize = (len == 1) ? 62.0f : 50.0f;
+            AsTextStyle ts = {
+                L"Microsoft YaHei UI", fsize, 700, AsColor{0, 0, 0, 255}, AS_TEXT_ALIGN_CENTER, FALSE
+            };
+            IDWriteTextFormat *fmt = create_text_format(ts);
+            if (fmt) {
+                D2D1_RECT_F trc = D2D1::RectF(cx - 64.0f, cy - 42.0f, cx + 64.0f, cy + 42.0f);
+                rt->DrawText(style->monogram, (UINT32)len, fmt, trc, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                fmt->Release();
+            }
+        }
+        break;
+    }
+    }
+}
+
+static void draw_mac_folder_256(ID2D1RenderTarget *rt, const AsMacFolderStyle *style)
+{
+    const AsDockFolderPalette *pal = &style->palette;
+
+    /* 1. Soft ambient drop shadow */
+    ID2D1SolidColorBrush *sb = nullptr;
+    if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &sb)) && sb) {
+        for (int i = 0; i < 4; i++) {
+            float grow = (float)i * 3.5f;
+            float a = 0.09f - (float)i * 0.018f;
+            sb->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, a));
+            D2D1_ROUNDED_RECT sh = D2D1::RoundedRect(
+                D2D1::RectF(20.0f - grow, 84.0f + 5.0f, 236.0f + grow, 224.0f + grow * 0.7f),
+                20.0f + grow * 0.3f, 20.0f + grow * 0.3f);
+            rt->FillRoundedRectangle(sh, sb);
+        }
+    }
+
+    /* 2. Back folder shell with smooth macOS S-curve tab */
+    ID2D1PathGeometry *back_geo = nullptr;
+    ID2D1GeometrySink *sink = nullptr;
+    if (SUCCEEDED(g_rc.d2d_factory->CreatePathGeometry(&back_geo)) && back_geo &&
+        SUCCEEDED(back_geo->Open(&sink))) {
+        sink->BeginFigure(D2D1::Point2F(36.0f, 38.0f), D2D1_FIGURE_BEGIN_FILLED);
+        /* Top of left tab */
+        sink->AddLine(D2D1::Point2F(92.0f, 38.0f));
+        /* Smooth macOS S-curve down to the right shoulder */
+        sink->AddBezier(D2D1::BezierSegment(
+            D2D1::Point2F(107.0f, 38.0f),
+            D2D1::Point2F(110.0f, 62.0f),
+            D2D1::Point2F(126.0f, 62.0f)));
+        /* Right shoulder & rounded corner */
+        sink->AddLine(D2D1::Point2F(220.0f, 62.0f));
+        sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(238.0f, 80.0f), D2D1::SizeF(18.0f, 18.0f),
+            0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+        /* Right side down to bottom-right */
+        sink->AddLine(D2D1::Point2F(238.0f, 202.0f));
+        sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(220.0f, 220.0f), D2D1::SizeF(18.0f, 18.0f),
+            0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+        /* Bottom & bottom-left */
+        sink->AddLine(D2D1::Point2F(36.0f, 220.0f));
+        sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(18.0f, 202.0f), D2D1::SizeF(18.0f, 18.0f),
+            0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+        /* Left side & top-left tab corner */
+        sink->AddLine(D2D1::Point2F(18.0f, 56.0f));
+        sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(36.0f, 38.0f), D2D1::SizeF(18.0f, 18.0f),
+            0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink->Close();
+        sink->Release();
+
+        ID2D1LinearGradientBrush *tab_brush = make_vgrad(rt, 38.0f, 110.0f, pal->tab_top, pal->tab_bottom);
+        if (tab_brush) {
+            rt->FillGeometry(back_geo, tab_brush);
+            tab_brush->Release();
+        }
+        back_geo->Release();
+    }
+
+    /* 3. Subtle recessed fold shadow above the front pocket */
+    if (sb) {
+        sb->SetColor(to_d2d_color(pal->fold_shadow));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(18.0f, 70.0f, 238.0f, 92.0f), 14.0f, 14.0f), sb);
+    }
+
+    /* 4. Front folder pocket with luminous gradient & rim highlight */
+    D2D1_ROUNDED_RECT pocket = D2D1::RoundedRect(D2D1::RectF(18.0f, 76.0f, 238.0f, 220.0f), 18.0f, 18.0f);
+    ID2D1LinearGradientBrush *body_brush = make_vgrad(rt, 76.0f, 220.0f, pal->body_top, pal->body_bottom);
+    if (body_brush) {
+        rt->FillRoundedRectangle(pocket, body_brush);
+        body_brush->Release();
+    }
+
+    if (sb) {
+        /* Top specular highlight along front pocket lip */
+        sb->SetColor(to_d2d_color(pal->rim_highlight));
+        rt->DrawLine(D2D1::Point2F(34.0f, 78.0f), D2D1::Point2F(222.0f, 78.0f), sb, 2.2f);
+        /* Delicate outer rim stroke for crisp definition on both light & dark Docks */
+        sb->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.14f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(18.75f, 76.75f, 237.25f, 219.25f), 17.5f, 17.5f), sb, 1.5f);
+        /* Subtle bottom bevel line */
+        sb->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.12f));
+        rt->DrawLine(D2D1::Point2F(34.0f, 215.0f), D2D1::Point2F(222.0f, 215.0f), sb, 2.0f);
+    }
+
+    /* 5. Centered debossed macOS glyph or custom monogram (highlight pass + ink pass) */
+    ID2D1StrokeStyle *stroke = make_round_stroke();
+    if (sb) {
+        sb->SetColor(to_d2d_color(pal->glyph_highlight));
+        draw_folder_glyph_pass(rt, sb, stroke, style, 0.0f, 2.0f);
+        sb->SetColor(to_d2d_color(pal->glyph_ink));
+        draw_folder_glyph_pass(rt, sb, stroke, style, 0.0f, 0.0f);
+    }
+    safe_release(stroke);
+    safe_release(sb);
+}
+
+extern "C" AsBitmap *as_bitmap_render_mac_folder(int size_px, const AsMacFolderStyle *style)
+{
+    if (!g_rc.wic_factory || !g_rc.d2d_factory || !style || size_px < 16 || size_px > 512) return nullptr;
+
+    IWICBitmap *wic_bmp = nullptr;
+    ID2D1RenderTarget *rt = nullptr;
+    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
+    if (FAILED(g_rc.wic_factory->CreateBitmap((UINT)size_px, (UINT)size_px, GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapCacheOnLoad, &wic_bmp)) ||
+        FAILED(g_rc.d2d_factory->CreateWicBitmapRenderTarget(wic_bmp, &props, &rt))) {
+        safe_release(rt);
+        safe_release(wic_bmp);
+        return nullptr;
+    }
+
+    rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    rt->BeginDraw();
+    rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+    float s = (float)size_px / 256.0f;
+    rt->SetTransform(D2D1::Matrix3x2F::Scale(s, s));
+    draw_mac_folder_256(rt, style);
+    HRESULT hr = rt->EndDraw();
+
+    AsBitmap *result = SUCCEEDED(hr) ? bitmap_from_wic_source_ex(g_rc.wic_factory, wic_bmp, 0) : nullptr;
+    safe_release(rt);
+    safe_release(wic_bmp);
+    return result;
+}
+
+static BOOL bitmap_looks_full_bleed(const AsBitmap *bmp)
+{
+    if (!bmp || !bmp->pixels || bmp->width < 16 || bmp->height < 16) return FALSE;
+    int pts[4][2] = {
+        { 2, 2 },
+        { bmp->width - 3, 2 },
+        { 2, bmp->height - 3 },
+        { bmp->width - 3, bmp->height - 3 }
+    };
+    int opaque = 0;
+    for (int i = 0; i < 4; i++) {
+        uint8_t a = bmp->pixels[(size_t)pts[i][1] * (size_t)bmp->stride + (size_t)pts[i][0] * 4 + 3];
+        if (a > 220) opaque++;
+    }
+    return opaque >= 3;
+}
+
+static void draw_stack_card(ID2D1RenderTarget *rt, const AsBitmap *bmp,
+    float cx, float cy, float card_w, float card_h, float angle_deg, float dim_alpha)
+{
+    D2D1_MATRIX_3X2_F saved;
+    rt->GetTransform(&saved);
+    D2D1_MATRIX_3X2_F rot = D2D1::Matrix3x2F::Rotation(angle_deg, D2D1::Point2F(cx, cy));
+    rt->SetTransform(rot * saved);
+
+    float left = cx - card_w * 0.5f;
+    float top = cy - card_h * 0.5f;
+    float right = left + card_w;
+    float bottom = top + card_h;
+    float radius = 16.0f;
+
+    /* Layered elevation drop shadow */
+    ID2D1SolidColorBrush *sb = nullptr;
+    if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &sb)) && sb) {
+        for (int i = 0; i < 3; i++) {
+            float g = (float)i * 3.0f;
+            sb->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.11f - (float)i * 0.028f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(left - g, top + 4.0f, right + g, bottom + 5.0f + g),
+                radius + g * 0.3f, radius + g * 0.3f), sb);
+        }
+    }
+
+    /* Frosted paper card surface */
+    ID2D1LinearGradientBrush *card_bg = make_vgrad(rt, top, bottom,
+        AsColor{ 255, 255, 255, 248 }, AsColor{ 238, 241, 246, 248 });
+    D2D1_ROUNDED_RECT rrect = D2D1::RoundedRect(D2D1::RectF(left, top, right, bottom), radius, radius);
+    if (card_bg) {
+        rt->FillRoundedRectangle(rrect, card_bg);
+        card_bg->Release();
+    }
+
+    /* Item thumbnail or Shell icon inside the card */
+    if (bmp && bmp->pixels && bmp->width > 0 && bmp->height > 0) {
+        ID2D1Bitmap *d2d_bmp = nullptr;
+        D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
+        if (SUCCEEDED(rt->CreateBitmap(D2D1::SizeU((UINT32)bmp->width, (UINT32)bmp->height),
+                bmp->pixels, (UINT32)bmp->stride, &bp, &d2d_bmp)) && d2d_bmp) {
+            BOOL full_bleed = bitmap_looks_full_bleed(bmp);
+            float pad = full_bleed ? 6.0f : 16.0f;
+            float avail_w = card_w - pad * 2.0f;
+            float avail_h = card_h - pad * 2.0f;
+            float bw = (float)bmp->width;
+            float bh = (float)bmp->height;
+            float scale = full_bleed
+                ? fmaxf(avail_w / bw, avail_h / bh)
+                : fminf(avail_w / bw, avail_h / bh);
+            float dw = bw * scale;
+            float dh = bh * scale;
+            D2D1_RECT_F dst = D2D1::RectF(cx - dw * 0.5f, cy - dh * 0.5f, cx + dw * 0.5f, cy + dh * 0.5f);
+
+            ID2D1RoundedRectangleGeometry *clip_geo = nullptr;
+            ID2D1Layer *layer = nullptr;
+            if (full_bleed &&
+                SUCCEEDED(g_rc.d2d_factory->CreateRoundedRectangleGeometry(
+                    D2D1::RoundedRect(D2D1::RectF(left + pad, top + pad, right - pad, bottom - pad), 11.0f, 11.0f),
+                    &clip_geo)) &&
+                SUCCEEDED(rt->CreateLayer(nullptr, &layer))) {
+                rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), clip_geo), layer);
+                rt->DrawBitmap(d2d_bmp, &dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, nullptr);
+                rt->PopLayer();
+            } else {
+                rt->DrawBitmap(d2d_bmp, &dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, nullptr);
+            }
+            safe_release(layer);
+            safe_release(clip_geo);
+            d2d_bmp->Release();
+        }
+    }
+
+    /* Subtle dimming on deeper cards for clear depth hierarchy */
+    if (sb && dim_alpha > 0.001f) {
+        sb->SetColor(D2D1::ColorF(0.08f, 0.10f, 0.14f, dim_alpha));
+        rt->FillRoundedRectangle(rrect, sb);
+    }
+
+    /* Crisp border */
+    if (sb) {
+        sb->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.16f));
+        rt->DrawRoundedRectangle(rrect, sb, 1.8f);
+        sb->Release();
+    }
+
+    rt->SetTransform(saved);
+}
+
+static void draw_stack_folder_badge(ID2D1RenderTarget *rt, const AsMacFolderStyle *style)
+{
+    if (!style) return;
+    /* Refined macOS-style mini colored folder badge at bottom-right so every folder Stack stays distinct */
+    const float bx = 202.0f;
+    const float by = 202.0f;
+    const float br = 34.0f;
+
+    ID2D1SolidColorBrush *sb = nullptr;
+    if (FAILED(rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &sb)) || !sb) return;
+
+    sb->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.22f));
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bx, by + 3.0f), br + 2.0f, br + 2.0f), sb);
+
+    sb->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f));
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bx, by), br + 3.5f, br + 3.5f), sb);
+
+    ID2D1LinearGradientBrush *bg = make_vgrad(rt, by - br, by + br,
+        style->palette.body_top, style->palette.body_bottom);
+    if (bg) {
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bx, by), br, br), bg);
+        bg->Release();
+    }
+
+    /* Tiny white monogram or mini folder silhouette inside the corner badge */
+    sb->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f));
+    if (style->glyph == AS_FOLDER_GLYPH_NONE && style->monogram[0]) {
+        size_t len = wcslen(style->monogram);
+        AsTextStyle ts = {
+            L"Microsoft YaHei UI", (len == 1) ? 30.0f : 24.0f, 700,
+            AsColor{255, 255, 255, 255}, AS_TEXT_ALIGN_CENTER, FALSE
+        };
+        IDWriteTextFormat *fmt = create_text_format(ts);
+        if (fmt) {
+            rt->DrawText(style->monogram, (UINT32)len, fmt,
+                D2D1::RectF(bx - br, by - br, bx + br, by + br), sb, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            fmt->Release();
+        }
+    } else {
+        /* Crisp mini folder icon inside badge */
+        rt->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(bx - 16.0f, by - 13.0f, bx - 1.0f, by - 4.0f), 3.0f, 3.0f), sb);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(bx - 16.0f, by - 9.0f, bx + 16.0f, by + 13.0f), 4.5f, 4.5f), sb);
+    }
+
+    sb->Release();
+}
+
+extern "C" AsBitmap *as_bitmap_render_folder_stack(int size_px, const AsBitmap *const *cards,
+    int card_count, const AsMacFolderStyle *folder_style)
+{
+    if (!g_rc.wic_factory || !g_rc.d2d_factory || !folder_style || size_px < 16 || size_px > 512) return nullptr;
+    if (!cards || card_count <= 0) {
+        return as_bitmap_render_mac_folder(size_px, folder_style);
+    }
+    if (card_count > 3) card_count = 3;
+
+    IWICBitmap *wic_bmp = nullptr;
+    ID2D1RenderTarget *rt = nullptr;
+    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
+    if (FAILED(g_rc.wic_factory->CreateBitmap((UINT)size_px, (UINT)size_px, GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapCacheOnLoad, &wic_bmp)) ||
+        FAILED(g_rc.d2d_factory->CreateWicBitmapRenderTarget(wic_bmp, &props, &rt))) {
+        safe_release(rt);
+        safe_release(wic_bmp);
+        return nullptr;
+    }
+
+    rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    rt->BeginDraw();
+    rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+    float s = (float)size_px / 256.0f;
+    rt->SetTransform(D2D1::Matrix3x2F::Scale(s, s));
+
+    /* If only 1 file exists inside the folder, peek the styled macOS folder behind it */
+    if (card_count == 1) {
+        D2D1_MATRIX_3X2_F saved;
+        rt->GetTransform(&saved);
+        D2D1_MATRIX_3X2_F back_xf = D2D1::Matrix3x2F::Scale(0.76f, 0.76f, D2D1::Point2F(128.0f, 128.0f)) *
+            D2D1::Matrix3x2F::Translation(0.0f, -26.0f);
+        rt->SetTransform(back_xf * saved);
+        draw_mac_folder_256(rt, folder_style);
+        rt->SetTransform(saved);
+        draw_stack_card(rt, cards[0], 128.0f, 146.0f, 174.0f, 174.0f, 0.0f, 0.0f);
+    } else if (card_count == 2) {
+        draw_stack_card(rt, cards[1], 122.0f, 114.0f, 152.0f, 152.0f, -5.0f, 0.14f);
+        draw_stack_card(rt, cards[0], 130.0f, 144.0f, 172.0f, 172.0f, 2.0f, 0.0f);
+    } else {
+        /* Authentic 3-layer macOS Dock Stack cascade */
+        draw_stack_card(rt, cards[2], 124.0f,  98.0f, 138.0f, 138.0f, -5.5f, 0.22f);
+        draw_stack_card(rt, cards[1], 134.0f, 120.0f, 156.0f, 156.0f,  4.0f, 0.10f);
+        draw_stack_card(rt, cards[0], 126.0f, 146.0f, 174.0f, 174.0f, -1.0f, 0.0f);
+    }
+
+    draw_stack_folder_badge(rt, folder_style);
+
+    HRESULT hr = rt->EndDraw();
+    AsBitmap *result = SUCCEEDED(hr) ? bitmap_from_wic_source_ex(g_rc.wic_factory, wic_bmp, 0) : nullptr;
+    safe_release(rt);
+    safe_release(wic_bmp);
+    return result;
+}

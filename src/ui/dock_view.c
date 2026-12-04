@@ -80,8 +80,10 @@ static float g_gap_target[k_max_items + 1];
 static BOOL g_gap_after_sep[k_max_items + 1];
 static BOOL g_external_drag;
 static int g_open_with_hint = -1;
+static AsDockDropHighlight g_open_with_style = AS_DOCK_HL_BLUE;
 static AsVisual *g_open_with_visual;
 static int g_open_with_size;
+static AsDockDropHighlight g_open_with_rendered_style = AS_DOCK_HL_BLUE;
 static wchar_t g_drop_notice[64];
 static AsBitmap *g_bitmaps[k_max_items];
 static wchar_t g_bitmap_keys[k_max_items][AS_PATH_CAP];
@@ -1023,11 +1025,22 @@ static void commit_visual_layout(void)
         RECT irc = g_item_icon_rc[g_open_with_hint];
         int ring = (int)(irc.right - irc.left) + px(8);
         if (g_open_with_visual && ring > 0) {
-            if (g_open_with_size != ring &&
-                as_visual_render_round_rect_in_canvas(g_open_with_visual, ring + 4, ring + 4, 2.0f, 2.0f,
-                    (float)ring, (float)ring, (float)ring * 0.24f,
-                    as_rgba(10, 132, 255, 46), as_rgba(10, 132, 255, 230), (float)px(2))) {
-                g_open_with_size = ring;
+            if (g_open_with_size != ring || g_open_with_rendered_style != g_open_with_style) {
+                AsColor ring_fill = as_rgba(10, 132, 255, 46);
+                AsColor ring_edge = as_rgba(10, 132, 255, 230);
+                if (g_open_with_style == AS_DOCK_HL_GREEN) {
+                    ring_fill = as_rgba(48, 209, 88, 48);
+                    ring_edge = as_rgba(48, 209, 88, 235);
+                } else if (g_open_with_style == AS_DOCK_HL_TRASH) {
+                    ring_fill = as_rgba(255, 69, 58, 52);
+                    ring_edge = as_rgba(255, 69, 58, 235);
+                }
+                if (as_visual_render_round_rect_in_canvas(g_open_with_visual, ring + 4, ring + 4, 2.0f, 2.0f,
+                        (float)ring, (float)ring, (float)ring * 0.24f,
+                        ring_fill, ring_edge, (float)px(2))) {
+                    g_open_with_size = ring;
+                    g_open_with_rendered_style = g_open_with_style;
+                }
             }
             as_visual_set_transform(g_open_with_visual,
                 (float)(irc.left - px(4) - 2), (float)(irc.top - px(4) - 2), 1.0f, 1.0f);
@@ -1163,12 +1176,57 @@ static void build_item_bitmap_key(const AsDockItem *it, wchar_t *out_key, size_t
         swprintf(out_key, cap, L"asset:%ls", it->asset);
         return;
     }
+    if (it->is_folder && it->folder_path && it->folder_path[0] &&
+        !(it->folder_color == AS_FOLDER_COLOR_SYSTEM && it->folder_display == AS_FOLDER_DISPLAY_FOLDER)) {
+        swprintf(out_key, cap, L"folder:%d|%d|%d|%llx|%ls",
+            (int)it->folder_display, (int)it->folder_sort, (int)it->folder_color,
+            (unsigned long long)it->folder_stamp, it->folder_path);
+        return;
+    }
     const wchar_t *src = it->cache_key ? it->cache_key : it->target;
     if (src && src[0]) {
         swprintf(out_key, cap, L"icon:%ls|%d", src, it->icon_index);
         return;
     }
     out_key[0] = 0;
+}
+
+static AsBitmap *load_folder_dock_bitmap(const AsDockItem *it)
+{
+    if (!it || !it->is_folder || !it->folder_path || !it->folder_path[0]) return NULL;
+    if (it->folder_color == AS_FOLDER_COLOR_SYSTEM && it->folder_display == AS_FOLDER_DISPLAY_FOLDER) {
+        return NULL; /* Use Windows native Shell / desktop.ini icon */
+    }
+
+    AsMacFolderStyle style;
+    as_dock_folder_build_style(it->folder_path, it->label, it->folder_color, &style);
+    if (it->folder_display == AS_FOLDER_DISPLAY_FOLDER) {
+        return as_bitmap_render_mac_folder(256, &style);
+    }
+
+    AsFolderChildEntry children[3];
+    int found = as_dock_folder_list_items(it->folder_path, it->folder_sort, children, 3, NULL);
+    if (found <= 0) {
+        return as_bitmap_render_mac_folder(256, &style);
+    }
+
+    AsBitmap *cards[3] = { NULL, NULL, NULL };
+    int card_count = 0;
+    for (int i = 0; i < found && card_count < 3; i++) {
+        AsBitmap *bmp = NULL;
+        if (children[i].is_dir) {
+            AsMacFolderStyle child_style;
+            as_dock_folder_build_style(children[i].path, children[i].name, AS_FOLDER_COLOR_AUTO, &child_style);
+            bmp = as_bitmap_render_mac_folder(160, &child_style);
+        } else {
+            bmp = as_bitmap_load_shell_thumb(children[i].path, 160);
+        }
+        if (bmp) cards[card_count++] = bmp;
+    }
+
+    AsBitmap *stack = as_bitmap_render_folder_stack(256, (const AsBitmap *const *)cards, card_count, &style);
+    for (int i = 0; i < card_count; i++) as_bitmap_destroy(cards[i]);
+    return stack;
 }
 
 static BOOL check_any_animation_active(void)
@@ -1255,6 +1313,9 @@ void as_dock_view_set_items(const AsDockItem *dock_items, int count)
 
         if (!g_bitmaps[i] && g_items[i].asset) {
             g_bitmaps[i] = load_asset_bitmap(g_items[i].asset);
+        }
+        if (!g_bitmaps[i] && g_items[i].is_folder) {
+            g_bitmaps[i] = load_folder_dock_bitmap(&g_items[i]);
         }
         if (!g_bitmaps[i]) {
             const wchar_t *src = g_items[i].cache_key ? g_items[i].cache_key : g_items[i].target;
@@ -1526,12 +1587,18 @@ void as_dock_view_set_pin_drop_hint(int index)
     as_dock_view_set_drop_gap(FALSE, index);
 }
 
-void as_dock_view_set_open_with_hint(int index)
+void as_dock_view_set_drop_highlight(int index, AsDockDropHighlight style)
 {
     if (index >= g_item_count) index = -1;
-    if (g_open_with_hint == index) return;
+    if (g_open_with_hint == index && g_open_with_style == style) return;
     g_open_with_hint = index;
+    g_open_with_style = style;
     commit_visual_layout();
+}
+
+void as_dock_view_set_open_with_hint(int index)
+{
+    as_dock_view_set_drop_highlight(index, AS_DOCK_HL_BLUE);
 }
 
 int as_dock_view_open_with_target(POINT pt)
@@ -1545,6 +1612,37 @@ int as_dock_view_open_with_target(POINT pt)
         int h = rc.bottom - rc.top;
         if (w <= 0 || h <= 0) continue;
         RECT inner = { rc.left + w / 5, rc.top + h / 5, rc.right - w / 5, rc.bottom - h / 5 };
+        if (PtInRect(&inner, pt)) return i;
+    }
+    return -1;
+}
+
+int as_dock_view_trash_drop_target(POINT pt)
+{
+    if (!g_win || g_hide_t > 0.5f) return -1;
+    int pad = px(4);
+    for (int i = 0; i < g_item_count; i++) {
+        if (!g_items[i].is_trash) continue;
+        RECT rc = g_item_icon_rc[i];
+        if (rc.right <= rc.left || rc.bottom <= rc.top) continue;
+        InflateRect(&rc, pad, pad);
+        if (PtInRect(&rc, pt)) return i;
+    }
+    return -1;
+}
+
+int as_dock_view_folder_drop_target(POINT pt)
+{
+    if (!g_win || g_hide_t > 0.5f) return -1;
+    for (int i = 0; i < g_item_count; i++) {
+        const AsDockItem *it = &g_items[i];
+        if (!it->is_folder || it->is_broken || !it->folder_path || !it->folder_path[0]) continue;
+        RECT rc = g_item_icon_rc[i];
+        int w = rc.right - rc.left;
+        int h = rc.bottom - rc.top;
+        if (w <= 0 || h <= 0) continue;
+        /* Center 68% drops directly INTO the folder; outer edges open a gap to pin beside it */
+        RECT inner = { rc.left + w / 6, rc.top + h / 6, rc.right - w / 6, rc.bottom - h / 6 };
         if (PtInRect(&inner, pt)) return i;
     }
     return -1;

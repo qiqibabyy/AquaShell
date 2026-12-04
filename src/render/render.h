@@ -3,6 +3,7 @@
 
 #include "../native/win32_common.h"
 #include "anim.h"
+#include "../apps/dock_folder.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -84,6 +85,13 @@ BOOL as_render_get_gpu_handles(void **out_d3d_device, void **out_d3d_context,
 /* WIC + Shell image decoding & PNG caching */
 AsBitmap *as_bitmap_load_file(const wchar_t *path);
 AsBitmap *as_bitmap_load_shell(const wchar_t *shell_or_exe, const wchar_t *fallback_icon_file, int icon_index, int target_px);
+/* Prefers rich file thumbnail (photos/PDFs/videos) for Dock Stacks, falling back to Shell icon */
+AsBitmap *as_bitmap_load_shell_thumb(const wchar_t *path, int target_px);
+/* Renders a high-DPI macOS-style vector folder icon with semantic embossed glyph or monogram */
+AsBitmap *as_bitmap_render_mac_folder(int size_px, const AsMacFolderStyle *style);
+/* Renders a macOS-style Dock Stack (up to 3 layered cards) with folder-color accent badge */
+AsBitmap *as_bitmap_render_folder_stack(int size_px, const AsBitmap *const *cards, int card_count,
+    const AsMacFolderStyle *folder_style);
 BOOL as_bitmap_save_png_file(const AsBitmap *bmp, const wchar_t *path);
 /* Thread-safe STA worker variants (use thread-local IWICImagingFactory; safe on background STA threads) */
 AsBitmap *as_bitmap_load_file_sta(const wchar_t *path);

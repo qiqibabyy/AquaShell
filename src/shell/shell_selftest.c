@@ -465,6 +465,22 @@ static int run_a1_dock_drop_selftest(const AsShellSelftestHost *host)
             wcscmp(as_config_store_get()->dock.pinned[at].name, L"A1 Selftest") != 0) rc = 144;
     }
 
+    if (!rc) {
+        AsRenderStats before_rs = as_render_get_stats();
+        AsMacFolderStyle fstyle;
+        as_dock_folder_build_style(dir, L"\u5DE5\u4F5C\u8D44\u6599", AS_FOLDER_COLOR_AUTO, &fstyle);
+        AsBitmap *fbmp = as_bitmap_render_mac_folder(256, &fstyle);
+        AsBitmap *card = as_bitmap_load_shell_thumb(txt, 160);
+        const AsBitmap *cards[3] = { card, fbmp, card };
+        AsBitmap *sbmp = (fbmp && card) ? as_bitmap_render_folder_stack(256, cards, 3, &fstyle) : NULL;
+        if (!fbmp || !card || !sbmp) rc = 145;
+        if (sbmp) as_bitmap_destroy(sbmp);
+        if (card) as_bitmap_destroy(card);
+        if (fbmp) as_bitmap_destroy(fbmp);
+        AsRenderStats after_rs = as_render_get_stats();
+        if (!rc && after_rs.live_bitmaps != before_rs.live_bitmaps) rc = 146;
+    }
+
     for (int pass = 0; pass < 2; pass++) {
         int idx = find_pin_by_target(pass == 0 ? txt : url);
         if (idx >= 0) {

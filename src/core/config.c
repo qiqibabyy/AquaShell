@@ -368,6 +368,44 @@ void as_config_normalize(AsConfig *cfg)
         } else {
             lstrcpynW(cfg->dock.pinned[i].zone, L"apps", ARRAYSIZE(cfg->dock.pinned[i].zone));
         }
+        if (cfg->dock.pinned[i].folder_display[0]) {
+            if (_wcsicmp(cfg->dock.pinned[i].folder_display, L"folder") == 0) {
+                lstrcpynW(cfg->dock.pinned[i].folder_display, L"folder", ARRAYSIZE(cfg->dock.pinned[i].folder_display));
+            } else {
+                lstrcpynW(cfg->dock.pinned[i].folder_display, L"stack", ARRAYSIZE(cfg->dock.pinned[i].folder_display));
+            }
+        }
+        if (cfg->dock.pinned[i].folder_sort[0]) {
+            if (_wcsicmp(cfg->dock.pinned[i].folder_sort, L"name") == 0) {
+                lstrcpynW(cfg->dock.pinned[i].folder_sort, L"name", ARRAYSIZE(cfg->dock.pinned[i].folder_sort));
+            } else if (_wcsicmp(cfg->dock.pinned[i].folder_sort, L"created") == 0) {
+                lstrcpynW(cfg->dock.pinned[i].folder_sort, L"created", ARRAYSIZE(cfg->dock.pinned[i].folder_sort));
+            } else if (_wcsicmp(cfg->dock.pinned[i].folder_sort, L"kind") == 0) {
+                lstrcpynW(cfg->dock.pinned[i].folder_sort, L"kind", ARRAYSIZE(cfg->dock.pinned[i].folder_sort));
+            } else {
+                lstrcpynW(cfg->dock.pinned[i].folder_sort, L"modified", ARRAYSIZE(cfg->dock.pinned[i].folder_sort));
+            }
+        }
+        if (cfg->dock.pinned[i].folder_color[0]) {
+            static const wchar_t *const k_fcolors[] = {
+                L"auto", L"blue", L"teal", L"green", L"yellow", L"orange", L"red", L"purple", L"gray", L"system"
+            };
+            const wchar_t *matched = L"auto";
+            for (size_t c = 0; c < ARRAYSIZE(k_fcolors); c++) {
+                if (_wcsicmp(cfg->dock.pinned[i].folder_color, k_fcolors[c]) == 0) {
+                    matched = k_fcolors[c];
+                    break;
+                }
+            }
+            lstrcpynW(cfg->dock.pinned[i].folder_color, matched, ARRAYSIZE(cfg->dock.pinned[i].folder_color));
+        }
+        if (cfg->dock.pinned[i].folder_click[0]) {
+            if (_wcsicmp(cfg->dock.pinned[i].folder_click, L"open") == 0) {
+                lstrcpynW(cfg->dock.pinned[i].folder_click, L"open", ARRAYSIZE(cfg->dock.pinned[i].folder_click));
+            } else {
+                lstrcpynW(cfg->dock.pinned[i].folder_click, L"popup", ARRAYSIZE(cfg->dock.pinned[i].folder_click));
+            }
+        }
         if (valid_pins != i) {
             cfg->dock.pinned[valid_pins] = cfg->dock.pinned[i];
         }
@@ -869,6 +907,10 @@ static BOOL parse_pinned_app_field(const char *key, JsonReader *r, void *ctx)
     if (ascii_icmp(key, "iconCacheKey") == 0) return jr_parse_string_or_null_wide(r, p->icon_cache_key, ARRAYSIZE(p->icon_cache_key));
     if (ascii_icmp(key, "zone") == 0) return jr_parse_string_or_null_wide(r, p->zone, ARRAYSIZE(p->zone));
     if (ascii_icmp(key, "showInLaunchpad") == 0) return jr_parse_bool(r, &p->show_in_launchpad);
+    if (ascii_icmp(key, "folderDisplay") == 0) return jr_parse_string_or_null_wide(r, p->folder_display, ARRAYSIZE(p->folder_display));
+    if (ascii_icmp(key, "folderSort") == 0) return jr_parse_string_or_null_wide(r, p->folder_sort, ARRAYSIZE(p->folder_sort));
+    if (ascii_icmp(key, "folderColor") == 0) return jr_parse_string_or_null_wide(r, p->folder_color, ARRAYSIZE(p->folder_color));
+    if (ascii_icmp(key, "folderClick") == 0) return jr_parse_string_or_null_wide(r, p->folder_click, ARRAYSIZE(p->folder_click));
     return jr_skip_value(r);
 }
 
@@ -1753,6 +1795,18 @@ size_t as_config_serialize_json(const AsConfig *in_cfg, char *out_utf8, size_t o
         jw_cstr(&w, "        \"appUserModelId\": "); jw_escaped_wide(&w, p->app_user_model_id); jw_cstr(&w, ",\r\n");
         jw_cstr(&w, "        \"iconCacheKey\": "); jw_escaped_wide(&w, p->icon_cache_key); jw_cstr(&w, ",\r\n");
         jw_cstr(&w, "        \"zone\": "); jw_escaped_wide(&w, p->zone[0] ? p->zone : L"apps"); jw_cstr(&w, ",\r\n");
+        if (p->folder_display[0]) {
+            jw_cstr(&w, "        \"folderDisplay\": "); jw_escaped_wide(&w, p->folder_display); jw_cstr(&w, ",\r\n");
+        }
+        if (p->folder_sort[0]) {
+            jw_cstr(&w, "        \"folderSort\": "); jw_escaped_wide(&w, p->folder_sort); jw_cstr(&w, ",\r\n");
+        }
+        if (p->folder_color[0]) {
+            jw_cstr(&w, "        \"folderColor\": "); jw_escaped_wide(&w, p->folder_color); jw_cstr(&w, ",\r\n");
+        }
+        if (p->folder_click[0]) {
+            jw_cstr(&w, "        \"folderClick\": "); jw_escaped_wide(&w, p->folder_click); jw_cstr(&w, ",\r\n");
+        }
         jw_fmt(&w, "        \"showInLaunchpad\": %s\r\n", p->show_in_launchpad ? "true" : "false");
         jw_cstr(&w, "      }");
     }

@@ -77,6 +77,10 @@ typedef struct {
     wchar_t icon_cache_key[320];
     wchar_t zone[8];      /* "apps" (default) | "files" */
     BOOL show_in_launchpad;
+    wchar_t folder_display[12]; /* "" / "stack" (default) | "folder" */
+    wchar_t folder_sort[12];    /* "" / "modified" (default) | "name" | "created" | "kind" */
+    wchar_t folder_color[16];   /* "" / "auto" (default) | "blue" | "teal" | "green" | "yellow" | "orange" | "red" | "purple" | "gray" | "system" */
+    wchar_t folder_click[12];   /* "" / "popup" (default) | "open" */
 } AsPinnedApp;
 
 typedef struct {

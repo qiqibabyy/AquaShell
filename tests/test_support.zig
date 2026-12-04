@@ -22,6 +22,7 @@ pub const c = @cImport({
     @cInclude("apps/app_catalog.h");
     @cInclude("apps/window_scan.h");
     @cInclude("apps/dock_actions.h");
+    @cInclude("apps/dock_folder.h");
     @cInclude("apps/pin_resolve.h");
     @cInclude("search/pinyin.h");
     @cInclude("search/calculator.h");

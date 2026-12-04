@@ -20,6 +20,7 @@
 #include "../apps/icon_cache.h"
 #include "../apps/window_scan.h"
 #include "../apps/dock_actions.h"
+#include "../apps/dock_folder.h"
 #include "../apps/pin_resolve.h"
 #include "../apps/jumplist.h"
 #include "../apps/login_items.h"
@@ -122,7 +123,8 @@ enum {
     k_msg_quick_state = AS_MSG_SHELL_QUICK_STATE,
     k_msg_open_note = AS_MSG_SHELL_OPEN_NOTE,
     k_msg_menubar_overlap = AS_MSG_SHELL_MENUBAR_OVERLAP,
-    k_msg_desktop_icons = AS_MSG_SHELL_DESKTOP_ICONS
+    k_msg_desktop_icons = AS_MSG_SHELL_DESKTOP_ICONS,
+    k_msg_file_op_done = AS_MSG_SHELL_FILE_OP_DONE
 };
 
 #ifndef WM_DWMCOLORIZATIONCOLORCHANGED
@@ -178,8 +180,19 @@ enum {
     k_cmd_dock_pos_left = 250,
     k_cmd_dock_pos_right = 251,
     k_cmd_settings_page_base = 240,
+    k_cmd_folder_display_stack = 260,
+    k_cmd_folder_display_folder = 261,
+    k_cmd_folder_sort_modified = 262,
+    k_cmd_folder_sort_name = 263,
+    k_cmd_folder_sort_created = 264,
+    k_cmd_folder_sort_kind = 265,
+    k_cmd_folder_click_popup = 266,
+    k_cmd_folder_click_open = 267,
+    k_cmd_folder_open_direct = 268,
+    k_cmd_folder_color_base = 270,
     k_cmd_input_layout_base = 300,
-    k_cmd_jump_base = 400
+    k_cmd_jump_base = 400,
+    k_cmd_folder_child_base = 520
 };
 
 typedef struct {
@@ -246,6 +259,36 @@ static int g_bounce_count;
 static MenuContextSnapshot g_menu_ctx;
 static AsMenuEntry g_dock_menu_base[AS_MAX_POPUP_MENU_ITEMS];
 static int g_dock_menu_count;
+enum { k_max_folder_popup_items = 16, k_max_folder_menu_bitmaps = 24 };
+static AsBitmap *g_folder_menu_bitmaps[k_max_folder_menu_bitmaps];
+static int g_folder_menu_bitmap_count;
+static wchar_t g_folder_popup_paths[k_max_folder_popup_items][AS_PATH_CAP];
+static int g_folder_popup_count;
+
+static void release_folder_menu_bitmaps(void)
+{
+    for (int i = 0; i < g_folder_menu_bitmap_count; i++) {
+        if (g_folder_menu_bitmaps[i]) {
+            as_bitmap_destroy(g_folder_menu_bitmaps[i]);
+            g_folder_menu_bitmaps[i] = NULL;
+        }
+    }
+    g_folder_menu_bitmap_count = 0;
+    g_folder_popup_count = 0;
+}
+
+static const AsBitmap *track_folder_menu_bitmap(AsBitmap *bmp)
+{
+    if (!bmp) return NULL;
+    if (g_folder_menu_bitmap_count < k_max_folder_menu_bitmaps) {
+        g_folder_menu_bitmaps[g_folder_menu_bitmap_count++] = bmp;
+        return bmp;
+    }
+    as_bitmap_destroy(bmp);
+    return NULL;
+}
+
+static void show_folder_stack_popup(int dock_index);
 static UINT_PTR g_jump_token;
 static AsJumpList *g_dock_jumps;
 static AsFrontAppInfo g_front_menu_ctx;
@@ -760,6 +803,11 @@ static void open_dock_item(HWND owner, int index, BOOL from_click)
     }
 
     if (item->is_file_zone) {
+        if (item->is_folder && !item->is_broken && from_click &&
+            item->folder_click == AS_FOLDER_CLICK_POPUP && (GetKeyState(VK_SHIFT) & 0x8000) == 0) {
+            show_folder_stack_popup(index);
+            return;
+        }
         const wchar_t *fkey = item->key ? item->key : L"";
         if (item->is_broken || !item->target || !item->target[0] ||
             !as_launcher_open_async(g_menu, k_msg_launch_result, fkey, item->target, item->args, item->working_dir)) {
@@ -962,8 +1010,19 @@ static void end_external_drag(void)
     }
 }
 
+static int collect_drop_fs_paths(const AsPinCandidate *items, int count,
+    const wchar_t *out_paths[AS_PIN_MAX_DROP_ITEMS])
+{
+    int n = 0;
+    for (int i = 0; i < count && n < AS_PIN_MAX_DROP_ITEMS; i++) {
+        const wchar_t *p = as_pin_candidate_filesystem_path(&items[i]);
+        if (p) out_paths[n++] = p;
+    }
+    return n;
+}
+
 static void on_dock_drag_over(POINT client_pt, const AsPinCandidate *items, int count,
-    AsDockDropFeedback *out, void *ctx)
+    DWORD key_state, DWORD allowed, AsDockDropFeedback *out, void *ctx)
 {
     (void)ctx;
     if (!items && client_pt.x == -1 && client_pt.y == -1) {
@@ -979,12 +1038,65 @@ static void on_dock_drag_over(POINT client_pt, const AsPinCandidate *items, int 
     as_dock_view_set_external_drag(TRUE);
     if (!as_dock_view_external_drag_hit(client_pt)) {
         set_drop_open_with_target(-1);
+        as_dock_view_set_drop_highlight(-1, AS_DOCK_HL_BLUE);
         as_dock_view_set_drop_gap(FALSE, -1);
         as_dock_view_set_drop_notice(NULL);
         return;
     }
     as_dock_view_move(NULL, client_pt.x, client_pt.y);
 
+    const wchar_t *fs_paths[AS_PIN_MAX_DROP_ITEMS];
+    int fs_count = collect_drop_fs_paths(items, count, fs_paths);
+    BOOL all_fs = (fs_count == count && fs_count > 0);
+
+    /* 1. Direct drop into Trash (instant, no arming delay) */
+    int trash_idx = all_fs ? as_dock_view_trash_drop_target(client_pt) : -1;
+    if (trash_idx >= 0) {
+        set_drop_open_with_target(-1);
+        as_dock_view_set_drop_gap(FALSE, -1);
+        if (allowed & DROPEFFECT_MOVE) {
+            out->action = AS_DOCK_DROP_TRASH;
+            lstrcpynW(out->app_name, L"\u56DE\u6536\u7AD9", ARRAYSIZE(out->app_name));
+            as_dock_view_set_drop_highlight(trash_idx, AS_DOCK_HL_TRASH);
+            as_dock_view_set_drop_notice(L"\u79FB\u81F3\u56DE\u6536\u7AD9");
+        } else {
+            as_dock_view_set_drop_highlight(-1, AS_DOCK_HL_BLUE);
+            as_dock_view_set_drop_notice(NULL);
+        }
+        return;
+    }
+
+    /* 2. Direct drop into a pinned real Folder (instant; Move on same volume, Copy cross-volume or with Ctrl) */
+    int folder_idx = all_fs ? as_dock_view_folder_drop_target(client_pt) : -1;
+    if (folder_idx >= 0 && folder_idx < g_item_count) {
+        set_drop_open_with_target(-1);
+        as_dock_view_set_drop_gap(FALSE, -1);
+        const wchar_t *dest_dir = g_items[folder_idx].folder_path;
+        const wchar_t *fname = g_items[folder_idx].label ? g_items[folder_idx].label : L"";
+        DWORD feffect = as_dock_folder_pick_drop_effect(dest_dir, fs_paths, fs_count, key_state, allowed);
+        if (feffect != DROPEFFECT_NONE) {
+            BOOL is_copy = (feffect == DROPEFFECT_COPY);
+            out->action = is_copy ? AS_DOCK_DROP_FOLDER_COPY : AS_DOCK_DROP_FOLDER_MOVE;
+            lstrcpynW(out->app_name, fname, ARRAYSIZE(out->app_name));
+            as_dock_view_set_drop_highlight(folder_idx, is_copy ? AS_DOCK_HL_GREEN : AS_DOCK_HL_BLUE);
+            wchar_t notice[64];
+            swprintf(notice, ARRAYSIZE(notice),
+                is_copy ? L"\u590D\u5236\u5230 %.48ls" : L"\u79FB\u81F3 %.48ls", fname);
+            as_dock_view_set_drop_notice(notice);
+        } else {
+            as_dock_view_set_drop_highlight(-1, AS_DOCK_HL_BLUE);
+            if (as_dock_folder_is_same_or_descendant(fs_paths[0], dest_dir)) {
+                as_dock_view_set_drop_notice(L"\u65E0\u6CD5\u653E\u5165\u81EA\u8EAB");
+            } else if (as_dock_folder_has_parent(fs_paths[0], dest_dir)) {
+                as_dock_view_set_drop_notice(L"\u5DF2\u5728\u8BE5\u6587\u4EF6\u5939\u4E2D\uFF08\u6309 Ctrl \u590D\u5236\uFF09");
+            } else {
+                as_dock_view_set_drop_notice(NULL);
+            }
+        }
+        return;
+    }
+
+    /* 3. Open-With an app icon (300 ms arming delay) */
     BOOL can_open_with = TRUE;
     for (int i = 0; i < count; i++) {
         if (!as_pin_candidate_can_open_with(&items[i])) can_open_with = FALSE;
@@ -994,11 +1106,14 @@ static void on_dock_drag_over(POINT client_pt, const AsPinCandidate *items, int 
     if (target >= 0 && g_drop_open_with_armed && target < g_item_count) {
         out->action = AS_DOCK_DROP_OPEN_WITH;
         lstrcpynW(out->app_name, g_items[target].label ? g_items[target].label : L"", ARRAYSIZE(out->app_name));
+        as_dock_view_set_drop_highlight(target, AS_DOCK_HL_BLUE);
         as_dock_view_set_drop_gap(FALSE, -1);
         as_dock_view_set_drop_notice(NULL);
         return;
     }
+    as_dock_view_set_drop_highlight(-1, AS_DOCK_HL_BLUE);
 
+    /* 4. Pin onto the Dock */
     const AsConfig *cfg = as_config_store_get();
     int first_new = -1;
     for (int i = 0; i < count && first_new < 0; i++) {
@@ -1064,14 +1179,44 @@ static void open_drop_with_item(int index, const AsPinCandidate *items, int coun
     }
 }
 
-static void on_dock_files_dropped(const AsPinCandidate *items, int count, POINT client_pt, void *ctx)
+static void on_dock_files_dropped(const AsPinCandidate *items, int count, POINT client_pt,
+    AsDockDropAction action, void *ctx)
 {
     (void)ctx;
     if (!items || count <= 0 || g_dock_fullscreen) return;
 
-    if (g_drop_open_with_armed && g_drop_open_with >= 0 && g_drop_open_with < g_item_count) {
-        open_drop_with_item(g_drop_open_with, items, count);
+    if (action == AS_DOCK_DROP_TRASH) {
+        const wchar_t *fs_paths[AS_PIN_MAX_DROP_ITEMS];
+        int fs_count = collect_drop_fs_paths(items, count, fs_paths);
+        if (fs_count > 0) {
+            if (!as_dock_recycle_files_async(g_menu, k_msg_file_op_done, fs_paths, fs_count)) {
+                as_dock_view_shake(L"trash");
+            }
+        }
         return;
+    }
+
+    if (action == AS_DOCK_DROP_FOLDER_MOVE || action == AS_DOCK_DROP_FOLDER_COPY) {
+        int folder_idx = as_dock_view_folder_drop_target(client_pt);
+        const wchar_t *fs_paths[AS_PIN_MAX_DROP_ITEMS];
+        int fs_count = collect_drop_fs_paths(items, count, fs_paths);
+        if (folder_idx >= 0 && folder_idx < g_item_count && g_items[folder_idx].is_folder && fs_count > 0) {
+            const wchar_t *fkey = g_items[folder_idx].key ? g_items[folder_idx].key : L"";
+            BOOL is_copy = (action == AS_DOCK_DROP_FOLDER_COPY);
+            if (!as_dock_transfer_files_async(g_menu, k_msg_file_op_done, fkey,
+                    g_items[folder_idx].folder_path, fs_paths, fs_count, is_copy)) {
+                as_dock_view_shake(fkey);
+            }
+        }
+        return;
+    }
+
+    if (action == AS_DOCK_DROP_OPEN_WITH ||
+        (g_drop_open_with_armed && g_drop_open_with >= 0 && g_drop_open_with < g_item_count)) {
+        if (g_drop_open_with >= 0 && g_drop_open_with < g_item_count) {
+            open_drop_with_item(g_drop_open_with, items, count);
+            return;
+        }
     }
 
     AsConfig *cfg = as_config_store_begin_edit();
@@ -1255,6 +1400,7 @@ static void on_dock_menu_dismiss(void *ctx)
     (void)ctx;
     g_popup_open = FALSE;
     ++g_jump_token;
+    release_folder_menu_bitmaps();
     as_dock_view_set_menu_open(FALSE);
     arm_autohide_if_needed();
 }
@@ -1396,9 +1542,52 @@ static void on_bar_menu_dismiss(void *ctx)
     g_popup_open = FALSE;
 }
 
+static void update_pinned_folder_pref(const wchar_t *pin_id, const wchar_t *display,
+    const wchar_t *sort, const wchar_t *color, const wchar_t *click)
+{
+    if (!pin_id || !pin_id[0]) return;
+    AsConfig *cfg = as_config_store_begin_edit();
+    if (!cfg) return;
+    BOOL changed = FALSE;
+    for (int i = 0; i < cfg->dock.pinned_count; i++) {
+        AsPinnedApp *p = &cfg->dock.pinned[i];
+        if (_wcsicmp(p->id, pin_id) != 0) continue;
+        if (display && _wcsicmp(p->folder_display, display) != 0) {
+            lstrcpynW(p->folder_display, display, ARRAYSIZE(p->folder_display));
+            changed = TRUE;
+        }
+        if (sort && _wcsicmp(p->folder_sort, sort) != 0) {
+            lstrcpynW(p->folder_sort, sort, ARRAYSIZE(p->folder_sort));
+            changed = TRUE;
+        }
+        if (color && _wcsicmp(p->folder_color, color) != 0) {
+            lstrcpynW(p->folder_color, color, ARRAYSIZE(p->folder_color));
+            changed = TRUE;
+        }
+        if (click && _wcsicmp(p->folder_click, click) != 0) {
+            lstrcpynW(p->folder_click, click, ARRAYSIZE(p->folder_click));
+            changed = TRUE;
+        }
+        break;
+    }
+    if (changed) commit_pin_change_and_refresh();
+}
+
 static void on_popup_menu_select(int command_id, void *ctx)
 {
     (void)ctx;
+    if (command_id >= k_cmd_folder_child_base && command_id < k_cmd_folder_child_base + g_folder_popup_count) {
+        const wchar_t *child_path = g_folder_popup_paths[command_id - k_cmd_folder_child_base];
+        if (child_path[0]) {
+            as_launcher_open_file_async(g_menu, k_msg_launch_result, child_path);
+        }
+        return;
+    }
+    if (command_id >= k_cmd_folder_color_base && command_id < k_cmd_folder_color_base + AS_FOLDER_COLOR_COUNT) {
+        AsDockFolderColor col = (AsDockFolderColor)(command_id - k_cmd_folder_color_base);
+        update_pinned_folder_pref(g_menu_ctx.pin_id, NULL, NULL, as_dock_folder_color_name(col), NULL);
+        return;
+    }
     if (command_id >= k_cmd_jump_base && command_id < k_cmd_jump_base + AS_JUMP_MAX_ENTRIES) {
         if (!as_jump_list_execute_async(g_dock_jumps, command_id - k_cmd_jump_base, g_menu, k_msg_jump_result)) {
             show_jump_notice(L"\u9879\u76EE\u4E0D\u53EF\u7528");
@@ -1423,11 +1612,36 @@ static void on_popup_menu_select(int command_id, void *ctx)
     }
 
     switch (command_id) {
-    case k_cmd_open_or_show: {
+    case k_cmd_open_or_show:
+    case k_cmd_folder_open_direct: {
         int idx = find_dock_item_by_key(g_menu_ctx.key);
         if (idx >= 0) open_dock_item(g_dock, idx, FALSE);
         break;
     }
+    case k_cmd_folder_display_stack:
+        update_pinned_folder_pref(g_menu_ctx.pin_id, L"stack", NULL, NULL, NULL);
+        break;
+    case k_cmd_folder_display_folder:
+        update_pinned_folder_pref(g_menu_ctx.pin_id, L"folder", NULL, NULL, NULL);
+        break;
+    case k_cmd_folder_sort_modified:
+        update_pinned_folder_pref(g_menu_ctx.pin_id, NULL, L"modified", NULL, NULL);
+        break;
+    case k_cmd_folder_sort_name:
+        update_pinned_folder_pref(g_menu_ctx.pin_id, NULL, L"name", NULL, NULL);
+        break;
+    case k_cmd_folder_sort_created:
+        update_pinned_folder_pref(g_menu_ctx.pin_id, NULL, L"created", NULL, NULL);
+        break;
+    case k_cmd_folder_sort_kind:
+        update_pinned_folder_pref(g_menu_ctx.pin_id, NULL, L"kind", NULL, NULL);
+        break;
+    case k_cmd_folder_click_popup:
+        update_pinned_folder_pref(g_menu_ctx.pin_id, NULL, NULL, NULL, L"popup");
+        break;
+    case k_cmd_folder_click_open:
+        update_pinned_folder_pref(g_menu_ctx.pin_id, NULL, NULL, NULL, L"open");
+        break;
     case k_cmd_unpin:
         unpin_by_id(g_menu_ctx.pin_id);
         break;
@@ -1671,18 +1885,124 @@ static void add_dock_notes_pin_entry(AsMenuEntry *entries, int *count)
         L"\u5C06\u4FBF\u7B7E\u56FA\u5B9A\u5230 Dock", k_cmd_pin_notes, TRUE, FALSE, FALSE);
 }
 
+static void show_folder_stack_popup(int dock_index)
+{
+    if (dock_index < 0 || dock_index >= g_item_count) return;
+    const AsDockItem *item = &g_items[dock_index];
+    if (!item->is_folder || !item->folder_path || !item->folder_path[0]) return;
+
+    as_popup_menu_close();
+    release_folder_menu_bitmaps();
+    as_jump_list_release(g_dock_jumps);
+    g_dock_jumps = NULL;
+    ++g_jump_token;
+
+    memset(&g_menu_ctx, 0, sizeof(g_menu_ctx));
+    g_menu_ctx.dock_index = dock_index;
+    if (item->key) lstrcpynW(g_menu_ctx.key, item->key, ARRAYSIZE(g_menu_ctx.key));
+    if (item->pin_id) lstrcpynW(g_menu_ctx.pin_id, item->pin_id, ARRAYSIZE(g_menu_ctx.pin_id));
+
+    POINT anchor = {0, 0};
+    if (!as_dock_view_item_menu_anchor(g_dock, dock_index, &anchor)) {
+        GetCursorPos(&anchor);
+    }
+
+    AsFolderChildEntry children[k_max_folder_popup_items];
+    int total = 0;
+    int found = as_dock_folder_list_items(item->folder_path, item->folder_sort,
+        children, k_max_folder_popup_items, &total);
+
+    AsMenuEntry entries[AS_MAX_POPUP_MENU_ITEMS];
+    int count = 0;
+    const wchar_t *fname = (item->label && item->label[0]) ? item->label : L"\u6587\u4EF6\u5939";
+    wchar_t hdr[160];
+    if (total > 0) {
+        swprintf(hdr, ARRAYSIZE(hdr), L"%.110ls\uFF08%d \u9879\uFF09", fname, total);
+    } else {
+        swprintf(hdr, ARRAYSIZE(hdr), L"%.110ls\uFF08\u7A7A\uFF09", fname);
+    }
+    add_menu_item(entries, &count, ARRAYSIZE(entries), hdr, 0, FALSE, FALSE, FALSE);
+    entries[count - 1].header = TRUE;
+
+    int icon_px = as_dpi_scale(18, g_dock_dpi);
+    if (icon_px < 16) icon_px = 16;
+    if (icon_px > 36) icon_px = 36;
+
+    g_folder_popup_count = 0;
+    for (int i = 0; i < found && g_folder_popup_count < k_max_folder_popup_items; i++) {
+        int slot = g_folder_popup_count++;
+        lstrcpynW(g_folder_popup_paths[slot], children[i].path, ARRAYSIZE(g_folder_popup_paths[slot]));
+        add_menu_item(entries, &count, ARRAYSIZE(entries), children[i].name,
+            k_cmd_folder_child_base + slot, TRUE, FALSE, FALSE);
+        lstrcpynW(entries[count - 1].tooltip, children[i].path, ARRAYSIZE(entries[count - 1].tooltip));
+        AsBitmap *ibmp = NULL;
+        if (children[i].is_dir) {
+            AsMacFolderStyle cstyle;
+            as_dock_folder_build_style(children[i].path, children[i].name, AS_FOLDER_COLOR_AUTO, &cstyle);
+            ibmp = as_bitmap_render_mac_folder(icon_px * 2, &cstyle);
+        } else {
+            ibmp = as_icon_cache_load(children[i].path, NULL, 0, icon_px * 2);
+        }
+        entries[count - 1].icon = track_folder_menu_bitmap(ibmp);
+    }
+    if (total > found) {
+        wchar_t more[96];
+        swprintf(more, ARRAYSIZE(more), L"\u8FD8\u6709 %d \u9879\u2026", total - found);
+        add_menu_item(entries, &count, ARRAYSIZE(entries), more, 0, FALSE, FALSE, FALSE);
+        entries[count - 1].header = TRUE;
+    }
+
+    add_menu_sep(entries, &count, ARRAYSIZE(entries));
+    wchar_t open_lbl[160];
+    swprintf(open_lbl, ARRAYSIZE(open_lbl), L"\u5728\u8D44\u6E90\u7BA1\u7406\u5668\u4E2D\u6253\u5F00\u201C%.100ls\u201D", fname);
+    add_menu_item_ex(entries, &count, ARRAYSIZE(entries), open_lbl, NULL,
+        k_cmd_folder_open_direct, TRUE, FALSE, TRUE, FALSE);
+
+    cancel_autohide_timer();
+    g_menu_ctx.anchor = anchor;
+    g_popup_open = TRUE;
+    as_dock_view_set_menu_open(TRUE);
+    AsDockPosition dock_pos = as_dock_position_from_name(as_config_store_get()->dock.position);
+    AsPopupAlignX align_x = (dock_pos == AS_DOCK_POS_RIGHT) ? AS_POPUP_ALIGN_RIGHT
+        : ((dock_pos == AS_DOCK_POS_BOTTOM) ? AS_POPUP_ALIGN_CENTER : AS_POPUP_ALIGN_LEFT);
+    if (!as_popup_menu_show_with_submenus_ex(g_instance, g_dock, entries, count, NULL, 0, anchor,
+            dock_pos == AS_DOCK_POS_BOTTOM, align_x, g_dock_dpi, g_dark,
+            on_popup_menu_select, on_dock_menu_dismiss, NULL)) {
+        g_popup_open = FALSE;
+        release_folder_menu_bitmaps();
+        as_dock_view_set_menu_open(FALSE);
+        arm_autohide_if_needed();
+    }
+}
+
 static void show_dock_context_menu(int dock_index, POINT fallback_screen)
 {
     as_popup_menu_close();
+    release_folder_menu_bitmaps();
     as_jump_list_release(g_dock_jumps);
     g_dock_jumps = NULL;
     ++g_jump_token;
     AsMenuEntry entries[AS_MAX_POPUP_MENU_ITEMS];
     AsMenuEntry options[3];
     AsMenuEntry pos_items[3];
-    enum { k_submenu_options = 1, k_submenu_position = 2 };
+    AsMenuEntry folder_sort_items[4];
+    AsMenuEntry folder_disp_items[2];
+    AsMenuEntry folder_color_items[AS_FOLDER_COLOR_COUNT + 2];
+    AsMenuEntry folder_click_items[2];
+    enum {
+        k_submenu_options = 1,
+        k_submenu_position = 2,
+        k_submenu_folder_sort = 3,
+        k_submenu_folder_display = 4,
+        k_submenu_folder_color = 5,
+        k_submenu_folder_click = 6
+    };
     int option_count = 0;
     int pos_count = 0;
+    int fsort_count = 0;
+    int fdisp_count = 0;
+    int fcol_count = 0;
+    int fclick_count = 0;
     int count = 0;
     AsDockPosition dock_pos = as_dock_position_from_name(as_config_store_get()->dock.position);
     memset(&g_menu_ctx, 0, sizeof(g_menu_ctx));
@@ -1726,6 +2046,60 @@ static void show_dock_context_menu(int dock_index, POINT fallback_screen)
                 add_menu_item(entries, &count, ARRAYSIZE(entries),
                     L"\x5728\x8D44\x6E90\x7BA1\x7406\x5668\x4E2D\x663E\x793A", k_cmd_reveal,
                     g_menu_ctx.reveal_path[0] != 0, FALSE, FALSE);
+            }
+            if (item->is_folder) {
+                add_menu_sep(entries, &count, ARRAYSIZE(entries));
+                add_menu_item(folder_sort_items, &fsort_count, ARRAYSIZE(folder_sort_items),
+                    L"\u4FEE\u6539\u65E5\u671F", k_cmd_folder_sort_modified, TRUE,
+                    item->folder_sort == AS_FOLDER_SORT_MODIFIED, FALSE);
+                add_menu_item(folder_sort_items, &fsort_count, ARRAYSIZE(folder_sort_items),
+                    L"\u540D\u79F0", k_cmd_folder_sort_name, TRUE,
+                    item->folder_sort == AS_FOLDER_SORT_NAME, FALSE);
+                add_menu_item(folder_sort_items, &fsort_count, ARRAYSIZE(folder_sort_items),
+                    L"\u521B\u5EFA\u65E5\u671F", k_cmd_folder_sort_created, TRUE,
+                    item->folder_sort == AS_FOLDER_SORT_CREATED, FALSE);
+                add_menu_item(folder_sort_items, &fsort_count, ARRAYSIZE(folder_sort_items),
+                    L"\u7C7B\u578B", k_cmd_folder_sort_kind, TRUE,
+                    item->folder_sort == AS_FOLDER_SORT_KIND, FALSE);
+
+                add_menu_item(folder_disp_items, &fdisp_count, ARRAYSIZE(folder_disp_items),
+                    L"\u53E0\u653E", k_cmd_folder_display_stack, TRUE,
+                    item->folder_display == AS_FOLDER_DISPLAY_STACK, FALSE);
+                add_menu_item(folder_disp_items, &fdisp_count, ARRAYSIZE(folder_disp_items),
+                    L"\u6587\u4EF6\u5939", k_cmd_folder_display_folder, TRUE,
+                    item->folder_display == AS_FOLDER_DISPLAY_FOLDER, FALSE);
+
+                int dot_d = as_dpi_scale(14, g_dock_dpi);
+                if (dot_d < 12) dot_d = 12;
+                AsColor ring = g_dark ? as_rgba(255, 255, 255, 80) : as_rgba(0, 0, 0, 52);
+                for (int ci = 0; ci < AS_FOLDER_COLOR_COUNT; ci++) {
+                    if (ci == AS_FOLDER_COLOR_BLUE || ci == AS_FOLDER_COLOR_SYSTEM) {
+                        add_menu_sep(folder_color_items, &fcol_count, ARRAYSIZE(folder_color_items));
+                    }
+                    AsDockFolderPalette pal;
+                    as_dock_folder_palette((AsDockFolderColor)ci, &pal);
+                    add_menu_item(folder_color_items, &fcol_count, ARRAYSIZE(folder_color_items),
+                        pal.label, k_cmd_folder_color_base + ci, TRUE,
+                        item->folder_color == (AsDockFolderColor)ci, FALSE);
+                    folder_color_items[fcol_count - 1].icon =
+                        track_folder_menu_bitmap(as_bitmap_create_dot(dot_d, pal.swatch, ring));
+                }
+
+                add_menu_item(folder_click_items, &fclick_count, ARRAYSIZE(folder_click_items),
+                    L"\u5F39\u51FA\u5185\u5BB9\u901F\u89C8", k_cmd_folder_click_popup, TRUE,
+                    item->folder_click == AS_FOLDER_CLICK_POPUP, FALSE);
+                add_menu_item(folder_click_items, &fclick_count, ARRAYSIZE(folder_click_items),
+                    L"\u76F4\u63A5\u6253\u5F00\u6587\u4EF6\u5939", k_cmd_folder_click_open, TRUE,
+                    item->folder_click == AS_FOLDER_CLICK_OPEN, FALSE);
+
+                add_menu_item(entries, &count, ARRAYSIZE(entries), L"\u6392\u5E8F\u65B9\u5F0F", 0, TRUE, FALSE, FALSE);
+                entries[count - 1].submenu_id = k_submenu_folder_sort;
+                add_menu_item(entries, &count, ARRAYSIZE(entries), L"\u663E\u793A\u4E3A", 0, TRUE, FALSE, FALSE);
+                entries[count - 1].submenu_id = k_submenu_folder_display;
+                add_menu_item(entries, &count, ARRAYSIZE(entries), L"\u6587\u4EF6\u5939\u6837\u5F0F", 0, TRUE, FALSE, FALSE);
+                entries[count - 1].submenu_id = k_submenu_folder_color;
+                add_menu_item(entries, &count, ARRAYSIZE(entries), L"\u70B9\u51FB\u64CD\u4F5C", 0, TRUE, FALSE, FALSE);
+                entries[count - 1].submenu_id = k_submenu_folder_click;
             }
             add_menu_sep(entries, &count, ARRAYSIZE(entries));
             add_menu_item(entries, &count, ARRAYSIZE(entries), L"\x4ECE Dock \x4E2D\x79FB\x9664", k_cmd_unpin,
@@ -1823,10 +2197,14 @@ static void show_dock_context_menu(int dock_index, POINT fallback_screen)
     if (g_dock_jumps) count = compose_dock_menu(entries, g_dock_jumps);
     g_popup_open = TRUE;
     as_dock_view_set_menu_open(TRUE);
-    AsMenuSubmenu submenus[2];
+    AsMenuSubmenu submenus[6];
     int submenu_count = 0;
     if (option_count > 0) submenus[submenu_count++] = (AsMenuSubmenu){ k_submenu_options, options, option_count };
     submenus[submenu_count++] = (AsMenuSubmenu){ k_submenu_position, pos_items, pos_count };
+    if (fsort_count > 0) submenus[submenu_count++] = (AsMenuSubmenu){ k_submenu_folder_sort, folder_sort_items, fsort_count };
+    if (fdisp_count > 0) submenus[submenu_count++] = (AsMenuSubmenu){ k_submenu_folder_display, folder_disp_items, fdisp_count };
+    if (fcol_count > 0) submenus[submenu_count++] = (AsMenuSubmenu){ k_submenu_folder_color, folder_color_items, fcol_count };
+    if (fclick_count > 0) submenus[submenu_count++] = (AsMenuSubmenu){ k_submenu_folder_click, folder_click_items, fclick_count };
     AsPopupAlignX align_x = (dock_pos == AS_DOCK_POS_RIGHT) ? AS_POPUP_ALIGN_RIGHT
         : ((dock_pos == AS_DOCK_POS_BOTTOM && dock_index >= 0) ? AS_POPUP_ALIGN_CENTER : AS_POPUP_ALIGN_LEFT);
     if (!as_popup_menu_show_with_submenus_ex(g_instance, g_dock, entries, count, submenus, submenu_count, anchor,
@@ -4017,6 +4395,19 @@ static LRESULT CALLBACK shell_wnd_proc(HWND window, UINT message, WPARAM wparam,
             sync_dock_windows_now();
         }
         return 0;
+    case k_msg_file_op_done: {
+        wchar_t *dock_key = (wchar_t *)lparam;
+        if (wparam) {
+            if (!g_dock_fullscreen) {
+                sync_dock_windows_now();
+            }
+            if (dock_key && dock_key[0]) as_dock_view_bounce_once(dock_key);
+        } else if (dock_key && dock_key[0]) {
+            as_dock_view_shake(dock_key);
+        }
+        free(dock_key);
+        return 0;
+    }
     case k_msg_catalog_ready: {
         int count = (int)wparam;
         AsAppEntry *entries = (AsAppEntry *)lparam;
@@ -4759,6 +5150,7 @@ int as_shell_run(HINSTANCE instance, const AsCliOptions *cli, const AsInstanceHa
     g_dock = NULL;
     g_menu = NULL;
 
+    release_folder_menu_bitmaps();
     as_jump_list_release(g_dock_jumps);
     g_dock_jumps = NULL;
     as_jump_list_clear();

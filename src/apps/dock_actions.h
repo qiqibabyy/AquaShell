@@ -35,6 +35,11 @@ BOOL as_launcher_open_with_async(HWND notify_hwnd, UINT msg_result, const wchar_
 void as_launcher_reveal_in_explorer(const wchar_t *path);
 void as_recycle_bin_open(void);
 BOOL as_recycle_bin_empty_async(HWND notify_hwnd, UINT msg_done);
+/* Async STA IFileOperation helpers for dragging files onto Trash or pinned Dock folders */
+BOOL as_dock_recycle_files_async(HWND notify_hwnd, UINT msg_done,
+    const wchar_t *const *files, int file_count);
+BOOL as_dock_transfer_files_async(HWND notify_hwnd, UINT msg_done, const wchar_t *dock_key,
+    const wchar_t *dest_dir, const wchar_t *const *files, int file_count, BOOL is_copy);
 
 /* Dock pin config mutations. Insert snapshots shortcut files before publishing the pin. */
 BOOL as_pins_reorder(AsConfig *cfg, const wchar_t *const *ordered_ids, int id_count);

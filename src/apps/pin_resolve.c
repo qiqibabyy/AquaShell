@@ -291,3 +291,20 @@ BOOL as_pin_candidate_can_open_with(const AsPinCandidate *c)
     const wchar_t *t = c->pin.target;
     return t[0] && (t[1] == L':' || (t[0] == L'\\' && t[1] == L'\\'));
 }
+
+const wchar_t *as_pin_candidate_filesystem_path(const AsPinCandidate *c)
+{
+    if (!c) return NULL;
+    if (_wcsicmp(c->pin.kind, L"shellitem") == 0 ||
+        _wcsicmp(c->pin.kind, L"aumid") == 0 ||
+        _wcsicmp(c->pin.kind, L"uwp") == 0 ||
+        _wcsicmp(c->pin.kind, L"internal") == 0) {
+        return NULL;
+    }
+    const wchar_t *t = c->pin.target;
+    if (!t[0]) return NULL;
+    if ((t[1] == L':' && (t[2] == L'\\' || t[2] == L'/')) || (t[0] == L'\\' && t[1] == L'\\')) {
+        return t;
+    }
+    return NULL;
+}

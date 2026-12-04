@@ -4,6 +4,7 @@
 #include "../native/win32_common.h"
 #include "../core/config.h"
 #include "attention.h"
+#include "dock_folder.h"
 
 #define AS_DOCK_NOTES_PANEL L"internal:notes"
 
@@ -40,6 +41,13 @@ typedef struct {
     BOOL is_trash;
     BOOL trash_full;
     BOOL is_file_zone;     /* pinned document, folder or web address (right-hand Dock zone) */
+    BOOL is_folder;        /* pinned real filesystem directory (supports drop-in, Stack & macOS folder icon) */
+    const wchar_t *folder_path;
+    AsDockFolderDisplay folder_display;
+    AsDockFolderSort folder_sort;
+    AsDockFolderColor folder_color;
+    AsDockFolderClick folder_click;
+    ULONGLONG folder_stamp;
     BOOL separator_before;
     int badge_count;       /* > 0: number to show; 0: none */
     BOOL badge_dot;        /* attention without a number */

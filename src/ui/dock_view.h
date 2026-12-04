@@ -56,6 +56,12 @@ int as_dock_view_pin_drop_index(POINT pt, BOOL fixed_only);
 void as_dock_view_set_pin_drop_hint(int index);
 void as_dock_view_set_pin_limit_notice(BOOL show);
 
+typedef enum {
+    AS_DOCK_HL_BLUE = 0,  /* Open-with app or Move into folder */
+    AS_DOCK_HL_GREEN = 1, /* Copy into folder */
+    AS_DOCK_HL_TRASH = 2  /* Move to Recycle Bin */
+} AsDockDropHighlight;
+
 /* External (OLE) drags: zone_index counts pinned items of one zone; -1 closes the gap */
 void as_dock_view_set_external_drag(BOOL active);
 BOOL as_dock_view_is_external_drag(void);
@@ -63,7 +69,10 @@ BOOL as_dock_view_external_drag_hit(POINT pt);
 int  as_dock_view_zone_drop_index(POINT pt, BOOL files_zone, BOOL *out_outside);
 void as_dock_view_set_drop_gap(BOOL files_zone, int zone_index);
 int  as_dock_view_open_with_target(POINT pt);
+int  as_dock_view_trash_drop_target(POINT pt);
+int  as_dock_view_folder_drop_target(POINT pt);
 void as_dock_view_set_open_with_hint(int index);
+void as_dock_view_set_drop_highlight(int index, AsDockDropHighlight style);
 void as_dock_view_set_drop_notice(const wchar_t *text);
 void as_dock_view_bounce_once(const wchar_t *key);
 

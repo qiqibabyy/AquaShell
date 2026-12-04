@@ -710,3 +710,146 @@ test "dock window GPU mesh GENIE forms smooth S-curve funnel and SCALE/FADE hit 
     try testing.expect(f_mid.opacity > 0.0 and f_mid.opacity < 1.0);
     try testing.expect((f_mid.rows[0].right - f_mid.rows[0].left) < 800.0);
 }
+
+test "dock folder drop guards prevent self-drop, ancestor-drop, and same-parent move while allowing Ctrl copy" {
+    try testing.expect(c.as_dock_folder_same_volume(L("C:\\Users\\a.txt"), L("c:\\Docs")) != 0);
+    try testing.expect(c.as_dock_folder_same_volume(L("C:\\Users\\a.txt"), L("D:\\Docs")) == 0);
+    try testing.expect(c.as_dock_folder_same_volume(L("\\\\srv\\share\\a.txt"), L("\\\\SRV\\SHARE\\sub")) != 0);
+    try testing.expect(c.as_dock_folder_same_volume(L("\\\\srv\\share1\\a.txt"), L("\\\\srv\\share2\\b.txt")) == 0);
+
+    try testing.expect(c.as_dock_folder_is_same_or_descendant(L("C:\\Work"), L("C:\\Work")) != 0);
+    try testing.expect(c.as_dock_folder_is_same_or_descendant(L("C:\\Work"), L("C:\\Work\\Sub\\Deep")) != 0);
+    try testing.expect(c.as_dock_folder_is_same_or_descendant(L("C:\\Work"), L("C:\\Workspace")) == 0);
+
+    try testing.expect(c.as_dock_folder_has_parent(L("C:\\Work\\a.txt"), L("C:\\Work")) != 0);
+    try testing.expect(c.as_dock_folder_has_parent(L("C:\\Work\\Sub\\a.txt"), L("C:\\Work")) == 0);
+
+    // Self-drop or dropping a folder into its own descendant is always rejected
+    try testing.expect(c.as_dock_folder_can_accept_path(L("C:\\Work"), L("C:\\Work"), 0) == 0);
+    try testing.expect(c.as_dock_folder_can_accept_path(L("C:\\Work\\Sub"), L("C:\\Work"), 1) == 0);
+    // Moving a file already in dest_dir is rejected, but copying it with Ctrl is allowed
+    try testing.expect(c.as_dock_folder_can_accept_path(L("C:\\Work"), L("C:\\Work\\a.txt"), 0) == 0);
+    try testing.expect(c.as_dock_folder_can_accept_path(L("C:\\Work"), L("C:\\Work\\a.txt"), 1) != 0);
+
+    const all_eff: c.DWORD = c.DROPEFFECT_COPY | c.DROPEFFECT_MOVE | c.DROPEFFECT_LINK;
+    const same_vol = [_][*:0]const u16{L("C:\\Desktop\\report.pdf")};
+    const cross_vol = [_][*:0]const u16{L("D:\\Archive\\report.pdf")};
+    // Same volume defaults to MOVE; Ctrl forces COPY
+    try testing.expectEqual(@as(c.DWORD, c.DROPEFFECT_MOVE), c.as_dock_folder_pick_drop_effect(L("C:\\Docs"), @ptrCast(&same_vol), 1, 0, all_eff));
+    try testing.expectEqual(@as(c.DWORD, c.DROPEFFECT_COPY), c.as_dock_folder_pick_drop_effect(L("C:\\Docs"), @ptrCast(&same_vol), 1, c.MK_CONTROL, all_eff));
+    // Cross volume defaults to COPY; Shift forces MOVE
+    try testing.expectEqual(@as(c.DWORD, c.DROPEFFECT_COPY), c.as_dock_folder_pick_drop_effect(L("C:\\Docs"), @ptrCast(&cross_vol), 1, 0, all_eff));
+    try testing.expectEqual(@as(c.DWORD, c.DROPEFFECT_MOVE), c.as_dock_folder_pick_drop_effect(L("C:\\Docs"), @ptrCast(&cross_vol), 1, c.MK_SHIFT, all_eff));
+
+    // Action-specific OLE effect picker allows MOVE for Trash & Folder Move, COPY for Folder Copy, and never MOVE for Pin
+    try testing.expectEqual(@as(c.DWORD, c.DROPEFFECT_MOVE), c.as_dock_drop_pick_effect_for_action(c.AS_DOCK_DROP_TRASH, all_eff));
+    try testing.expectEqual(@as(c.DWORD, c.DROPEFFECT_MOVE), c.as_dock_drop_pick_effect_for_action(c.AS_DOCK_DROP_FOLDER_MOVE, all_eff));
+    try testing.expectEqual(@as(c.DWORD, c.DROPEFFECT_COPY), c.as_dock_drop_pick_effect_for_action(c.AS_DOCK_DROP_FOLDER_COPY, all_eff));
+    try testing.expectEqual(@as(c.DWORD, c.DROPEFFECT_LINK), c.as_dock_drop_pick_effect_for_action(c.AS_DOCK_DROP_PIN, all_eff));
+    try testing.expectEqual(@as(c.DWORD, c.DROPEFFECT_NONE), c.as_dock_drop_pick_effect_for_action(c.AS_DOCK_DROP_TRASH, c.DROPEFFECT_COPY));
+}
+
+test "dock folder classifier, auto colors, monograms, and sorting distinguish folders like macOS" {
+    try testing.expectEqual(@as(c_uint, c.AS_FOLDER_GLYPH_DOWNLOADS), c.as_dock_folder_classify(L("C:\\Dummy\\Downloads"), L("Downloads")));
+    try testing.expectEqual(@as(c_uint, c.AS_FOLDER_GLYPH_DOCUMENTS), c.as_dock_folder_classify(L("C:\\Dummy\\文档"), L("文档")));
+    try testing.expectEqual(@as(c_uint, c.AS_FOLDER_GLYPH_PICTURES), c.as_dock_folder_classify(L("C:\\Dummy\\Photos"), L("Photos")));
+    try testing.expectEqual(@as(c_uint, c.AS_FOLDER_GLYPH_MUSIC), c.as_dock_folder_classify(L("C:\\Dummy\\音乐"), L("音乐")));
+    try testing.expectEqual(@as(c_uint, c.AS_FOLDER_GLYPH_CODE), c.as_dock_folder_classify(L("C:\\Dummy\\Projects"), L("Projects")));
+    try testing.expectEqual(@as(c_uint, c.AS_FOLDER_GLYPH_NONE), c.as_dock_folder_classify(L("C:\\Dummy\\MyAssets"), L("MyAssets")));
+
+    var mono: [4]u16 = undefined;
+    c.as_dock_folder_monogram(L("工作资料"), L("C:\\Work"), &mono, mono.len);
+    try testing.expectEqualSlices(u16, L("工"), std.mem.sliceTo(&mono, 0));
+    c.as_dock_folder_monogram(L("Design Assets"), L("C:\\Design Assets"), &mono, mono.len);
+    try testing.expectEqualSlices(u16, L("DA"), std.mem.sliceTo(&mono, 0));
+    c.as_dock_folder_monogram(L("macOS"), L("C:\\macOS"), &mono, mono.len);
+    try testing.expectEqualSlices(u16, L("MO"), std.mem.sliceTo(&mono, 0));
+
+    // Known folders get classic macOS Blue; distinct custom folders get deterministic styles
+    const c_dl = c.as_dock_folder_auto_color(L("C:\\Dummy\\Downloads"), L("Downloads"), c.AS_FOLDER_GLYPH_DOWNLOADS);
+    try testing.expectEqual(@as(c_uint, c.AS_FOLDER_COLOR_BLUE), c_dl);
+    const c_a = c.as_dock_folder_auto_color(L("C:\\Custom\\Work"), L("Work"), c.AS_FOLDER_GLYPH_NONE);
+    const c_a2 = c.as_dock_folder_auto_color(L("c:\\custom\\work\\"), L("Work"), c.AS_FOLDER_GLYPH_NONE);
+    try testing.expectEqual(c_a, c_a2);
+
+    // Config JSON round-trip preserves folderDisplay, folderSort, folderColor, folderClick
+    const alloc = testing.allocator;
+    const cfg = try alloc.create(c.AsConfig);
+    defer alloc.destroy(cfg);
+    const reparsed = try alloc.create(c.AsConfig);
+    defer alloc.destroy(reparsed);
+    const sample =
+        \\{ "dock": { "pinned": [
+        \\  { "id": "folder:work", "name": "Work", "kind": "folder", "target": "C:\\Work", "zone": "files",
+        \\    "folderDisplay": "folder", "folderSort": "name", "folderColor": "purple", "folderClick": "open" }
+        \\] } }
+    ;
+    try testing.expect(c.as_config_parse_json(sample.ptr, sample.len, cfg) != 0);
+    try testing.expectEqualSlices(u16, L("folder"), std.mem.sliceTo(&cfg.dock.pinned[0].folder_display, 0));
+    try testing.expectEqualSlices(u16, L("name"), std.mem.sliceTo(&cfg.dock.pinned[0].folder_sort, 0));
+    try testing.expectEqualSlices(u16, L("purple"), std.mem.sliceTo(&cfg.dock.pinned[0].folder_color, 0));
+    try testing.expectEqualSlices(u16, L("open"), std.mem.sliceTo(&cfg.dock.pinned[0].folder_click, 0));
+
+    const needed = c.as_config_serialize_json(cfg, null, 0);
+    const out = try alloc.alloc(u8, needed + 16);
+    defer alloc.free(out);
+    const written = c.as_config_serialize_json(cfg, out.ptr, out.len);
+    try testing.expect(c.as_config_parse_json(out.ptr, written, reparsed) != 0);
+    try testing.expectEqualSlices(u16, L("folder"), std.mem.sliceTo(&reparsed.dock.pinned[0].folder_display, 0));
+    try testing.expectEqualSlices(u16, L("name"), std.mem.sliceTo(&reparsed.dock.pinned[0].folder_sort, 0));
+    try testing.expectEqualSlices(u16, L("purple"), std.mem.sliceTo(&reparsed.dock.pinned[0].folder_color, 0));
+    try testing.expectEqualSlices(u16, L("open"), std.mem.sliceTo(&reparsed.dock.pinned[0].folder_click, 0));
+
+    // Directory listing sorts items cleanly and skips desktop.ini
+    const temp = try std.process.getEnvVarOwned(alloc, "TEMP");
+    defer alloc.free(temp);
+    const root = try std.fmt.allocPrint(alloc, "{s}\\aquashell-folder-sort-{d}", .{ temp, std.time.milliTimestamp() });
+    defer alloc.free(root);
+    try std.fs.cwd().makePath(root);
+    defer std.fs.cwd().deleteTree(root) catch {};
+    var dir = try std.fs.cwd().openDir(root, .{});
+    defer dir.close();
+    try dir.writeFile(.{ .sub_path = "zeta.txt", .data = "z" });
+    try dir.writeFile(.{ .sub_path = "alpha.pdf", .data = "a" });
+    try dir.writeFile(.{ .sub_path = "desktop.ini", .data = "skip" });
+    try dir.makeDir("SubFolder");
+
+    const root_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, root);
+    defer alloc.free(root_w);
+    var entries: [8]c.AsFolderChildEntry = undefined;
+    var total: c_int = 0;
+    const listed = c.as_dock_folder_list_items(root_w, c.AS_FOLDER_SORT_NAME, &entries, 8, &total);
+    try testing.expectEqual(@as(c_int, 3), listed);
+    try testing.expectEqual(@as(c_int, 3), total);
+    try testing.expectEqualSlices(u16, L("alpha.pdf"), std.mem.sliceTo(&entries[0].name, 0));
+    try testing.expectEqualSlices(u16, L("SubFolder"), std.mem.sliceTo(&entries[1].name, 0));
+    try testing.expectEqualSlices(u16, L("zeta.txt"), std.mem.sliceTo(&entries[2].name, 0));
+
+    const by_kind = c.as_dock_folder_list_items(root_w, c.AS_FOLDER_SORT_KIND, &entries, 8, &total);
+    try testing.expectEqual(@as(c_int, 3), by_kind);
+    try testing.expect(entries[0].is_dir != 0);
+    try testing.expectEqualSlices(u16, L("SubFolder"), std.mem.sliceTo(&entries[0].name, 0));
+}
+
+test "pin candidate filesystem path accepts real files, folders, shortcuts, and excludes virtual items and URLs" {
+    var cand = std.mem.zeroes(c.AsPinCandidate);
+    setWide(&cand.pin.kind, "document");
+    setWide(&cand.pin.target, "C:\\Users\\test\\doc.pdf");
+    try testing.expect(c.as_pin_candidate_filesystem_path(&cand) != null);
+
+    setWide(&cand.pin.kind, "lnk");
+    setWide(&cand.pin.target, "C:\\Users\\test\\Desktop\\App.lnk");
+    try testing.expect(c.as_pin_candidate_filesystem_path(&cand) != null);
+
+    setWide(&cand.pin.kind, "url");
+    setWide(&cand.pin.target, "https://example.com");
+    try testing.expect(c.as_pin_candidate_filesystem_path(&cand) == null);
+
+    setWide(&cand.pin.kind, "shellitem");
+    setWide(&cand.pin.target, "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
+    try testing.expect(c.as_pin_candidate_filesystem_path(&cand) == null);
+
+    setWide(&cand.pin.kind, "aumid");
+    setWide(&cand.pin.target, "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App");
+    try testing.expect(c.as_pin_candidate_filesystem_path(&cand) == null);
+}

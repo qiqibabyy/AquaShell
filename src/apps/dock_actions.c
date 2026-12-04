@@ -371,6 +371,147 @@ BOOL as_recycle_bin_empty_async(HWND notify_hwnd, UINT msg_done)
     return TRUE;
 }
 
+#ifndef FOFX_RECYCLEONDELETE
+#define FOFX_RECYCLEONDELETE 0x00080000
+#endif
+
+static const GUID k_clsid_file_operation = {
+    0x3AD05575u, 0x8857u, 0x4850u, { 0x92u, 0x77u, 0x11u, 0xB8u, 0x5Bu, 0xDBu, 0x8Eu, 0x09u }
+};
+static const GUID k_iid_file_operation = {
+    0x947AAB5Fu, 0x0A5Cu, 0x4C13u, { 0xB4u, 0xD6u, 0x4Bu, 0xF7u, 0x83u, 0x6Fu, 0xC9u, 0xF8u }
+};
+
+typedef enum {
+    FILE_OP_RECYCLE = 0,
+    FILE_OP_MOVE,
+    FILE_OP_COPY
+} DockFileOpKind;
+
+typedef struct {
+    HWND notify_hwnd;
+    UINT msg_done;
+    DockFileOpKind kind;
+    wchar_t dock_key[AS_PATH_CAP];
+    wchar_t dest_dir[AS_PATH_CAP];
+    wchar_t files[k_open_with_max][AS_PATH_CAP];
+    int file_count;
+} DockFileOpTask;
+
+static DWORD WINAPI dock_file_op_thread_proc(LPVOID param)
+{
+    DockFileOpTask *t = (DockFileOpTask *)param;
+    if (!t) return 0;
+
+    HRESULT com_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    BOOL ok = FALSE;
+
+    IFileOperation *op = NULL;
+    if (SUCCEEDED(CoCreateInstance(&k_clsid_file_operation, NULL, CLSCTX_INPROC_SERVER,
+            &k_iid_file_operation, (void **)&op)) && op) {
+        DWORD flags = FOF_ALLOWUNDO;
+        if (t->kind == FILE_OP_RECYCLE) {
+            flags |= FOF_NOCONFIRMATION | FOFX_RECYCLEONDELETE;
+        }
+        op->lpVtbl->SetOperationFlags(op, flags);
+
+        IShellItem *dest_item = NULL;
+        BOOL dest_ready = TRUE;
+        if (t->kind != FILE_OP_RECYCLE) {
+            dest_ready = SUCCEEDED(SHCreateItemFromParsingName(t->dest_dir, NULL,
+                &IID_IShellItem, (void **)&dest_item)) && dest_item != NULL;
+        }
+
+        int queued = 0;
+        if (dest_ready) {
+            for (int i = 0; i < t->file_count; i++) {
+                IShellItem *src_item = NULL;
+                if (FAILED(SHCreateItemFromParsingName(t->files[i], NULL,
+                        &IID_IShellItem, (void **)&src_item)) || !src_item) {
+                    continue;
+                }
+                HRESULT qhr = E_FAIL;
+                if (t->kind == FILE_OP_RECYCLE) {
+                    qhr = op->lpVtbl->DeleteItem(op, src_item, NULL);
+                } else if (t->kind == FILE_OP_COPY) {
+                    qhr = op->lpVtbl->CopyItem(op, src_item, dest_item, NULL, NULL);
+                } else {
+                    qhr = op->lpVtbl->MoveItem(op, src_item, dest_item, NULL, NULL);
+                }
+                src_item->lpVtbl->Release(src_item);
+                if (SUCCEEDED(qhr)) queued++;
+            }
+        }
+
+        if (queued > 0) {
+            HRESULT phr = op->lpVtbl->PerformOperations(op);
+            BOOL aborted = FALSE;
+            op->lpVtbl->GetAnyOperationsAborted(op, &aborted);
+            ok = SUCCEEDED(phr) && !aborted;
+            if (!ok) {
+                as_log_warn("Dock IFileOperation kind=%d failed or aborted (hr=0x%08lX aborted=%d)",
+                    (int)t->kind, (unsigned long)phr, aborted ? 1 : 0);
+            }
+        }
+        if (dest_item) dest_item->lpVtbl->Release(dest_item);
+        op->lpVtbl->Release(op);
+    }
+
+    if (SUCCEEDED(com_hr)) CoUninitialize();
+
+    if (t->notify_hwnd && t->msg_done && IsWindow(t->notify_hwnd)) {
+        wchar_t *key_copy = NULL;
+        if (t->dock_key[0]) {
+            size_t len = wcslen(t->dock_key) + 1;
+            key_copy = (wchar_t *)malloc(len * sizeof(wchar_t));
+            if (key_copy) wmemcpy(key_copy, t->dock_key, len);
+        }
+        if (!PostMessageW(t->notify_hwnd, t->msg_done, (WPARAM)(ok ? 1 : 0), (LPARAM)key_copy)) {
+            free(key_copy);
+        }
+    }
+    free(t);
+    return 0;
+}
+
+static BOOL start_dock_file_op_async(HWND notify_hwnd, UINT msg_done, DockFileOpKind kind,
+    const wchar_t *dock_key, const wchar_t *dest_dir, const wchar_t *const *files, int file_count)
+{
+    if (!files || file_count <= 0) return FALSE;
+    if (kind != FILE_OP_RECYCLE && (!dest_dir || !dest_dir[0])) return FALSE;
+
+    DockFileOpTask *t = (DockFileOpTask *)calloc(1, sizeof(DockFileOpTask));
+    if (!t) return FALSE;
+    t->notify_hwnd = notify_hwnd;
+    t->msg_done = msg_done;
+    t->kind = kind;
+    if (dock_key) lstrcpynW(t->dock_key, dock_key, ARRAYSIZE(t->dock_key));
+    if (dest_dir) lstrcpynW(t->dest_dir, dest_dir, ARRAYSIZE(t->dest_dir));
+    for (int i = 0; i < file_count && t->file_count < k_open_with_max; i++) {
+        if (files[i] && files[i][0]) lstrcpynW(t->files[t->file_count++], files[i], AS_PATH_CAP);
+    }
+    HANDLE th = t->file_count > 0 ? CreateThread(NULL, 0, dock_file_op_thread_proc, t, 0, NULL) : NULL;
+    if (!th) {
+        free(t);
+        return FALSE;
+    }
+    CloseHandle(th);
+    return TRUE;
+}
+
+BOOL as_dock_recycle_files_async(HWND notify_hwnd, UINT msg_done,
+    const wchar_t *const *files, int file_count)
+{
+    return start_dock_file_op_async(notify_hwnd, msg_done, FILE_OP_RECYCLE, L"trash", NULL, files, file_count);
+}
+
+BOOL as_dock_transfer_files_async(HWND notify_hwnd, UINT msg_done, const wchar_t *dock_key,
+    const wchar_t *dest_dir, const wchar_t *const *files, int file_count, BOOL is_copy)
+{
+    return start_dock_file_op_async(notify_hwnd, msg_done, is_copy ? FILE_OP_COPY : FILE_OP_MOVE,
+        dock_key, dest_dir, files, file_count);
+}
+
 BOOL as_pins_reorder(AsConfig *cfg, const wchar_t *const *ordered_ids, int id_count)
 {
     if (!cfg || !ordered_ids || id_count <= 0 || cfg->dock.pinned_count <= 1) return FALSE;
