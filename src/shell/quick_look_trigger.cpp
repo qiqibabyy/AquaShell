@@ -379,12 +379,39 @@ static bool preview_navigation(DWORD key)
     return key >= VK_PRIOR && key <= VK_HOME;
 }
 
+static bool preview_extra_command(DWORD key)
+{
+    return key == VK_OEM_PLUS || key == VK_ADD ||
+           key == VK_OEM_MINUS || key == VK_SUBTRACT ||
+           key == '0' || key == VK_NUMPAD0 ||
+           key == 'R' || key == 'P' || key == 'F' || key == VK_BACK;
+}
+
+static bool preview_extra_supported(DWORD key, LONG caps)
+{
+    if (key == 'F') return true;
+    if (key == VK_BACK) return (caps & AS_QL_CAP_BACK) != 0;
+    if (key == 'P') return (caps & AS_QL_CAP_PLAY) != 0;
+    if (key == 'R') return (caps & AS_QL_CAP_ROTATE) != 0;
+    if (key == VK_OEM_PLUS || key == VK_ADD || key == VK_OEM_MINUS || key == VK_SUBTRACT ||
+        key == '0' || key == VK_NUMPAD0)
+        return (caps & AS_QL_CAP_ZOOM) != 0;
+    return false;
+}
+
 static unsigned command_key(DWORD key)
 {
-    if (key == VK_SPACE) return 1;
-    if (key == VK_ESCAPE) return 2;
-    if (key == VK_RETURN) return 4;
-    if (preview_navigation(key)) return 8u << (key - VK_PRIOR);
+    if (key == VK_SPACE) return 1u << 0;
+    if (key == VK_ESCAPE) return 1u << 1;
+    if (key == VK_RETURN) return 1u << 2;
+    if (preview_navigation(key)) return 1u << (3 + (key - VK_PRIOR));
+    if (key == VK_OEM_PLUS || key == VK_ADD) return 1u << 7;
+    if (key == VK_OEM_MINUS || key == VK_SUBTRACT) return 1u << 8;
+    if (key == '0' || key == VK_NUMPAD0) return 1u << 9;
+    if (key == 'R') return 1u << 10;
+    if (key == 'P') return 1u << 11;
+    if (key == 'F') return 1u << 12;
+    if (key == VK_BACK) return 1u << 13;
     return 0;
 }
 
@@ -410,6 +437,7 @@ static bool handle_key(const KBDLLHOOKSTRUCT &input, bool up)
     if (g_state.keys_down & mask) return (g_state.eaten_keys & mask) != 0;
     g_state.keys_down |= mask;
     const bool navigation = preview_navigation(input.vkCode);
+    const bool extra = preview_extra_command(input.vkCode);
     if ((input.flags & LLKHF_ALTDOWN) || !plain_key()) {
         if (navigation || input.vkCode == VK_SPACE) queue_refresh();
         return false;
@@ -426,6 +454,14 @@ static bool handle_key(const KBDLLHOOKSTRUCT &input, bool up)
             return true;
         }
         queue_refresh();
+        return false;
+    }
+    if (extra) {
+        if (preview_source == view.source && preview_extra_supported(input.vkCode, as_quick_look_active_caps()) &&
+            PostMessageW(g_dispatch, k_navigate_preview, input.vkCode, reinterpret_cast<LPARAM>(preview_source))) {
+            g_state.eaten_keys |= mask;
+            return true;
+        }
         return false;
     }
 
@@ -535,7 +571,7 @@ static LRESULT CALLBACK dispatch_proc(HWND window, UINT message, WPARAM value, L
     case k_navigate_preview:
         if (as_quick_look_source() == reinterpret_cast<HWND>(param) &&
             focused_file_view().source == reinterpret_cast<HWND>(param))
-            as_quick_look_navigation_key(static_cast<UINT>(value));
+            as_quick_look_command_key(static_cast<UINT>(value), FALSE);
         return 0;
     case k_close_preview:
         if (as_quick_look_source() == reinterpret_cast<HWND>(value)) as_quick_look_close();

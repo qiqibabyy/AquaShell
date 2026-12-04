@@ -31,6 +31,8 @@ pub const c = @cImport({
     @cInclude("panels/launchpad_panel.h");
     @cInclude("panels/launchpad_store.h");
     @cInclude("panels/notes_store.h");
+    @cInclude("panels/quick_look_content.h");
+    @cInclude("panels/quick_look_syntax.h");
     @cInclude("panels/settings_panel.h");
     @cInclude("panels/sp_anim.h");
     @cInclude("status/menu_status.h");

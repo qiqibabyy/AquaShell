@@ -1,9 +1,13 @@
 #include "quick_look_content.h"
+#include "quick_look_syntax.h"
 
 #include <asyncinfo.h>
 #include <roapi.h>
 #include <shcore.h>
+#include <shellapi.h>
+#include <shlobj.h>
 #include <shlwapi.h>
+#include <shobjidl.h>
 #include <wincodec.h>
 #include <winstring.h>
 
@@ -21,9 +25,13 @@ constexpr UINT kMaxPreviewSide = 2048;
 constexpr uint64_t kMaxImagePixels = 64 * 1024 * 1024;
 constexpr uint64_t kMaxImageBytes = 96 * 1024 * 1024;
 constexpr uint64_t kMaxPdfBytes = 128 * 1024 * 1024;
-constexpr DWORD kMaxTextBytes = 64 * 1024;
-constexpr UINT kMaxDirectoryItems = 256;
+constexpr DWORD kMaxTextBytes = 128 * 1024;
+constexpr UINT kMaxDirectoryItems = 512;
 constexpr size_t kMaxWinPathChars = 32768;
+constexpr UINT kMaxAnimFrames = 120;
+constexpr uint64_t kMaxAnimBudgetBytes = 32ull * 1024 * 1024;
+constexpr uint64_t kMaxFontBytes = 24ull * 1024 * 1024;
+constexpr uint64_t kMaxZipPreviewBytes = 8ull * 1024 * 1024;
 
 template<typename T>
 class ComPtr final {
@@ -57,6 +65,20 @@ Bounds fit_bounds(double width, double height, Bounds limit, bool upscale)
     return { fitted_width ? fitted_width : 1, fitted_height ? fitted_height : 1 };
 }
 
+bool pixels_have_transparency(const BYTE *pixels, UINT width, UINT height, UINT stride)
+{
+    if (!pixels || !width || !height) return false;
+    const UINT step_y = height > 256 ? height / 256 : 1;
+    const UINT step_x = width > 256 ? width / 256 : 1;
+    for (UINT y = 0; y < height; y += step_y) {
+        const BYTE *row = pixels + static_cast<size_t>(y) * stride;
+        for (UINT x = 0; x < width; x += step_x) {
+            if (row[x * 4 + 3] < 250) return true;
+        }
+    }
+    return false;
+}
+
 WICBitmapTransformOptions image_orientation(IWICBitmapFrameDecode *frame)
 {
     ComPtr<IWICMetadataQueryReader> metadata;
@@ -84,6 +106,27 @@ WICBitmapTransformOptions image_orientation(IWICBitmapFrameDecode *frame)
     }
 }
 
+bool read_metadata_uint(IWICMetadataQueryReader *reader, const wchar_t *query, UINT *out)
+{
+    if (!reader || !out) return false;
+    PROPVARIANT v = {};
+    if (FAILED(reader->GetMetadataByName(query, &v))) {
+        PropVariantClear(&v);
+        return false;
+    }
+    bool ok = true;
+    switch (v.vt) {
+    case VT_UI1: *out = v.bVal; break;
+    case VT_UI2: *out = v.uiVal; break;
+    case VT_UI4: *out = v.ulVal; break;
+    case VT_I2: *out = v.iVal >= 0 ? static_cast<UINT>(v.iVal) : 0; break;
+    case VT_I4: *out = v.lVal >= 0 ? static_cast<UINT>(v.lVal) : 0; break;
+    default: ok = false; break;
+    }
+    PropVariantClear(&v);
+    return ok;
+}
+
 HRESULT copy_bitmap(IWICImagingFactory *factory, IWICBitmapDecoder *decoder, Bounds limit, as_ql_content *out)
 {
     ComPtr<IWICBitmapFrameDecode> frame;
@@ -98,6 +141,9 @@ HRESULT copy_bitmap(IWICImagingFactory *factory, IWICBitmapDecoder *decoder, Bou
 
     const WICBitmapTransformOptions transform = image_orientation(frame.get());
     const bool swap_axes = (transform & 1) != 0;
+    out->source_width = swap_axes ? height : width;
+    out->source_height = swap_axes ? width : height;
+
     const Bounds scale_limit = swap_axes ? Bounds { limit.height, limit.width } : limit;
     const Bounds size = fit_bounds(width, height, scale_limit, false);
     IWICBitmapSource *source = frame.get();
@@ -140,7 +186,153 @@ HRESULT copy_bitmap(IWICImagingFactory *factory, IWICBitmapDecoder *decoder, Bou
     out->height = height;
     out->stride = stride;
     out->pixels = pixels;
+    out->has_alpha = pixels_have_transparency(pixels, width, height, stride);
     return S_OK;
+}
+
+/* 对多帧 GIF / 动图进行逻辑画布合成与有界缩放，防止增量帧花屏或内存溢出 */
+void try_decode_animation(IWICImagingFactory *factory, IWICBitmapDecoder *decoder, Bounds limit, as_ql_content *out)
+{
+    UINT frame_count = 0;
+    if (FAILED(decoder->GetFrameCount(&frame_count)) || frame_count <= 1) return;
+
+    UINT canvas_w = out->source_width;
+    UINT canvas_h = out->source_height;
+    ComPtr<IWICMetadataQueryReader> global_meta;
+    if (SUCCEEDED(decoder->GetMetadataQueryReader(global_meta.put()))) {
+        UINT gw = 0, gh = 0;
+        if (read_metadata_uint(global_meta.get(), L"/logscrdesc/Width", &gw) && gw > 0) canvas_w = gw;
+        if (read_metadata_uint(global_meta.get(), L"/logscrdesc/Height", &gh) && gh > 0) canvas_h = gh;
+    }
+    if (!canvas_w || !canvas_h || static_cast<uint64_t>(canvas_w) * canvas_h > 4ull * 1024 * 1024) return;
+
+    const Bounds out_size = fit_bounds(canvas_w, canvas_h, limit, false);
+    const UINT out_stride = out_size.width * 4;
+    const size_t frame_bytes = static_cast<size_t>(out_stride) * out_size.height;
+    if (!frame_bytes) return;
+
+    UINT capped = frame_count > kMaxAnimFrames ? kMaxAnimFrames : frame_count;
+    const UINT max_by_mem = static_cast<UINT>(kMaxAnimBudgetBytes / frame_bytes);
+    if (max_by_mem < 2) return;
+    if (capped > max_by_mem) capped = max_by_mem;
+
+    const size_t canvas_bytes = static_cast<size_t>(canvas_w) * canvas_h * 4;
+    BYTE *canvas = static_cast<BYTE *>(calloc(1, canvas_bytes));
+    BYTE *previous = static_cast<BYTE *>(malloc(canvas_bytes));
+    auto *frames = static_cast<as_ql_image_frame *>(calloc(capped, sizeof(as_ql_image_frame)));
+    if (!canvas || !previous || !frames) {
+        free(canvas);
+        free(previous);
+        free(frames);
+        return;
+    }
+
+    UINT decoded = 0;
+    for (UINT idx = 0; idx < capped; ++idx) {
+        ComPtr<IWICBitmapFrameDecode> frame;
+        if (FAILED(decoder->GetFrame(idx, frame.put()))) break;
+        UINT fw = 0, fh = 0;
+        if (FAILED(frame->GetSize(&fw, &fh)) || !fw || !fh) break;
+
+        UINT left = 0, top = 0, delay_cs = 10, disposal = 0;
+        ComPtr<IWICMetadataQueryReader> meta;
+        if (SUCCEEDED(frame->GetMetadataQueryReader(meta.put()))) {
+            read_metadata_uint(meta.get(), L"/imgdesc/Left", &left);
+            read_metadata_uint(meta.get(), L"/imgdesc/Top", &top);
+            read_metadata_uint(meta.get(), L"/grctlext/Delay", &delay_cs);
+            read_metadata_uint(meta.get(), L"/grctlext/Disposal", &disposal);
+        }
+        if (disposal == 3) memcpy(previous, canvas, canvas_bytes);
+
+        ComPtr<IWICFormatConverter> conv;
+        if (FAILED(factory->CreateFormatConverter(conv.put()))) break;
+        if (FAILED(conv->Initialize(frame.get(), GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) break;
+
+        const size_t fbytes = static_cast<size_t>(fw) * fh * 4;
+        BYTE *fbuf = static_cast<BYTE *>(malloc(fbytes));
+        if (!fbuf) break;
+        if (FAILED(conv->CopyPixels(nullptr, fw * 4, static_cast<UINT>(fbytes), fbuf))) {
+            free(fbuf);
+            break;
+        }
+
+        /* 按 Premultiplied Alpha 叠画到逻辑画布 */
+        for (UINT y = 0; y < fh && top + y < canvas_h; ++y) {
+            const BYTE *src = fbuf + static_cast<size_t>(y) * fw * 4;
+            BYTE *dst = canvas + (static_cast<size_t>(top + y) * canvas_w + left) * 4;
+            for (UINT x = 0; x < fw && left + x < canvas_w; ++x) {
+                const BYTE sa = src[3];
+                if (sa == 255) {
+                    dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = 255;
+                } else if (sa > 0) {
+                    const UINT inv = 255 - sa;
+                    dst[0] = static_cast<BYTE>(src[0] + (dst[0] * inv + 127) / 255);
+                    dst[1] = static_cast<BYTE>(src[1] + (dst[1] * inv + 127) / 255);
+                    dst[2] = static_cast<BYTE>(src[2] + (dst[2] * inv + 127) / 255);
+                    dst[3] = static_cast<BYTE>(sa + (dst[3] * inv + 127) / 255);
+                }
+                src += 4;
+                dst += 4;
+            }
+        }
+        free(fbuf);
+
+        BYTE *out_pixels = static_cast<BYTE *>(malloc(frame_bytes));
+        if (!out_pixels) break;
+        if (out_size.width == canvas_w && out_size.height == canvas_h) {
+            memcpy(out_pixels, canvas, frame_bytes);
+        } else {
+            /* 使用 WIC Bitmap + Scaler 高质量缩放当前合成帧 */
+            ComPtr<IWICBitmap> wic_bmp;
+            ComPtr<IWICBitmapScaler> scaler;
+            HRESULT st = factory->CreateBitmapFromMemory(canvas_w, canvas_h, GUID_WICPixelFormat32bppPBGRA,
+                canvas_w * 4, static_cast<UINT>(canvas_bytes), canvas, wic_bmp.put());
+            if (SUCCEEDED(st)) st = factory->CreateBitmapScaler(scaler.put());
+            if (SUCCEEDED(st)) st = scaler->Initialize(wic_bmp.get(), out_size.width, out_size.height, WICBitmapInterpolationModeLinear);
+            if (SUCCEEDED(st)) st = scaler->CopyPixels(nullptr, out_stride, static_cast<UINT>(frame_bytes), out_pixels);
+            if (FAILED(st)) {
+                free(out_pixels);
+                break;
+            }
+        }
+
+        UINT delay_ms = delay_cs * 10;
+        if (delay_ms < 20) delay_ms = 100;
+        frames[decoded].pixels = out_pixels;
+        frames[decoded].delay_ms = delay_ms;
+        ++decoded;
+
+        /* 帧后处理（Disposal） */
+        if (disposal == 2) {
+            for (UINT y = 0; y < fh && top + y < canvas_h; ++y) {
+                BYTE *dst = canvas + (static_cast<size_t>(top + y) * canvas_w + left) * 4;
+                const UINT clear_w = (left + fw <= canvas_w) ? fw : (canvas_w - left);
+                memset(dst, 0, static_cast<size_t>(clear_w) * 4);
+            }
+        } else if (disposal == 3) {
+            memcpy(canvas, previous, canvas_bytes);
+        }
+    }
+
+    free(canvas);
+    free(previous);
+
+    if (decoded >= 2) {
+        free(out->pixels);
+        out->width = out_size.width;
+        out->height = out_size.height;
+        out->stride = out_stride;
+        out->source_width = canvas_w;
+        out->source_height = canvas_h;
+        out->frames = frames;
+        out->frame_count = decoded;
+        out->pixels = frames[0].pixels;
+        out->has_alpha = pixels_have_transparency(frames[0].pixels, out_size.width, out_size.height, out_stride);
+    } else {
+        for (UINT i = 0; i < decoded; ++i) free(frames[i].pixels);
+        free(frames);
+    }
 }
 
 HRESULT create_wic_factory(ComPtr<IWICImagingFactory> &factory)
@@ -158,7 +350,113 @@ HRESULT decode_image(const wchar_t *path, Bounds limit, as_ql_content *out)
     status = factory->CreateDecoderFromFilename(path, nullptr, GENERIC_READ,
         WICDecodeMetadataCacheOnDemand, decoder.put());
     if (FAILED(status)) return status;
-    return copy_bitmap(factory.get(), decoder.get(), limit, out);
+    status = copy_bitmap(factory.get(), decoder.get(), limit, out);
+    if (SUCCEEDED(status)) {
+        try_decode_animation(factory.get(), decoder.get(), limit, out);
+    }
+    return status;
+}
+
+HRESULT decode_image_memory(const BYTE *data, size_t size, Bounds limit, as_ql_content *out)
+{
+    if (!data || !size || size > UINT_MAX) return E_INVALIDARG;
+    ComPtr<IWICImagingFactory> factory;
+    HRESULT status = create_wic_factory(factory);
+    if (FAILED(status)) return status;
+    ComPtr<IStream> stream;
+    *stream.put() = SHCreateMemStream(data, static_cast<UINT>(size));
+    if (!stream.get()) return E_OUTOFMEMORY;
+    ComPtr<IWICBitmapDecoder> decoder;
+    status = factory->CreateDecoderFromStream(stream.get(), nullptr, WICDecodeMetadataCacheOnDemand, decoder.put());
+    if (FAILED(status)) return status;
+    status = copy_bitmap(factory.get(), decoder.get(), limit, out);
+    if (SUCCEEDED(status)) {
+        try_decode_animation(factory.get(), decoder.get(), limit, out);
+    }
+    return status;
+}
+
+/* 提取文件类型描述、默认打开应用名称以及 Shell 缩略图/图标（供信息卡和音频封面使用） */
+void populate_shell_metadata(const wchar_t *path, bool directory, bool offline, bool want_thumb, as_ql_content *out)
+{
+    SHFILEINFOW sfi = {};
+    const DWORD attrs = directory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+    if (SHGetFileInfoW(path, attrs, &sfi, sizeof(sfi), SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES) && sfi.szTypeName[0]) {
+        lstrcpynW(out->type_name, sfi.szTypeName, ARRAYSIZE(out->type_name));
+    }
+
+    if (!directory) {
+        const wchar_t *name = wcsrchr(path, L'\\');
+        const wchar_t *ext = wcsrchr(name ? name + 1 : path, L'.');
+        if (ext && ext[1]) {
+            DWORD len = ARRAYSIZE(out->default_app);
+            if (FAILED(AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_FRIENDLYAPPNAME, ext, L"open", out->default_app, &len))) {
+                out->default_app[0] = L'\0';
+            }
+        }
+    }
+
+    if (!want_thumb) return;
+
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool need_uninit = (com == S_OK || com == S_FALSE);
+    ComPtr<IShellItemImageFactory> factory;
+    if (SUCCEEDED(SHCreateItemFromParsingName(path, nullptr, IID_PPV_ARGS(factory.put())))) {
+        HBITMAP hbmp = nullptr;
+        const SIZE req = { 256, 256 };
+        const int flags = offline ? (SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) : SIIGBF_BIGGERSIZEOK;
+        HRESULT hr = factory->GetImage(req, flags, &hbmp);
+        if (FAILED(hr) && !offline) {
+            hr = factory->GetImage(req, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hbmp);
+        }
+        if (SUCCEEDED(hr) && hbmp) {
+            BITMAP bm = {};
+            if (GetObjectW(hbmp, sizeof(bm), &bm) == sizeof(bm) && bm.bmWidth > 0 && bm.bmHeight > 0 &&
+                bm.bmWidth <= 1024 && bm.bmHeight <= 1024) {
+                const UINT w = static_cast<UINT>(bm.bmWidth);
+                const UINT h = static_cast<UINT>(bm.bmHeight);
+                const UINT stride = w * 4;
+                const size_t total = static_cast<size_t>(stride) * h;
+                BYTE *pixels = static_cast<BYTE *>(malloc(total));
+                if (pixels) {
+                    BITMAPINFO bi = {};
+                    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                    bi.bmiHeader.biWidth = static_cast<LONG>(w);
+                    bi.bmiHeader.biHeight = -static_cast<LONG>(h);
+                    bi.bmiHeader.biPlanes = 1;
+                    bi.bmiHeader.biBitCount = 32;
+                    bi.bmiHeader.biCompression = BI_RGB;
+                    HDC dc = GetDC(nullptr);
+                    if (dc && GetDIBits(dc, hbmp, 0, h, pixels, &bi, DIB_RGB_COLORS)) {
+                        bool any_alpha = false;
+                        for (size_t i = 3; i < total; i += 4) {
+                            if (pixels[i] != 0) { any_alpha = true; break; }
+                        }
+                        if (!any_alpha) {
+                            for (size_t i = 3; i < total; i += 4) pixels[i] = 255;
+                        } else {
+                            /* 确保 RGB 不超过 Alpha（合法 PBGRA） */
+                            for (size_t i = 0; i < total; i += 4) {
+                                BYTE a = pixels[i + 3];
+                                if (pixels[i] > a) pixels[i] = static_cast<BYTE>((pixels[i] * a + 127) / 255);
+                                if (pixels[i + 1] > a) pixels[i + 1] = static_cast<BYTE>((pixels[i + 1] * a + 127) / 255);
+                                if (pixels[i + 2] > a) pixels[i + 2] = static_cast<BYTE>((pixels[i + 2] * a + 127) / 255);
+                            }
+                        }
+                        out->thumb_pixels = pixels;
+                        out->thumb_width = w;
+                        out->thumb_height = h;
+                        out->thumb_stride = stride;
+                    } else {
+                        free(pixels);
+                    }
+                    if (dc) ReleaseDC(nullptr, dc);
+                }
+            }
+            DeleteObject(hbmp);
+        }
+    }
+    if (need_uninit) CoUninitialize();
 }
 
 /* The Zig Windows headers omit Windows.Data.Pdf. These declarations contain
@@ -376,6 +674,7 @@ HRESULT decode_pdf(const wchar_t *path, Bounds limit, INT requested_page, as_ql_
     if (SUCCEEDED(status)) {
         out->page_index = static_cast<INT>(index);
         out->page_count = static_cast<INT>(count);
+        out->has_alpha = FALSE;
     }
     return status;
 }
@@ -525,6 +824,7 @@ HRESULT decode_pdf_for_panel(const wchar_t *path, Bounds limit, INT requested_pa
     out->pixels = pixels;
     out->page_index = packet->page_index;
     out->page_count = packet->page_count;
+    out->has_alpha = FALSE;
     return S_OK;
 }
 
@@ -579,11 +879,49 @@ int render_pdf_worker(HANDLE inherited_mapping)
 
 as_ql_kind kind_for_path(const wchar_t *path)
 {
-    const wchar_t *name = wcsrchr(path, L'\\');
-    const wchar_t *extension = wcsrchr(name ? name + 1 : path, L'.');
-    if (!extension) return AS_QL_INFO;
+    if (!path || !*path) return AS_QL_INFO;
+    const wchar_t *slash = wcsrchr(path, L'\\');
+    const wchar_t *fslash = wcsrchr(path, L'/');
+    const wchar_t *name = path;
+    if (slash && slash + 1 > name) name = slash + 1;
+    if (fslash && fslash + 1 > name) name = fslash + 1;
+
+    const wchar_t *extension = wcsrchr(name, L'.');
+    if (!extension || extension == name) {
+        /* 常见无扩展名纯文本文件 */
+        static const wchar_t *const plain_names[] = {
+            L"README", L"LICENSE", L"COPYING", L"MAKEFILE", L"DOCKERFILE",
+            L"CHANGELOG", L"AUTHORS", L"NOTICE", L"GEMFILE", L"PROCFILE",
+            L".gitignore", L".gitattributes", L".editorconfig", L".env",
+        };
+        for (const wchar_t *candidate : plain_names) {
+            if (_wcsicmp(name, candidate) == 0) return AS_QL_TEXT;
+        }
+        return AS_QL_INFO;
+    }
+
     if (_wcsicmp(extension, L".pdf") == 0) return AS_QL_PDF;
     if (_wcsicmp(extension, L".zip") == 0) return AS_QL_ARCHIVE;
+
+    static const wchar_t *const font_extensions[] = { L".ttf", L".otf", L".ttc" };
+    for (const wchar_t *candidate : font_extensions) {
+        if (_wcsicmp(extension, candidate) == 0) return AS_QL_FONT;
+    }
+
+    static const wchar_t *const audio_extensions[] = {
+        L".mp3", L".wav", L".flac", L".m4a", L".aac", L".ogg", L".wma", L".opus",
+    };
+    for (const wchar_t *candidate : audio_extensions) {
+        if (_wcsicmp(extension, candidate) == 0) return AS_QL_AUDIO;
+    }
+
+    static const wchar_t *const video_extensions[] = {
+        L".mp4", L".mkv", L".mov", L".avi", L".wmv", L".webm", L".m4v",
+    };
+    for (const wchar_t *candidate : video_extensions) {
+        if (_wcsicmp(extension, candidate) == 0) return AS_QL_VIDEO;
+    }
+
     static const wchar_t *const image_extensions[] = {
         L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".bmp", L".dib",
         L".gif", L".tif", L".tiff", L".ico", L".webp", L".heic", L".heif", L".avif", L".jxr",
@@ -591,13 +929,14 @@ as_ql_kind kind_for_path(const wchar_t *path)
     for (const wchar_t *candidate : image_extensions) {
         if (_wcsicmp(extension, candidate) == 0) return AS_QL_IMAGE;
     }
+
     static const wchar_t *const text_extensions[] = {
         L".txt", L".text", L".md", L".markdown", L".log", L".ini", L".cfg", L".conf",
-        L".json", L".jsonl", L".csv", L".tsv", L".xml", L".yaml", L".yml", L".toml",
-        L".c", L".h", L".cpp", L".hpp", L".cc", L".cxx", L".cs", L".java", L".kt", L".rs",
-        L".zig", L".go", L".py", L".rb", L".php", L".js", L".mjs", L".jsx", L".ts",
-        L".tsx", L".vue", L".html", L".htm", L".css", L".scss", L".sql", L".sh", L".ps1",
-        L".bat", L".cmd", L".reg", L".srt", L".vtt",
+        L".json", L".jsonl", L".jsonc", L".csv", L".tsv", L".xml", L".yaml", L".yml", L".toml",
+        L".c", L".h", L".cpp", L".hpp", L".cc", L".cxx", L".inl", L".cs", L".java", L".kt", L".rs",
+        L".zig", L".go", L".py", L".pyw", L".rb", L".php", L".js", L".mjs", L".cjs", L".jsx", L".ts",
+        L".tsx", L".vue", L".html", L".htm", L".svg", L".xaml", L".csproj", L".css", L".scss", L".less",
+        L".sql", L".sh", L".bash", L".zsh", L".ps1", L".psm1", L".bat", L".cmd", L".reg", L".srt", L".vtt",
     };
     for (const wchar_t *candidate : text_extensions) {
         if (_wcsicmp(extension, candidate) == 0) return AS_QL_TEXT;
@@ -627,6 +966,53 @@ bool is_preview_text(const wchar_t *text, size_t length)
     return true;
 }
 
+bool decode_text_bytes(const BYTE *bytes, DWORD count, bool truncated, const wchar_t *path_hint, as_ql_content *out)
+{
+    out->truncated = truncated ? TRUE : FALSE;
+    const bool utf16le = count >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe;
+    const bool utf16be = count >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff;
+    const bool utf8_bom = count >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf;
+    wchar_t *text = static_cast<wchar_t *>(malloc((count + 1) * sizeof(wchar_t)));
+    if (!text) return false;
+    size_t length = 0;
+    bool valid = true;
+    if (utf16le || utf16be) {
+        valid = truncated || (count % 2) == 0;
+        for (DWORD i = 2; i + 1 < count; i += 2) {
+            const BYTE upper = bytes[utf16le ? i + 1 : i];
+            const BYTE lower = bytes[utf16le ? i : i + 1];
+            text[length++] = static_cast<wchar_t>((upper << 8) | lower);
+        }
+        if (truncated && length && text[length - 1] >= 0xd800 && text[length - 1] <= 0xdbff) --length;
+    } else {
+        const DWORD offset = utf8_bom ? 3 : 0;
+        DWORD source_bytes = count - offset;
+        if (truncated) source_bytes = utf8_prefix_size(bytes + offset, source_bytes);
+        if (source_bytes) {
+            int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                reinterpret_cast<const char *>(bytes + offset), source_bytes, text, count);
+            if (!chars && !utf8_bom) {
+                chars = MultiByteToWideChar(CP_ACP, 0, reinterpret_cast<const char *>(bytes),
+                    count, text, count);
+            }
+            valid = chars > 0;
+            length = static_cast<size_t>(chars);
+        }
+    }
+    if (!valid || !is_preview_text(text, length)) {
+        free(text);
+        return false;
+    }
+    text[length] = L'\0';
+    out->text = text;
+    wchar_t delim = L',';
+    if (as_ql_detect_text_view(path_hint, nullptr, &delim) == AS_QL_TEXT_TABLE) {
+        out->is_table = TRUE;
+        out->table_delimiter = delim;
+    }
+    return true;
+}
+
 bool decode_text(const wchar_t *path, as_ql_content *out)
 {
     HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -644,49 +1030,43 @@ bool decode_text(const wchar_t *path, as_ql_content *out)
         free(bytes);
         return false;
     }
-
-    out->truncated = count > kMaxTextBytes;
-    if (out->truncated) count = kMaxTextBytes;
-    const bool utf16le = count >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe;
-    const bool utf16be = count >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff;
-    const bool utf8_bom = count >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf;
-    wchar_t *text = static_cast<wchar_t *>(malloc((count + 1) * sizeof(wchar_t)));
-    if (!text) {
-        free(bytes);
-        return false;
-    }
-    size_t length = 0;
-    bool valid = true;
-    if (utf16le || utf16be) {
-        valid = out->truncated || (count % 2) == 0;
-        for (DWORD i = 2; i + 1 < count; i += 2) {
-            const BYTE upper = bytes[utf16le ? i + 1 : i];
-            const BYTE lower = bytes[utf16le ? i : i + 1];
-            text[length++] = static_cast<wchar_t>((upper << 8) | lower);
-        }
-        if (out->truncated && length && text[length - 1] >= 0xd800 && text[length - 1] <= 0xdbff) --length;
-    } else {
-        const DWORD offset = utf8_bom ? 3 : 0;
-        DWORD source_bytes = count - offset;
-        if (out->truncated) source_bytes = utf8_prefix_size(bytes + offset, source_bytes);
-        if (source_bytes) {
-            int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-                reinterpret_cast<const char *>(bytes + offset), source_bytes, text, count);
-            if (!chars && !utf8_bom) {
-                chars = MultiByteToWideChar(CP_ACP, 0, reinterpret_cast<const char *>(bytes),
-                    count, text, count);
-            }
-            valid = chars > 0;
-            length = static_cast<size_t>(chars);
-        }
-    }
+    const bool truncated = count > kMaxTextBytes;
+    if (truncated) count = kMaxTextBytes;
+    const bool ok = decode_text_bytes(bytes, count, truncated, path, out);
     free(bytes);
-    if (!valid || !is_preview_text(text, length)) {
-        free(text);
+    return ok;
+}
+
+bool decode_font(const wchar_t *path, as_ql_content *out)
+{
+    if (out->file_size == 0 || out->file_size > kMaxFontBytes) return false;
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    const DWORD size = static_cast<DWORD>(out->file_size);
+    BYTE *buf = static_cast<BYTE *>(malloc(size));
+    if (!buf) {
+        CloseHandle(file);
         return false;
     }
-    text[length] = L'\0';
-    out->text = text;
+    DWORD read_count = 0;
+    const BOOL ok = ReadFile(file, buf, size, &read_count, nullptr) && read_count == size;
+    CloseHandle(file);
+    if (!ok) {
+        free(buf);
+        return false;
+    }
+
+    if (!as_ql_extract_font_family(buf, size, out->font_family, ARRAYSIZE(out->font_family))) {
+        /* 无法读取字族表时回退为无扩展名文件名 */
+        const wchar_t *name = wcsrchr(path, L'\\');
+        name = name ? name + 1 : path;
+        lstrcpynW(out->font_family, name, ARRAYSIZE(out->font_family));
+        wchar_t *dot = wcsrchr(out->font_family, L'.');
+        if (dot) *dot = L'\0';
+    }
+    out->font_bytes = buf;
+    out->font_size = size;
     return true;
 }
 
@@ -733,7 +1113,7 @@ HRESULT decode_directory(const wchar_t *path, as_ql_content *out, const DecodeCa
             break;
         }
         if (!out->items) {
-            out->items = static_cast<as_ql_directory_item *>(malloc(sizeof(*out->items) * kMaxDirectoryItems));
+            out->items = static_cast<as_ql_directory_item *>(calloc(kMaxDirectoryItems, sizeof(*out->items)));
             if (!out->items) {
                 status = E_OUTOFMEMORY;
                 break;
@@ -743,9 +1123,16 @@ HRESULT decode_directory(const wchar_t *path, as_ql_content *out, const DecodeCa
         as_ql_directory_item *item = &out->items[out->item_count++];
         lstrcpynW(item->name, entry.cFileName, ARRAYSIZE(item->name));
         item->directory = (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        item->can_preview = TRUE;
         item->file_size = item->directory ? 0 :
             (static_cast<uint64_t>(entry.nFileSizeHigh) << 32) | entry.nFileSizeLow;
+        item->compressed_size = 0;
         item->modified = entry.ftLastWriteTime;
+        if (item->directory) out->dir_folder_count++;
+        else {
+            out->dir_file_count++;
+            out->total_dir_bytes += item->file_size;
+        }
     } while (FindNextFileW(enumeration, &entry));
 
     if (SUCCEEDED(status) && !out->truncated) {
@@ -763,8 +1150,7 @@ HRESULT decode_directory(const wchar_t *path, as_ql_content *out, const DecodeCa
     return status;
 }
 
-/* Read ZIP metadata by the PKWARE APPNOTE, sections 4.3.12–4.3.16. Local
-   file records and compressed payloads are intentionally never opened. */
+/* Read ZIP metadata by the PKWARE APPNOTE, sections 4.3.12–4.3.16. */
 constexpr DWORD kZipEndSize = 22;
 constexpr DWORD kZipHeaderSize = 46;
 constexpr uint32_t kZipEnd = 0x06054b50;
@@ -817,7 +1203,6 @@ bool valid_zip_directory(const ZipReader &zip, const ZipDirectory &directory, ui
         directory.count > directory.size / kZipHeaderSize) return false;
     const uint64_t directory_end = directory.offset + directory.size;
     if (directory_end != end) {
-        /* A central-directory digital signature can follow the listed size. */
         BYTE signature[6];
         const uint64_t gap = end - directory_end;
         if (gap < sizeof(signature) || !zip.read(directory_end, signature, sizeof(signature)) ||
@@ -914,18 +1299,31 @@ bool read_zip_item(const ZipReader &zip, uint64_t end, uint64_t *cursor, BYTE *f
 
     const BYTE *filename = fields;
     UINT name_size = filename_size;
-    UINT codepage = (zip_u16(header + 8) & (1u << 11)) ? CP_UTF8 : 437;
+    const uint16_t flags = zip_u16(header + 8);
+    const uint16_t method = zip_u16(header + 10);
+    UINT codepage = (flags & (1u << 11)) ? CP_UTF8 : 437;
     const uint32_t size = zip_u32(header + 24);
+    const uint32_t comp = zip_u32(header + 20);
     uint64_t file_size = size;
+    uint64_t comp_size = comp;
     bool has_size = size != UINT32_MAX;
+    bool has_comp = comp != UINT32_MAX;
     for (const BYTE *extra = fields + filename_size; extra_size >= 4;) {
         const uint16_t tag = zip_u16(extra);
         const UINT block_size = zip_u16(extra + 2);
         if (block_size > extra_size - 4) break;
         const BYTE *block = extra + 4;
-        if (tag == 0x0001 && !has_size && block_size >= 8) {
-            file_size = zip_u64(block);
-            has_size = true;
+        if (tag == 0x0001) {
+            UINT off = 0;
+            if (!has_size && block_size >= off + 8) {
+                file_size = zip_u64(block + off);
+                has_size = true;
+                off += 8;
+            }
+            if (!has_comp && block_size >= off + 8) {
+                comp_size = zip_u64(block + off);
+                has_comp = true;
+            }
         } else if (tag == 0x7075 && codepage != CP_UTF8 && block_size > 5 &&
             block[0] == 1 && zip_u32(block + 1) == zip_name_crc(fields, filename_size)) {
             filename = block + 5;
@@ -942,12 +1340,17 @@ bool read_zip_item(const ZipReader &zip, uint64_t end, uint64_t *cursor, BYTE *f
     const bool unix_directory = (creator == 3 || creator == 19) && ((attributes >> 16) & 0170000) == 0040000;
     item->directory = last == '/' || last == '\\' || (attributes & FILE_ATTRIBUTE_DIRECTORY) || unix_directory;
     item->file_size = item->directory || !has_size ? 0 : file_size;
+    item->compressed_size = item->directory || !has_comp ? 0 : comp_size;
     item->modified = {};
     FILETIME local_time;
     if (DosDateTimeToFileTime(zip_u16(header + 14), zip_u16(header + 12), &local_time)) {
         LocalFileTimeToFileTime(&local_time, &item->modified);
     }
     set_zip_item_name(item, filename, name_size, codepage, name_scratch);
+    const as_ql_kind entry_kind = kind_for_path(item->name);
+    item->can_preview = !item->directory && !(flags & 1) && (method == 0 || method == 8) &&
+        has_size && file_size <= kMaxZipPreviewBytes &&
+        (entry_kind == AS_QL_TEXT || entry_kind == AS_QL_IMAGE);
     return true;
 }
 
@@ -972,12 +1375,19 @@ HRESULT decode_zip(const wchar_t *path, as_ql_content *out, const DecodeCancella
         status = S_OK;
         if (count) {
             auto *name = static_cast<wchar_t *>(malloc(UINT16_MAX * sizeof(wchar_t)));
-            auto *items = static_cast<as_ql_directory_item *>(malloc(count * sizeof(*out->items)));
+            auto *items = static_cast<as_ql_directory_item *>(calloc(count, sizeof(*out->items)));
             if (!name || !items) status = E_OUTOFMEMORY;
             uint64_t cursor = directory.offset;
             for (UINT i = 0; SUCCEEDED(status) && i < count; ++i) {
                 if (cancellation.requested()) status = HRESULT_FROM_WIN32(ERROR_CANCELLED);
                 else if (!read_zip_item(zip, directory.offset + directory.size, &cursor, fields, name, &items[i])) status = E_FAIL;
+                else {
+                    if (items[i].directory) out->dir_folder_count++;
+                    else {
+                        out->dir_file_count++;
+                        out->total_dir_bytes += items[i].file_size;
+                    }
+                }
             }
             free(name);
             if (SUCCEEDED(status)) {
@@ -998,6 +1408,11 @@ HRESULT decode_zip(const wchar_t *path, as_ql_content *out, const DecodeCancella
 
 } // namespace
 
+as_ql_kind as_ql_classify_path(const wchar_t *path)
+{
+    return kind_for_path(path);
+}
+
 BOOL as_ql_decode(const wchar_t *path, UINT width, UINT height, INT page_index, as_ql_content *out)
 {
     return as_ql_decode_cancellable(path, width, height, page_index, out, nullptr, nullptr);
@@ -1014,15 +1429,21 @@ static BOOL decode_content(const wchar_t *path, UINT width, UINT height, INT pag
     out->directory = (attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     out->file_size = out->directory ? 0 :
         (static_cast<uint64_t>(attributes.nFileSizeHigh) << 32) | attributes.nFileSizeLow;
+    out->created = attributes.ftCreationTime;
     out->modified = attributes.ftLastWriteTime;
-    if (attributes.dwFileAttributes & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) {
+    const bool offline = (attributes.dwFileAttributes &
+        (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) != 0;
+
+    if (offline) {
+        populate_shell_metadata(path, out->directory != FALSE, true, true, out);
         out->message = out->directory ? L"文件夹尚未下载到本机" : L"文件尚未下载到本机";
         return TRUE;
     }
     if (out->directory) {
+        populate_shell_metadata(path, true, false, false, out);
         const HRESULT status = decode_directory(path, out, cancellation);
         if (status == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
-            *out = {};
+            as_ql_content_free(out);
             return FALSE;
         }
         if (SUCCEEDED(status)) out->kind = AS_QL_DIRECTORY;
@@ -1037,33 +1458,70 @@ static BOOL decode_content(const wchar_t *path, UINT width, UINT height, INT pag
     };
     const as_ql_kind kind = kind_for_path(path);
     const OfficeFormat office = office_format(path);
+    const bool needs_thumb = (kind == AS_QL_INFO && office == OfficeFormat::none) ||
+        kind == AS_QL_AUDIO || kind == AS_QL_VIDEO;
+    populate_shell_metadata(path, false, false, needs_thumb, out);
+
     if (office != OfficeFormat::none) {
-        const HRESULT status = decode_office(path, office, out, cancellation);
+        out->prefer_shell_preview = (out->file_size > 0) ? TRUE : FALSE;
+        const HRESULT status = decode_office(path, office, limit, out, cancellation);
         if (status == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
-            *out = {};
+            as_ql_content_free(out);
             return FALSE;
         }
-        if (status == S_OK) out->kind = AS_QL_TEXT;
-        else if (status == S_FALSE) out->message = L"文档里没有可显示的文字";
-        else if (status == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)) out->message = L"旧版 Office 文档暂不支持预览内容，请用默认应用打开";
-        else if (status == HRESULT_FROM_WIN32(ERROR_FILE_ENCRYPTED)) out->message = L"文档受密码保护，请用默认应用打开";
-        else if (status == HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE)) out->message = L"文档较大，请用默认应用打开";
-        else out->message = L"无法读取文档内容，请用默认应用打开";
+        if (status == S_OK) {
+            if (out->kind != AS_QL_IMAGE) {
+                out->kind = AS_QL_TEXT;
+                if (office == OfficeFormat::sheets) {
+                    out->is_table = TRUE;
+                    out->table_delimiter = L'\t';
+                }
+            }
+        } else {
+            populate_shell_metadata(path, false, false, true, out);
+            if (status == S_FALSE) out->message = (out->file_size == 0) ? L"此文档为空白文档" : L"文档里没有可显示的文字";
+            else if (status == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)) out->message = L"旧版 Office 文档将优先使用系统预览器或默认应用打开";
+            else if (status == HRESULT_FROM_WIN32(ERROR_FILE_ENCRYPTED)) out->message = L"文档受密码保护，请用默认应用打开";
+            else if (status == HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE)) out->message = L"文档较大，请用默认应用打开";
+            else out->message = L"无法读取文档内容，请用默认应用打开";
+        }
         return TRUE;
     }
+
+    if (kind == AS_QL_AUDIO || kind == AS_QL_VIDEO) {
+        out->kind = kind;
+        return TRUE;
+    }
+
+    if (kind == AS_QL_FONT) {
+        if (decode_font(path, out)) out->kind = AS_QL_FONT;
+        else {
+            populate_shell_metadata(path, false, false, true, out);
+            out->message = L"无法读取字体文件，请用默认应用打开";
+        }
+        return TRUE;
+    }
+
     if (kind == AS_QL_ARCHIVE) {
         const HRESULT status = decode_zip(path, out, cancellation);
         if (status == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
-            *out = {};
+            as_ql_content_free(out);
             return FALSE;
         }
         if (SUCCEEDED(status)) out->kind = AS_QL_ARCHIVE;
-        else out->message = L"无法读取 ZIP 的内容，请用默认应用打开";
+        else {
+            populate_shell_metadata(path, false, false, true, out);
+            out->message = L"无法读取 ZIP 的内容，请用默认应用打开";
+        }
     } else if (kind == AS_QL_TEXT) {
         if (decode_text(path, out)) out->kind = AS_QL_TEXT;
-        else out->message = L"无法读取文本预览";
+        else {
+            populate_shell_metadata(path, false, false, true, out);
+            out->message = L"无法读取文本预览";
+        }
     } else if (kind == AS_QL_IMAGE || kind == AS_QL_PDF) {
         if (out->file_size > (kind == AS_QL_IMAGE ? kMaxImageBytes : kMaxPdfBytes)) {
+            populate_shell_metadata(path, false, false, true, out);
             out->message = L"文件较大，请用默认应用打开";
             return TRUE;
         }
@@ -1072,20 +1530,24 @@ static BOOL decode_content(const wchar_t *path, UINT width, UINT height, INT pag
             status = isolate_pdf ? decode_pdf_for_panel(path, limit, page_index, out, cancellation) :
                 decode_pdf(path, limit, page_index, out, cancellation);
             if (cancellation.check && status == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
-                *out = {};
+                as_ql_content_free(out);
                 return FALSE;
             }
         } else {
             status = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-            if (SUCCEEDED(status)) {
+            const bool need_uninit = (status == S_OK || status == S_FALSE);
+            if (SUCCEEDED(status) || status == RPC_E_CHANGED_MODE) {
                 status = decode_image(path, limit, out);
-                CoUninitialize();
+                if (need_uninit) CoUninitialize();
             }
         }
         if (SUCCEEDED(status)) out->kind = kind;
-        else if (status == HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE)) out->message = L"图片尺寸过大，请用默认应用打开";
-        else if (status == HRESULT_FROM_WIN32(ERROR_TIMEOUT)) out->message = L"预览载入超时";
-        else out->message = kind == AS_QL_PDF ? L"无法预览 PDF，请用默认应用打开" : L"无法读取图片预览";
+        else {
+            populate_shell_metadata(path, false, false, true, out);
+            if (status == HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE)) out->message = L"图片尺寸过大，请用默认应用打开";
+            else if (status == HRESULT_FROM_WIN32(ERROR_TIMEOUT)) out->message = L"预览载入超时";
+            else out->message = kind == AS_QL_PDF ? L"无法预览 PDF，请用默认应用打开" : L"无法读取图片预览";
+        }
     }
     return TRUE;
 }
@@ -1100,6 +1562,156 @@ BOOL as_ql_decode_for_panel(const wchar_t *path, UINT width, UINT height, INT pa
     as_ql_content *out, as_ql_cancel_fn check_cancelled, void *cancel_context)
 {
     return decode_content(path, width, height, page_index, out, { check_cancelled, cancel_context }, true);
+}
+
+BOOL as_ql_decode_zip_entry(const wchar_t *zip_path, const wchar_t *entry_name,
+    UINT width, UINT height, as_ql_content *out)
+{
+    if (!zip_path || !entry_name || !*entry_name || !out) return FALSE;
+    *out = {};
+    char utf8_name[192] = {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, entry_name, -1, utf8_name, sizeof(utf8_name), nullptr, nullptr);
+    if (n <= 1) return FALSE;
+
+    OfficePackage package;
+    if (FAILED(open_office_package(zip_path, &package))) return FALSE;
+    const ZipPart *part = package.find(utf8_name);
+    if (!part || part->size > kMaxZipPreviewBytes) return FALSE;
+
+    char *raw = nullptr;
+    size_t raw_size = 0;
+    if (FAILED(read_office_part(package, *part, &raw, &raw_size))) return FALSE;
+
+    out->file_size = part->size;
+    const as_ql_kind kind = kind_for_path(entry_name);
+    bool ok = false;
+    if (kind == AS_QL_IMAGE) {
+        const Bounds limit = {
+            width ? (width < kMaxPreviewSide ? width : kMaxPreviewSide) : kMaxPreviewSide,
+            height ? (height < kMaxPreviewSide ? height : kMaxPreviewSide) : kMaxPreviewSide,
+        };
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool need_uninit = (com == S_OK || com == S_FALSE);
+        if (SUCCEEDED(com) || com == RPC_E_CHANGED_MODE) {
+            if (SUCCEEDED(decode_image_memory(reinterpret_cast<const BYTE *>(raw), raw_size, limit, out))) {
+                out->kind = AS_QL_IMAGE;
+                ok = true;
+            }
+            if (need_uninit) CoUninitialize();
+        }
+    } else if (kind == AS_QL_TEXT) {
+        const DWORD cap = raw_size > kMaxTextBytes ? kMaxTextBytes : static_cast<DWORD>(raw_size);
+        if (decode_text_bytes(reinterpret_cast<const BYTE *>(raw), cap, raw_size > kMaxTextBytes, entry_name, out)) {
+            out->kind = AS_QL_TEXT;
+            ok = true;
+        }
+    }
+    free(raw);
+    if (!ok) {
+        as_ql_content_free(out);
+        out->file_size = part->size;
+        out->message = L"此压缩包条目暂不支持直接预览";
+    }
+    return TRUE;
+}
+
+BYTE *as_ql_render_font_specimen(const as_ql_content *content, UINT width, UINT height,
+    BOOL dark, UINT dpi, UINT *out_stride)
+{
+    if (!content || !content->font_bytes || !content->font_size || !width || !height || width > 2048 || height > 2048)
+        return nullptr;
+
+    DWORD installed = 0;
+    HANDLE mem_font = AddFontMemResourceEx(content->font_bytes, content->font_size, nullptr, &installed);
+
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = static_cast<LONG>(width);
+    bi.bmiHeader.biHeight = -static_cast<LONG>(height);
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    HDC screen = GetDC(nullptr);
+    HDC dc = CreateCompatibleDC(screen);
+    if (screen) ReleaseDC(nullptr, screen);
+    if (!dc) {
+        if (mem_font) RemoveFontMemResourceEx(mem_font);
+        return nullptr;
+    }
+
+    void *bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        DeleteDC(dc);
+        if (mem_font) RemoveFontMemResourceEx(mem_font);
+        return nullptr;
+    }
+
+    HGDIOBJ old_bmp = SelectObject(dc, bmp);
+    const COLORREF bg = dark ? RGB(28, 28, 31) : RGB(248, 248, 250);
+    const COLORREF fg = dark ? RGB(245, 245, 247) : RGB(29, 29, 31);
+    const COLORREF sub = dark ? RGB(156, 156, 164) : RGB(110, 110, 118);
+    const COLORREF rule = dark ? RGB(58, 58, 64) : RGB(222, 222, 228);
+
+    HBRUSH bg_brush = CreateSolidBrush(bg);
+    RECT full = { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
+    FillRect(dc, &full, bg_brush);
+    DeleteObject(bg_brush);
+    SetBkMode(dc, TRANSPARENT);
+
+    const float s = static_cast<float>(dpi ? dpi : 96) / 96.0f;
+    const int pad = static_cast<int>(28.0f * s);
+    int y = static_cast<int>(22.0f * s);
+
+    auto draw_sample = [&](const wchar_t *face, int pt, int weight, COLORREF color, const wchar_t *text, int gap) {
+        if (y >= static_cast<int>(height) - pad / 2) return;
+        const int px = -MulDiv(pt, static_cast<int>(dpi ? dpi : 96), 72);
+        HFONT font = CreateFontW(px, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
+        HGDIOBJ old = font ? SelectObject(dc, font) : nullptr;
+        SetTextColor(dc, color);
+        RECT rc = { pad, y, static_cast<LONG>(width) - pad, static_cast<LONG>(height) - pad / 2 };
+        int h = DrawTextW(dc, text, -1, &rc, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+        if (old) SelectObject(dc, old);
+        if (font) DeleteObject(font);
+        y += (h > 0 ? h : static_cast<int>(pt * s * 1.4f)) + static_cast<int>(gap * s);
+    };
+
+    const wchar_t *family = content->font_family[0] ? content->font_family : L"Segoe UI";
+    draw_sample(family, 30, FW_SEMIBOLD, fg, family, 8);
+    draw_sample(L"Microsoft YaHei UI", 10, FW_NORMAL, sub,
+        L"ABCDEFGHIJKLMNOPQRSTUVWXYZ  ·  abcdefghijklmnopqrstuvwxyz  ·  0123456789", 10);
+
+    HPEN pen = CreatePen(PS_SOLID, 1, rule);
+    HGDIOBJ old_pen = SelectObject(dc, pen);
+    MoveToEx(dc, pad, y, nullptr);
+    LineTo(dc, static_cast<int>(width) - pad, y);
+    SelectObject(dc, old_pen);
+    DeleteObject(pen);
+    y += static_cast<int>(16.0f * s);
+
+    draw_sample(family, 24, FW_NORMAL, fg, L"AaBbCcDdEeFfGg 0123456789", 10);
+    draw_sample(family, 20, FW_NORMAL, fg, L"永和九年，岁在癸丑，暮春之初，会于会稽山阴之兰亭。", 10);
+    draw_sample(family, 16, FW_NORMAL, fg, L"The quick brown fox jumps over the lazy dog.", 12);
+    draw_sample(family, 13, FW_NORMAL, sub, L"13pt · 清晰易读的字体排印与标点符号：《》「」！？@#%&*()[]{}+=-_/", 8);
+    draw_sample(family, 11, FW_NORMAL, sub, L"11pt · Packed with my box with five dozen liquor jugs. 0123456789", 4);
+
+    const UINT stride = width * 4;
+    const size_t total = static_cast<size_t>(stride) * height;
+    BYTE *pixels = static_cast<BYTE *>(malloc(total));
+    if (pixels) {
+        memcpy(pixels, bits, total);
+        for (size_t i = 3; i < total; i += 4) pixels[i] = 255;
+        if (out_stride) *out_stride = stride;
+    }
+
+    SelectObject(dc, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    if (mem_font) RemoveFontMemResourceEx(mem_font);
+    return pixels;
 }
 
 BOOL as_ql_pdf_worker_dispatch(int argc, const wchar_t *const *argv, int *exit_code)
@@ -1119,8 +1731,17 @@ BOOL as_ql_pdf_worker_dispatch(int argc, const wchar_t *const *argv, int *exit_c
 void as_ql_content_free(as_ql_content *content)
 {
     if (!content) return;
-    free(content->pixels);
+    if (content->frames && content->frame_count) {
+        const bool shared_first = content->pixels == content->frames[0].pixels;
+        for (UINT i = 0; i < content->frame_count; ++i) free(content->frames[i].pixels);
+        free(content->frames);
+        if (!shared_first) free(content->pixels);
+    } else {
+        free(content->pixels);
+    }
+    free(content->thumb_pixels);
     free(content->text);
     free(content->items);
+    free(content->font_bytes);
     *content = {};
 }

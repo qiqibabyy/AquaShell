@@ -6,4 +6,5 @@ comptime {
     _ = @import("appearance_tests.zig");
     _ = @import("settings_tests.zig");
     _ = @import("notes_tests.zig");
+    _ = @import("quick_look_tests.zig");
 }

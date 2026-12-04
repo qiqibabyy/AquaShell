@@ -1,9 +1,12 @@
-/* Office Open XML text preview, included inside quick_look_content.cpp's
-   anonymous namespace. ECMA-376 packages are ZIP files: the preview inflates
-   only the XML parts that carry text and never runs embedded content. */
+/* Office 文档纯原生解码（包含在 quick_look_content.cpp 的匿名命名空间中）：
+   1. OOXML (.docx/.pptx/.xlsx) — 规范化路径、容错 ZIP、文字提取及纯图文档兜底
+   2. Legacy Word (.doc/.wps) — 自动嗅探 OLE2 CFB (MS-DOC Piece Table)、RTF、HTML、改名 ZIP
+   3. RTF (.rtf) — 原生控制字、\uN Unicode 与 \'xx ANSI/GBK 解码
+   4. 0 字节新建空白文档 — 友好提示而非报错 */
 
 constexpr uint64_t kMaxOfficePartBytes = 48ull * 1024 * 1024;
 constexpr size_t kMaxDocumentBytes = 512 * 1024;
+constexpr uint64_t kMaxLegacyDocBytes = 32ull * 1024 * 1024;
 constexpr UINT kMaxZipParts = 8192;
 constexpr UINT kMaxOrderedParts = 1024;
 constexpr UINT kMaxRelationships = 4096;
@@ -11,7 +14,7 @@ constexpr UINT kMaxSheetRows = 2000;
 constexpr UINT kMaxSheetColumns = 64;
 constexpr uint32_t kZipLocalHeader = 0x04034b50;
 
-enum class OfficeFormat { none, legacy, word, slides, sheets };
+enum class OfficeFormat { none, legacy_word, legacy_other, rtf, word, slides, sheets };
 
 OfficeFormat office_format(const wchar_t *path)
 {
@@ -29,7 +32,10 @@ OfficeFormat office_format(const wchar_t *path)
         {L".potx", OfficeFormat::slides}, {L".potm", OfficeFormat::slides},
         {L".xlsx", OfficeFormat::sheets}, {L".xlsm", OfficeFormat::sheets},
         {L".xltx", OfficeFormat::sheets}, {L".xltm", OfficeFormat::sheets},
-        {L".doc", OfficeFormat::legacy}, {L".xls", OfficeFormat::legacy}, {L".ppt", OfficeFormat::legacy},
+        {L".doc", OfficeFormat::legacy_word}, {L".dot", OfficeFormat::legacy_word},
+        {L".wps", OfficeFormat::legacy_word},
+        {L".rtf", OfficeFormat::rtf},
+        {L".xls", OfficeFormat::legacy_other}, {L".ppt", OfficeFormat::legacy_other},
     };
     for (const auto &entry : formats) {
         if (_wcsicmp(extension, entry.extension) == 0) return entry.format;
@@ -129,7 +135,6 @@ private:
         return -1;
     }
 
-    /* Returns 0 for a complete code, >0 for an incomplete one, <0 when over-subscribed. */
     static int build(Huffman &h, const short *lengths, int n)
     {
         for (int i = 0; i < 16; ++i) h.count[i] = 0;
@@ -256,6 +261,18 @@ struct ZipPart {
     uint16_t flags;
 };
 
+void normalize_zip_part_name(char *name)
+{
+    for (char *p = name; *p; ++p) {
+        if (*p == '\\') *p = '/';
+    }
+    const char *s = name;
+    while (s[0] == '/' || (s[0] == '.' && s[1] == '/')) {
+        s += (s[0] == '.') ? 2 : 1;
+    }
+    if (s != name) memmove(name, s, strlen(s) + 1);
+}
+
 struct OfficePackage {
     ZipReader zip;
     ZipPart *parts = nullptr;
@@ -268,8 +285,11 @@ struct OfficePackage {
 
     const ZipPart *find(const char *name) const
     {
+        char norm[192];
+        snprintf(norm, sizeof(norm), "%s", name ? name : "");
+        normalize_zip_part_name(norm);
         for (UINT i = 0; i < count; ++i) {
-            if (_stricmp(parts[i].name, name) == 0) return &parts[i];
+            if (_stricmp(parts[i].name, norm) == 0) return &parts[i];
         }
         return nullptr;
     }
@@ -284,6 +304,7 @@ HRESULT open_office_package(const wchar_t *path, OfficePackage *package)
     LARGE_INTEGER size = {};
     if (!GetFileSizeEx(zip.file, &size)) return HRESULT_FROM_WIN32(GetLastError());
     zip.size = static_cast<uint64_t>(size.QuadPart);
+    if (zip.size == 0) return S_FALSE;
 
     /* Password-protected OOXML is an OLE compound file, not a ZIP package. */
     BYTE signature[8];
@@ -328,7 +349,6 @@ HRESULT open_office_package(const wchar_t *path, OfficePackage *package)
         part.compressed = zip_u32(header + 20);
         part.size = zip_u32(header + 24);
         part.local_offset = zip_u32(header + 42);
-        /* ZIP64 extended information (APPNOTE 4.5.3) lists only the saturated fields, in this order. */
         for (const BYTE *extra = fields + name_size; extra_size >= 4;) {
             const UINT tag = zip_u16(extra);
             const UINT block = zip_u16(extra + 2);
@@ -350,6 +370,8 @@ HRESULT open_office_package(const wchar_t *path, OfficePackage *package)
         }
         if (name_size && name_size < sizeof(part.name)) {
             memcpy(part.name, fields, name_size);
+            part.name[name_size] = '\0';
+            normalize_zip_part_name(part.name);
             package->parts[package->count++] = part;
         }
     }
@@ -357,7 +379,6 @@ HRESULT open_office_package(const wchar_t *path, OfficePackage *package)
     return status;
 }
 
-/* Returns a NUL-terminated copy of one part. Free it with free(). */
 HRESULT read_office_part(const OfficePackage &package, const ZipPart &part, char **xml, size_t *size)
 {
     *xml = nullptr;
@@ -386,7 +407,8 @@ HRESULT read_office_part(const OfficePackage &package, const ZipPart &part, char
             if (!inflater.run()) status = E_FAIL;
         }
     }
-    if (SUCCEEDED(status) && crc32_of(reinterpret_cast<const BYTE *>(text), static_cast<size_t>(part.size)) != part.crc)
+    if (SUCCEEDED(status) && part.crc != 0 &&
+        crc32_of(reinterpret_cast<const BYTE *>(text), static_cast<size_t>(part.size)) != part.crc)
         status = E_FAIL;
     free(packed);
     if (FAILED(status)) {
@@ -468,7 +490,7 @@ const char *find_bytes(const char *from, const char *end, const char *needle)
 }
 
 struct XmlTag {
-    const char *name; /* Local name, after any namespace prefix. */
+    const char *name;
     size_t name_size;
     const char *attributes;
     size_t attributes_size;
@@ -479,15 +501,11 @@ struct XmlTag {
     {
         return strlen(local) == name_size && memcmp(name, local, name_size) == 0;
     }
-    /* A start tag or an empty-element tag. */
     bool opens() const { return !closing; }
-    /* A start tag that has content to follow. */
     bool starts() const { return !closing && !empty; }
-    /* An end tag or an empty-element tag. */
     bool ends() const { return closing || empty; }
 };
 
-/* A forgiving scanner for well-formed package XML. on_tag returns false to stop. */
 template<typename OnTag, typename OnText>
 void scan_xml(const char *xml, size_t size, OnTag &&on_tag, OnText &&on_text)
 {
@@ -550,7 +568,6 @@ void scan_xml(const char *xml, size_t size, OnTag &&on_tag, OnText &&on_text)
     }
 }
 
-/* Finds an attribute by local name. prefixed selects r:id over a plain id. */
 bool xml_attribute(const XmlTag &tag, const char *wanted, bool prefixed, const char **value, size_t *value_size)
 {
     const char *p = tag.attributes;
@@ -613,7 +630,7 @@ size_t decode_entity(const char *name, size_t size, char *out)
     static const struct {
         const char *name;
         char value;
-    } named[] = {{"amp", '&'}, {"lt", '<'}, {"gt", '>'}, {"quot", '"'}, {"apos", '\''}};
+    } named[] = {{"amp", '&'}, {"lt", '<'}, {"gt", '>'}, {"quot", '"'}, {"apos", '\''}, {"nbsp", ' '}};
     for (const auto &entity : named) {
         if (strlen(entity.name) == size && memcmp(entity.name, name, size) == 0) {
             out[0] = entity.value;
@@ -639,8 +656,6 @@ size_t decode_entity(const char *name, size_t size, char *out)
     return utf8_encode(code, out);
 }
 
-/* Appends character data, mapping control characters other than tab and
-   newline to spaces. flatten also turns tab and newline into spaces. */
 void append_plain(TextSink &out, const char *text, size_t size, bool flatten)
 {
     size_t start = 0;
@@ -676,9 +691,6 @@ void append_xml_text(TextSink &out, const char *text, size_t size, bool raw, boo
     }
 }
 
-/* WordprocessingML and DrawingML text. Paragraphs become lines, table cells
-   are tab-separated, and alternate (fallback) content is skipped so a text
-   box is not listed twice. */
 void extract_markup_text(const char *xml, size_t size, TextSink &out)
 {
     int skipped = 0, run = 0, cell = 0;
@@ -715,7 +727,6 @@ void extract_markup_text(const char *xml, size_t size, TextSink &out)
         } else if (tag.is("br") || tag.is("cr")) {
             if (tag.opens()) out.put(cell ? ' ' : '\n');
         } else if (run && tag.opens()) {
-            /* Tab stops in paragraph properties are also named tab; only a run's tab is text. */
             if (tag.is("tab") || tag.is("ptab")) out.put('\t');
             else if (tag.is("noBreakHyphen")) out.put('-');
         }
@@ -778,7 +789,6 @@ void read_shared_strings(const char *xml, size_t size, SharedStrings &strings)
     });
 }
 
-/* Spreadsheet cell references such as "AB12": letters give the column. */
 int cell_column(const char *reference, size_t size)
 {
     int column = 0;
@@ -792,7 +802,6 @@ int cell_column(const char *reference, size_t size)
     return i ? column - 1 : -1;
 }
 
-/* Returns false once the sheet hit the row limit. */
 bool extract_sheet(const char *xml, size_t size, const SharedStrings &strings, TextSink &out)
 {
     TextSink value(32 * 1024);
@@ -901,7 +910,9 @@ void copy_attribute(char *out, size_t cap, const char *value, size_t size)
 bool resolve_part(const char *base, const char *target, char *out, size_t cap)
 {
     const int n = target[0] == '/' ? snprintf(out, cap, "%s", target + 1) : snprintf(out, cap, "%s%s", base, target);
-    return n > 0 && static_cast<size_t>(n) < cap;
+    if (n <= 0 || static_cast<size_t>(n) >= cap) return false;
+    normalize_zip_part_name(out);
+    return out[0] != '\0';
 }
 
 UINT read_relationships(const OfficePackage &package, const char *name, Relationship *relationships, UINT cap)
@@ -937,8 +948,6 @@ UINT read_relationships(const OfficePackage &package, const char *name, Relation
     return count;
 }
 
-/* Lists parts in the order the main part names them, such as slides in
-   presentation.xml or sheets in workbook.xml, through its relationships. */
 UINT ordered_parts(const OfficePackage &package, const char *main_part, const char *relationships_part,
     const char *base, const char *item_tag, OrderedPart *items, UINT cap)
 {
@@ -988,7 +997,6 @@ int compare_ordered_parts(const void *left, const void *right)
     return a < b ? -1 : a > b ? 1 : 0;
 }
 
-/* Fallback ordering by the number in names such as ppt/slides/slide12.xml. */
 UINT numbered_parts(const OfficePackage &package, const char *prefix, OrderedPart *items, UINT cap)
 {
     const size_t prefix_size = strlen(prefix);
@@ -1018,6 +1026,14 @@ void main_document_part(const OfficePackage &package, char *out, size_t cap)
             resolve_part("", relationships[i].target, out, cap) && package.find(out))
             return;
     }
+    if (package.find("word/document.xml")) {
+        snprintf(out, cap, "%s", "word/document.xml");
+        return;
+    }
+    if (package.find("word/document2.xml")) {
+        snprintf(out, cap, "%s", "word/document2.xml");
+        return;
+    }
     snprintf(out, cap, "%s", "word/document.xml");
 }
 
@@ -1028,8 +1044,6 @@ void section_heading(TextSink &text, const char *heading)
     text.put('\n');
 }
 
-/* Tidies extracted UTF-8 into the preview text: trailing blanks are trimmed
-   and runs of blank lines collapse to one. Returns false for no text. */
 bool finish_document_text(const TextSink &sink, bool truncated, as_ql_content *out)
 {
     DWORD bytes = static_cast<DWORD>(sink.size());
@@ -1063,13 +1077,655 @@ bool finish_document_text(const TextSink &sink, bool truncated, as_ql_content *o
     return true;
 }
 
-/* S_OK with text, S_FALSE when the document has no text, or a failure. */
-HRESULT decode_office(const wchar_t *path, OfficeFormat format, as_ql_content *out,
+/* ---------- 原生 RTF 解码器（支持 \uN Unicode 与 \'xx ANSI/GBK 中文） ---------- */
+
+int hex_val(char ch)
+{
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+void flush_rtf_mbcs(char *buf, size_t &len, UINT codepage, TextSink &out)
+{
+    if (!len) return;
+    wchar_t wide[128];
+    const int wn = MultiByteToWideChar(codepage, 0, buf, static_cast<int>(len), wide, ARRAYSIZE(wide));
+    if (wn > 0) {
+        char utf8[384];
+        const int un = WideCharToMultiByte(CP_UTF8, 0, wide, wn, utf8, sizeof(utf8), nullptr, nullptr);
+        if (un > 0) out.append(utf8, static_cast<size_t>(un));
+    }
+    len = 0;
+}
+
+HRESULT decode_rtf_bytes(const BYTE *data, size_t size, as_ql_content *out)
+{
+    TextSink text(kMaxDocumentBytes);
+    struct GroupState {
+        int uc = 1;
+        bool skip = false;
+    };
+    GroupState stack[64];
+    int depth = 0;
+    UINT codepage = CP_ACP;
+    char mb_buf[64];
+    size_t mb_len = 0;
+    int skip_chars = 0;
+
+    auto is_skipped_dest = [](const char *word, size_t wlen) {
+        static const char *const ignored[] = {
+            "fonttbl", "colortbl", "stylesheet", "info", "pict", "object",
+            "header", "footer", "headerl", "headerr", "footerl", "footerr",
+            "listtable", "listoverridetable", "themedata", "colorschememapping",
+            "datastore", "latentstyles", "xmlnstbl", "rsidtbl", "mmathPr",
+        };
+        for (const char *s : ignored) {
+            if (strlen(s) == wlen && memcmp(s, word, wlen) == 0) return true;
+        }
+        return false;
+    };
+
+    for (size_t i = 0; i < size && !text.truncated();) {
+        const char ch = static_cast<char>(data[i]);
+        if (ch == '{') {
+            flush_rtf_mbcs(mb_buf, mb_len, codepage, text);
+            if (depth + 1 < 64) {
+                stack[depth + 1] = stack[depth];
+                ++depth;
+            }
+            ++i;
+            continue;
+        }
+        if (ch == '}') {
+            flush_rtf_mbcs(mb_buf, mb_len, codepage, text);
+            if (depth > 0) --depth;
+            ++i;
+            continue;
+        }
+        if (ch == '\r' || ch == '\n') {
+            ++i;
+            continue;
+        }
+        if (ch == '\\') {
+            ++i;
+            if (i >= size) break;
+            const char next = static_cast<char>(data[i]);
+            if (next == '\\' || next == '{' || next == '}') {
+                flush_rtf_mbcs(mb_buf, mb_len, codepage, text);
+                if (!stack[depth].skip) {
+                    if (skip_chars > 0) --skip_chars;
+                    else text.put(next);
+                }
+                ++i;
+                continue;
+            }
+            if (next == '*') {
+                flush_rtf_mbcs(mb_buf, mb_len, codepage, text);
+                stack[depth].skip = true;
+                ++i;
+                continue;
+            }
+            if (next == '~') {
+                flush_rtf_mbcs(mb_buf, mb_len, codepage, text);
+                if (!stack[depth].skip) text.put(' ');
+                ++i;
+                continue;
+            }
+            if (next == '\'') {
+                if (i + 2 < size) {
+                    const int hi = hex_val(static_cast<char>(data[i + 1]));
+                    const int lo = hex_val(static_cast<char>(data[i + 2]));
+                    i += 3;
+                    if (hi >= 0 && lo >= 0 && !stack[depth].skip) {
+                        if (skip_chars > 0) {
+                            --skip_chars;
+                        } else {
+                            if (mb_len >= sizeof(mb_buf)) flush_rtf_mbcs(mb_buf, mb_len, codepage, text);
+                            mb_buf[mb_len++] = static_cast<char>((hi << 4) | lo);
+                        }
+                    }
+                } else {
+                    ++i;
+                }
+                continue;
+            }
+            if ((next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z')) {
+                flush_rtf_mbcs(mb_buf, mb_len, codepage, text);
+                const size_t wstart = i;
+                while (i < size && ((data[i] >= 'a' && data[i] <= 'z') || (data[i] >= 'A' && data[i] <= 'Z'))) ++i;
+                const char *word = reinterpret_cast<const char *>(data + wstart);
+                const size_t wlen = i - wstart;
+
+                bool has_param = false;
+                bool neg = false;
+                long param = 0;
+                if (i < size && (data[i] == '-' || (data[i] >= '0' && data[i] <= '9'))) {
+                    has_param = true;
+                    if (data[i] == '-') { neg = true; ++i; }
+                    while (i < size && data[i] >= '0' && data[i] <= '9') {
+                        param = param * 10 + (data[i] - '0');
+                        ++i;
+                    }
+                    if (neg) param = -param;
+                }
+                if (i < size && data[i] == ' ') ++i;
+
+                if (wlen == 7 && memcmp(word, "ansicpg", 7) == 0 && has_param && param > 0) {
+                    codepage = static_cast<UINT>(param);
+                } else if (wlen == 2 && memcmp(word, "uc", 2) == 0 && has_param && param >= 0 && param <= 8) {
+                    stack[depth].uc = static_cast<int>(param);
+                } else if (is_skipped_dest(word, wlen)) {
+                    stack[depth].skip = true;
+                } else if (!stack[depth].skip) {
+                    if (wlen == 1 && word[0] == 'u' && has_param) {
+                        uint32_t cp = param < 0 ? static_cast<uint32_t>(param + 65536) : static_cast<uint32_t>(param);
+                        if (cp >= 0x20 && cp <= 0xffff && !(cp >= 0xd800 && cp <= 0xdfff)) {
+                            char u8[4];
+                            text.append(u8, utf8_encode(cp, u8));
+                        }
+                        skip_chars = stack[depth].uc;
+                    } else if ((wlen == 3 && memcmp(word, "par", 3) == 0) ||
+                        (wlen == 4 && memcmp(word, "line", 4) == 0) ||
+                        (wlen == 3 && memcmp(word, "row", 3) == 0)) {
+                        text.put('\n');
+                    } else if ((wlen == 3 && memcmp(word, "tab", 3) == 0) ||
+                        (wlen == 4 && memcmp(word, "cell", 4) == 0)) {
+                        text.put('\t');
+                    }
+                }
+                continue;
+            }
+            ++i;
+            continue;
+        }
+        flush_rtf_mbcs(mb_buf, mb_len, codepage, text);
+        if (!stack[depth].skip) {
+            if (skip_chars > 0) --skip_chars;
+            else if (static_cast<unsigned char>(ch) >= 0x20) text.put(ch);
+        }
+        ++i;
+    }
+    flush_rtf_mbcs(mb_buf, mb_len, codepage, text);
+    return finish_document_text(text, text.truncated(), out) ? S_OK : S_FALSE;
+}
+
+/* ---------- HTML 伪装 .doc 文本提取 ---------- */
+
+HRESULT decode_html_doc_bytes(const BYTE *data, size_t size, as_ql_content *out)
+{
+    TextSink text(kMaxDocumentBytes);
+    int skip_depth = 0;
+    scan_xml(reinterpret_cast<const char *>(data), size, [&](const XmlTag &tag) {
+        if (_strnicmp(tag.name, "style", tag.name_size) == 0 || _strnicmp(tag.name, "script", tag.name_size) == 0 ||
+            _strnicmp(tag.name, "head", tag.name_size) == 0) {
+            if (tag.starts()) ++skip_depth;
+            else if (tag.closing && skip_depth) --skip_depth;
+            return true;
+        }
+        if (skip_depth) return true;
+        if ((tag.name_size == 1 && (tag.name[0] == 'p' || tag.name[0] == 'P')) ||
+            (tag.name_size == 2 && (_strnicmp(tag.name, "br", 2) == 0 || _strnicmp(tag.name, "tr", 2) == 0)) ||
+            (tag.name_size == 3 && _strnicmp(tag.name, "div", 3) == 0)) {
+            if (tag.ends() || _strnicmp(tag.name, "br", 2) == 0) text.put('\n');
+        } else if (tag.name_size == 2 && _strnicmp(tag.name, "td", 2) == 0 && tag.ends()) {
+            text.put('\t');
+        }
+        return !text.truncated();
+    }, [&](const char *t, size_t n, bool raw) {
+        if (!skip_depth) append_xml_text(text, t, n, raw);
+    });
+    return finish_document_text(text, text.truncated(), out) ? S_OK : S_FALSE;
+}
+
+/* ---------- 原生 MS-CFB (OLE2) + MS-DOC (.doc) 文本片表解析器 ---------- */
+
+struct CfbArchive {
+    const BYTE *buf = nullptr;
+    size_t size = 0;
+    uint32_t sector_size = 512;
+    uint32_t mini_sector_size = 64;
+    uint32_t mini_cutoff = 4096;
+    uint32_t dir_start = 0;
+    uint32_t minifat_start = 0xFFFFFFFEu;
+    uint32_t *fat = nullptr;
+    size_t fat_count = 0;
+    uint32_t *minifat = nullptr;
+    size_t minifat_count = 0;
+    BYTE *ministream = nullptr;
+    size_t ministream_size = 0;
+
+    ~CfbArchive()
+    {
+        free(fat);
+        free(minifat);
+        free(ministream);
+    }
+
+    const BYTE *sector_ptr(uint32_t sid) const
+    {
+        const uint64_t off = (static_cast<uint64_t>(sid) + 1ull) * sector_size;
+        if (off > size || sector_size > size - off) return nullptr;
+        return buf + off;
+    }
+
+    BYTE *read_chain(uint32_t start_sid, uint64_t stream_size, size_t *out_size) const
+    {
+        if (out_size) *out_size = 0;
+        if (start_sid >= 0xFFFFFFFAu || stream_size == 0 || stream_size > kMaxLegacyDocBytes) return nullptr;
+        auto *dst = static_cast<BYTE *>(malloc(static_cast<size_t>(stream_size)));
+        if (!dst) return nullptr;
+        size_t copied = 0;
+        uint32_t sid = start_sid;
+        size_t hops = 0;
+        const size_t max_hops = fat_count + 1;
+        while (copied < stream_size && sid < fat_count && hops++ < max_hops) {
+            const BYTE *sec = sector_ptr(sid);
+            if (!sec) break;
+            const size_t chunk = (stream_size - copied < sector_size) ? static_cast<size_t>(stream_size - copied) : sector_size;
+            memcpy(dst + copied, sec, chunk);
+            copied += chunk;
+            sid = fat[sid];
+        }
+        if (copied == 0) {
+            free(dst);
+            return nullptr;
+        }
+        if (out_size) *out_size = copied;
+        return dst;
+    }
+
+    BYTE *read_mini_chain(uint32_t start_sid, uint64_t stream_size, size_t *out_size) const
+    {
+        if (out_size) *out_size = 0;
+        if (!ministream || start_sid >= 0xFFFFFFFAu || stream_size == 0 || stream_size > kMaxLegacyDocBytes) return nullptr;
+        auto *dst = static_cast<BYTE *>(malloc(static_cast<size_t>(stream_size)));
+        if (!dst) return nullptr;
+        size_t copied = 0;
+        uint32_t sid = start_sid;
+        size_t hops = 0;
+        const size_t max_hops = minifat_count + 1;
+        while (copied < stream_size && sid < minifat_count && hops++ < max_hops) {
+            const uint64_t off = static_cast<uint64_t>(sid) * mini_sector_size;
+            if (off >= ministream_size) break;
+            size_t avail = ministream_size - static_cast<size_t>(off);
+            if (avail > mini_sector_size) avail = mini_sector_size;
+            const size_t chunk = (stream_size - copied < avail) ? static_cast<size_t>(stream_size - copied) : avail;
+            memcpy(dst + copied, ministream + off, chunk);
+            copied += chunk;
+            sid = minifat[sid];
+        }
+        if (copied == 0) {
+            free(dst);
+            return nullptr;
+        }
+        if (out_size) *out_size = copied;
+        return dst;
+    }
+
+    bool init(const BYTE *data, size_t len)
+    {
+        if (!data || len < 512) return false;
+        if (zip_u32(data) != 0xe011cfd0u || zip_u32(data + 4) != 0xe11ab1a1u) return false;
+        buf = data;
+        size = len;
+        const uint16_t sec_shift = zip_u16(data + 30);
+        const uint16_t mini_shift = zip_u16(data + 32);
+        if (sec_shift != 9 && sec_shift != 12) return false;
+        if (mini_shift < 3 || mini_shift > 10) return false;
+        sector_size = 1u << sec_shift;
+        mini_sector_size = 1u << mini_shift;
+        if (len < sector_size) return false;
+
+        const uint32_t num_fat = zip_u32(data + 44);
+        dir_start = zip_u32(data + 48);
+        mini_cutoff = zip_u32(data + 56);
+        minifat_start = zip_u32(data + 60);
+        const uint32_t num_minifat = zip_u32(data + 64);
+        uint32_t difat_sid = zip_u32(data + 68);
+        const uint32_t num_difat = zip_u32(data + 72);
+
+        if (!num_fat || num_fat > 8192) return false;
+        const uint32_t entries_per_sec = sector_size / 4;
+        fat_count = static_cast<size_t>(num_fat) * entries_per_sec;
+        fat = static_cast<uint32_t *>(malloc(fat_count * sizeof(uint32_t)));
+        if (!fat) return false;
+
+        size_t fat_idx = 0;
+        auto load_fat_sector = [&](uint32_t sid) {
+            if (fat_idx >= fat_count || sid >= 0xFFFFFFFAu) return;
+            const BYTE *sec = sector_ptr(sid);
+            if (!sec) return;
+            for (uint32_t k = 0; k < entries_per_sec && fat_idx < fat_count; ++k) {
+                fat[fat_idx++] = zip_u32(sec + k * 4);
+            }
+        };
+
+        for (uint32_t i = 0; i < 109 && fat_idx < fat_count; ++i) {
+            load_fat_sector(zip_u32(data + 76 + i * 4));
+        }
+        for (uint32_t d = 0; d < num_difat && difat_sid < 0xFFFFFFFAu && fat_idx < fat_count; ++d) {
+            const BYTE *dsec = sector_ptr(difat_sid);
+            if (!dsec) break;
+            for (uint32_t k = 0; k < entries_per_sec - 1 && fat_idx < fat_count; ++k) {
+                load_fat_sector(zip_u32(dsec + k * 4));
+            }
+            difat_sid = zip_u32(dsec + (entries_per_sec - 1) * 4);
+        }
+        fat_count = fat_idx;
+        if (!fat_count) return false;
+
+        /* 读取 MiniFAT（如有） */
+        if (num_minifat > 0 && num_minifat < 4096 && minifat_start < 0xFFFFFFFAu) {
+            size_t mf_bytes = 0;
+            BYTE *mf_raw = read_chain(minifat_start, static_cast<uint64_t>(num_minifat) * sector_size, &mf_bytes);
+            if (mf_raw && mf_bytes >= 4) {
+                minifat_count = mf_bytes / 4;
+                minifat = static_cast<uint32_t *>(malloc(minifat_count * sizeof(uint32_t)));
+                if (minifat) {
+                    for (size_t k = 0; k < minifat_count; ++k) minifat[k] = zip_u32(mf_raw + k * 4);
+                }
+            }
+            free(mf_raw);
+        }
+
+        /* 从目录第 0 项（Root Entry）读取 MiniStream */
+        const BYTE *root_sec = sector_ptr(dir_start);
+        if (root_sec) {
+            const uint32_t root_sid = zip_u32(root_sec + 116);
+            const uint32_t root_size = zip_u32(root_sec + 120);
+            if (root_sid < 0xFFFFFFFAu && root_size > 0 && root_size <= kMaxLegacyDocBytes) {
+                ministream = read_chain(root_sid, root_size, &ministream_size);
+            }
+        }
+        return true;
+    }
+
+    BYTE *read_stream(const wchar_t *target_name, size_t *out_size) const
+    {
+        if (out_size) *out_size = 0;
+        uint32_t sid = dir_start;
+        size_t hops = 0;
+        const size_t max_hops = fat_count + 1;
+        while (sid < fat_count && hops++ < max_hops) {
+            const BYTE *sec = sector_ptr(sid);
+            if (!sec) break;
+            for (uint32_t off = 0; off + 128 <= sector_size; off += 128) {
+                const BYTE *ent = sec + off;
+                const BYTE type = ent[66];
+                if (type != 2) continue; /* 仅普通流（Stream Object） */
+                uint16_t name_bytes = zip_u16(ent + 64);
+                if (name_bytes < 2 || name_bytes > 64) continue;
+                wchar_t name[34] = {};
+                const UINT chars = (name_bytes / 2) - 1;
+                for (UINT c = 0; c < chars && c < 32; ++c) name[c] = static_cast<wchar_t>(zip_u16(ent + c * 2));
+                if (_wcsicmp(name, target_name) == 0) {
+                    const uint32_t start = zip_u32(ent + 116);
+                    uint64_t slen = zip_u32(ent + 120);
+                    if (sector_size == 4096) slen |= static_cast<uint64_t>(zip_u32(ent + 124)) << 32;
+                    if (slen < mini_cutoff && ministream && minifat) {
+                        return read_mini_chain(start, slen, out_size);
+                    }
+                    return read_chain(start, slen, out_size);
+                }
+            }
+            sid = fat[sid];
+        }
+        return nullptr;
+    }
+};
+
+void append_doc_wchar(wchar_t ch, int &field_depth, bool &field_result, TextSink &out)
+{
+    if (ch == 0x0013) { ++field_depth; field_result = false; return; }
+    if (ch == 0x0014) { if (field_depth > 0) field_result = true; return; }
+    if (ch == 0x0015) { if (field_depth > 0) --field_depth; field_result = false; return; }
+    if (field_depth > 0 && !field_result) return;
+
+    if (ch == L'\r' || ch == 0x000b || ch == 0x000c) {
+        out.put('\n');
+    } else if (ch == 0x0007 || ch == L'\t') {
+        out.put('\t');
+    } else if (ch >= 0x0020 && !(ch >= 0xd800 && ch <= 0xdfff)) {
+        char u8[4];
+        out.append(u8, utf8_encode(static_cast<uint32_t>(ch), u8));
+    }
+}
+
+HRESULT decode_legacy_word_ole(const BYTE *file_data, size_t file_size, as_ql_content *out)
+{
+    CfbArchive cfb;
+    if (!cfb.init(file_data, file_size)) return E_FAIL;
+
+    size_t wd_size = 0;
+    BYTE *wd = cfb.read_stream(L"WordDocument", &wd_size);
+    if (!wd || wd_size < 0x0200) {
+        free(wd);
+        return E_FAIL;
+    }
+
+    /* 检测 FIB 签名与加密位（MS-DOC 2.5.1 FibBase） */
+    const uint16_t w_ident = zip_u16(wd);
+    const uint16_t flags_a = zip_u16(wd + 10);
+    if (w_ident == 0xA5EC && (flags_a & 0x0100u)) {
+        free(wd);
+        return HRESULT_FROM_WIN32(ERROR_FILE_ENCRYPTED);
+    }
+
+    const bool use_1table = (flags_a & 0x0200u) != 0;
+    size_t tbl_size = 0;
+    BYTE *tbl = cfb.read_stream(use_1table ? L"1Table" : L"0Table", &tbl_size);
+
+    TextSink text(kMaxDocumentBytes);
+    bool extracted_piece_table = false;
+
+    if (w_ident == 0xA5EC && tbl && tbl_size > 0 && wd_size >= 0x01AA) {
+        const uint32_t ccp_text = zip_u32(wd + 0x004C);
+        const uint32_t fc_clx = zip_u32(wd + 0x01A2);
+        const uint32_t lcb_clx = zip_u32(wd + 0x01A6);
+        if (lcb_clx > 0 && fc_clx < tbl_size && lcb_clx <= tbl_size - fc_clx) {
+            const BYTE *clx = tbl + fc_clx;
+            size_t pos = 0;
+            /* 跳过 Prc 项（clxt == 1）找到 Pcdt（clxt == 2） */
+            while (pos < lcb_clx && clx[pos] == 0x01) {
+                if (pos + 3 > lcb_clx) break;
+                const uint16_t cb_grp = zip_u16(clx + pos + 1);
+                pos += 3 + cb_grp;
+            }
+            if (pos + 5 <= lcb_clx && clx[pos] == 0x02) {
+                const uint32_t lcb_pcdt = zip_u32(clx + pos + 1);
+                const BYTE *pcdt = clx + pos + 5;
+                if (lcb_pcdt <= lcb_clx - (pos + 5) && lcb_pcdt >= 12 && ((lcb_pcdt - 4) % 12) == 0) {
+                    const uint32_t n = (lcb_pcdt - 4) / 12;
+                    const BYTE *pcds = pcdt + (static_cast<size_t>(n) + 1) * 4;
+                    int field_depth = 0;
+                    bool field_result = false;
+                    for (uint32_t i = 0; i < n && !text.truncated(); ++i) {
+                        const uint32_t cp_start = zip_u32(pcdt + i * 4);
+                        const uint32_t cp_end = zip_u32(pcdt + (i + 1) * 4);
+                        if (cp_end <= cp_start) continue;
+                        if (ccp_text > 0 && cp_start >= ccp_text) break;
+                        const uint32_t effective_end = (ccp_text > 0 && cp_end > ccp_text) ? ccp_text : cp_end;
+                        const uint32_t chars = effective_end - cp_start;
+                        const uint32_t fc_raw = zip_u32(pcds + i * 8 + 2);
+                        const bool compressed = (fc_raw & 0x40000000u) != 0;
+                        const uint32_t fc = compressed ? ((fc_raw & 0x3FFFFFFFu) >> 1) : (fc_raw & 0x3FFFFFFFu);
+                        if (compressed) {
+                            if (fc >= wd_size) continue;
+                            const size_t avail = wd_size - fc;
+                            const size_t cnt = chars < avail ? chars : avail;
+                            for (size_t k = 0; k < cnt && !text.truncated(); ++k) {
+                                const BYTE b = wd[fc + k];
+                                wchar_t wch = b;
+                                if (b >= 0x80) {
+                                    MultiByteToWideChar(1252, 0, reinterpret_cast<const char *>(&b), 1, &wch, 1);
+                                }
+                                append_doc_wchar(wch, field_depth, field_result, text);
+                            }
+                        } else {
+                            if (fc >= wd_size) continue;
+                            const size_t avail_chars = (wd_size - fc) / 2;
+                            const size_t cnt = chars < avail_chars ? chars : avail_chars;
+                            for (size_t k = 0; k < cnt && !text.truncated(); ++k) {
+                                const wchar_t wch = static_cast<wchar_t>(zip_u16(wd + fc + k * 2));
+                                append_doc_wchar(wch, field_depth, field_result, text);
+                            }
+                        }
+                    }
+                    extracted_piece_table = text.size() > 0;
+                }
+            }
+        }
+    }
+
+    /* 兜底：若非标准 FIB，则扫描 WordDocument 连续可读 UTF-16LE 片段 */
+    if (!extracted_piece_table && wd_size > 1024) {
+        size_t run_start = 0, run_chars = 0;
+        for (size_t off = 512; off + 1 < wd_size && !text.truncated(); off += 2) {
+            const wchar_t wch = static_cast<wchar_t>(zip_u16(wd + off));
+            const bool printable = (wch >= 0x20 && wch <= 0x7e) || (wch >= 0x4e00 && wch <= 0x9fff) ||
+                (wch >= 0x3000 && wch <= 0x303f) || (wch >= 0xff00 && wch <= 0xffef) ||
+                wch == L'\r' || wch == L'\n' || wch == L'\t';
+            if (printable) {
+                if (run_chars == 0) run_start = off;
+                ++run_chars;
+            } else {
+                if (run_chars >= 6) {
+                    int fd = 0;
+                    bool fr = false;
+                    for (size_t k = 0; k < run_chars && !text.truncated(); ++k) {
+                        append_doc_wchar(static_cast<wchar_t>(zip_u16(wd + run_start + k * 2)), fd, fr, text);
+                    }
+                    text.put('\n');
+                }
+                run_chars = 0;
+            }
+        }
+    }
+
+    free(tbl);
+    free(wd);
+    return finish_document_text(text, text.truncated(), out) ? S_OK : S_FALSE;
+}
+
+/* 尝试从纯图片 .docx（如扫描件文档）中取出首张内嵌图片预览 */
+bool try_decode_word_embedded_image(const OfficePackage &package, Bounds limit, as_ql_content *out)
+{
+    for (UINT i = 0; i < package.count; ++i) {
+        const ZipPart &p = package.parts[i];
+        if (_strnicmp(p.name, "word/media/", 11) != 0 || p.size == 0 || p.size > kMaxZipPreviewBytes) continue;
+        char *raw = nullptr;
+        size_t raw_size = 0;
+        if (FAILED(read_office_part(package, p, &raw, &raw_size))) continue;
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool need_uninit = (com == S_OK || com == S_FALSE);
+        bool ok = false;
+        if (SUCCEEDED(com) || com == RPC_E_CHANGED_MODE) {
+            if (SUCCEEDED(decode_image_memory(reinterpret_cast<const BYTE *>(raw), raw_size, limit, out))) {
+                out->kind = AS_QL_IMAGE;
+                ok = true;
+            }
+            if (need_uninit) CoUninitialize();
+        }
+        free(raw);
+        if (ok) return true;
+    }
+    return false;
+}
+
+/* 读取整文件到内存（仅用于 .doc / .rtf / .wps，严格限量 <= 32 MB） */
+BYTE *read_bounded_file(const wchar_t *path, uint64_t max_bytes, size_t *out_size, HRESULT *out_hr)
+{
+    *out_size = 0;
+    *out_hr = S_OK;
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        *out_hr = HRESULT_FROM_WIN32(GetLastError());
+        return nullptr;
+    }
+    LARGE_INTEGER sz = {};
+    if (!GetFileSizeEx(f, &sz)) {
+        *out_hr = HRESULT_FROM_WIN32(GetLastError());
+        CloseHandle(f);
+        return nullptr;
+    }
+    if (sz.QuadPart == 0) {
+        CloseHandle(f);
+        *out_hr = S_FALSE;
+        return nullptr;
+    }
+    if (static_cast<uint64_t>(sz.QuadPart) > max_bytes) {
+        CloseHandle(f);
+        *out_hr = HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE);
+        return nullptr;
+    }
+    const DWORD bytes = static_cast<DWORD>(sz.QuadPart);
+    BYTE *buf = static_cast<BYTE *>(malloc(bytes + 1));
+    if (!buf) {
+        CloseHandle(f);
+        *out_hr = E_OUTOFMEMORY;
+        return nullptr;
+    }
+    DWORD got = 0;
+    const BOOL ok = ReadFile(f, buf, bytes, &got, nullptr);
+    CloseHandle(f);
+    if (!ok || !got) {
+        free(buf);
+        *out_hr = E_FAIL;
+        return nullptr;
+    }
+    buf[got] = 0;
+    *out_size = got;
+    return buf;
+}
+
+/* S_OK with text (or AS_QL_IMAGE for image-only docx), S_FALSE when empty, or failure. */
+HRESULT decode_office(const wchar_t *path, OfficeFormat format, Bounds limit, as_ql_content *out,
     const DecodeCancellation &cancellation)
 {
-    if (format == OfficeFormat::legacy) return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    if (format == OfficeFormat::legacy_other) return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+
+    if (format == OfficeFormat::rtf || format == OfficeFormat::legacy_word) {
+        if (cancellation.requested()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        size_t fsize = 0;
+        HRESULT hr = S_OK;
+        BYTE *fdata = read_bounded_file(path, kMaxLegacyDocBytes, &fsize, &hr);
+        if (!fdata) return hr; /* S_FALSE = 空文件 */
+
+        /* 魔数嗅探：兼容 RTF、HTML 伪装 .doc、改名 .docx 以及真正的 OLE2 .doc */
+        size_t lead = 0;
+        while (lead < fsize && (fdata[lead] == ' ' || fdata[lead] == '\t' || fdata[lead] == '\r' || fdata[lead] == '\n')) ++lead;
+        if (fsize - lead >= 5 && memcmp(fdata + lead, "{\\rtf", 5) == 0) {
+            hr = decode_rtf_bytes(fdata + lead, fsize - lead, out);
+            free(fdata);
+            return hr;
+        }
+        if (fsize >= 4 && zip_u32(fdata) == kZipLocalHeader) {
+            free(fdata);
+            format = OfficeFormat::word; /* 实际上是 ZIP/OOXML，转入下方 OOXML 解析 */
+        } else if (fsize >= 8 && zip_u32(fdata) == 0xe011cfd0u && zip_u32(fdata + 4) == 0xe11ab1a1u) {
+            hr = decode_legacy_word_ole(fdata, fsize, out);
+            free(fdata);
+            return hr;
+        } else if (fsize - lead >= 5 &&
+            (_strnicmp(reinterpret_cast<const char *>(fdata + lead), "<html", 5) == 0 ||
+             _strnicmp(reinterpret_cast<const char *>(fdata + lead), "<!doc", 5) == 0 ||
+             _strnicmp(reinterpret_cast<const char *>(fdata + lead), "<?xml", 5) == 0 ||
+             _strnicmp(reinterpret_cast<const char *>(fdata + lead), "MIME-", 5) == 0)) {
+            hr = decode_html_doc_bytes(fdata + lead, fsize - lead, out);
+            free(fdata);
+            return hr;
+        } else {
+            free(fdata);
+            return E_FAIL;
+        }
+    }
+
     OfficePackage package;
     HRESULT status = open_office_package(path, &package);
+    if (status == S_FALSE) return S_FALSE; /* 0 字节新建空白文档 */
     if (FAILED(status)) return status;
     if (cancellation.requested()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 
@@ -1127,5 +1783,7 @@ HRESULT decode_office(const wchar_t *path, OfficeFormat format, as_ql_content *o
     }
     if (text.failed()) return E_OUTOFMEMORY;
     truncated = truncated || text.truncated();
-    return finish_document_text(text, truncated, out) ? S_OK : S_FALSE;
+    if (finish_document_text(text, truncated, out)) return S_OK;
+    if (format == OfficeFormat::word && try_decode_word_embedded_image(package, limit, out)) return S_OK;
+    return S_FALSE;
 }

@@ -123,6 +123,7 @@ pub fn build(b: *std.Build) void {
             "src/panels/notes_chrome.c",
             "src/panels/notes_panel.c",
             "src/panels/notes_quick.c",
+            "src/panels/quick_look_syntax.c",
             "src/panels/quick_look_panel.c",
             "src/panels/control_center.c",
             "src/panels/calendar_panel.c",
@@ -173,6 +174,8 @@ pub fn build(b: *std.Build) void {
             "src/shell/desktop_icons.cpp",
             "src/shell/quick_look_trigger.cpp",
             "src/panels/quick_look_content.cpp",
+            "src/panels/quick_look_media.cpp",
+            "src/panels/quick_look_host.cpp",
             "src/apps/jumplist.cpp",
             "src/apps/login_items.cpp",
             "src/status/system_controls.cpp",
@@ -309,6 +312,7 @@ pub fn build(b: *std.Build) void {
             "src/panels/settings_logic.c",
             "src/panels/notes_store.c",
             "src/panels/notes_text.c",
+            "src/panels/quick_look_syntax.c",
             "src/panels/sp_anim.c",
             "src/status/menu_status.c",
             "src/status/wifi_networks.c",
@@ -323,10 +327,13 @@ pub fn build(b: *std.Build) void {
     test_mod.addCSourceFiles(.{
         .files = &.{
             "src/shell/virtual_desktop.cpp",
+            "src/panels/quick_look_content.cpp",
         },
         .flags = cpp_flags,
     });
     test_mod.linkSystemLibrary("user32", .{});
+    test_mod.linkSystemLibrary("gdi32", .{});
+    test_mod.linkSystemLibrary("windowscodecs", .{});
     test_mod.linkSystemLibrary("shell32", .{});
     test_mod.linkSystemLibrary("advapi32", .{});
     test_mod.linkSystemLibrary("dwmapi", .{});
