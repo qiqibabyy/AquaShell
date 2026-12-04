@@ -157,6 +157,7 @@ enum {
     k_cmd_shutdown = 215,
     k_cmd_lock = 216,
     k_cmd_shell_settings = 217,
+    k_cmd_task_manager = 218,
     k_cmd_app_hide = 220,
     k_cmd_app_minimize = 221,
     k_cmd_app_close_win = 222,
@@ -1729,6 +1730,9 @@ static void on_popup_menu_select(int command_id, void *ctx)
     case k_cmd_sys_settings:
         ShellExecuteW(g_menu, L"open", L"ms-settings:", NULL, NULL, SW_SHOWNORMAL);
         break;
+    case k_cmd_task_manager:
+        as_launcher_open_async(NULL, 0, NULL, L"taskmgr.exe", NULL, NULL);
+        break;
     case k_cmd_launchpad:
         open_native_launchpad();
         break;
@@ -2247,6 +2251,9 @@ static void show_logo_menu(POINT screen_anchor)
     add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"\x4FBF\x7B7E", NULL, k_cmd_notes, TRUE, FALSE, FALSE, FALSE);
     add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"新建快速便签",
         note_hint[0] ? note_hint : NULL, k_cmd_quick_note, TRUE, FALSE, FALSE, FALSE);
+    add_menu_sep(entries, &count, ARRAYSIZE(entries));
+    add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"\u4EFB\u52A1\u7BA1\u7406\u5668",
+        L"Ctrl+Shift+Esc", k_cmd_task_manager, TRUE, FALSE, FALSE, FALSE);
     add_menu_sep(entries, &count, ARRAYSIZE(entries));
     add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"\x7761\x7720\x2026", NULL, k_cmd_sleep, TRUE, FALSE, FALSE, FALSE);
     add_menu_item_ex(entries, &count, ARRAYSIZE(entries), L"\x91CD\x65B0\x542F\x52A8\x2026", NULL, k_cmd_restart, TRUE, FALSE, FALSE, FALSE);
